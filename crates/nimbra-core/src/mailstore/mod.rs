@@ -544,17 +544,24 @@ impl MailStore {
             |name: String| self.read(move |db| stored_page(db, &name, view, after, count, shared));
         let stored = read(name.clone())?;
         // Only a mailbox that can be adopted takes a write (Trash, Spam, Sent and Drafts
-        // are opened often and never are).
+        // are opened often and never are). Its threads are picked on a reader first, so
+        // the write holds the writer only to add them: on a busy computer a long write
+        // keeps every other one waiting, and the lists with them.
         if after.is_none()
             && stored.rows.is_empty()
             && stored.at_edge
             && in_all_mail(view)
             && !names_recipient(view)
         {
-            let label_id = label_id.map(String::from);
-            let named = name.clone();
-            if self.write(move |tx| adopt(tx, &named, view, label_id.as_deref(), shared))? {
-                return read(name);
+            let picked = self.read(|db| adoption(db, &name, view, label_id, shared))?;
+            if let Some(picked) = picked {
+                let label = label_id.map(String::from);
+                let named = name.clone();
+                if self
+                    .write(move |tx| adopt(tx, &named, view, label.as_deref(), shared, picked))?
+                {
+                    return read(name);
+                }
             }
         }
         Ok(stored)
@@ -1464,6 +1471,21 @@ struct Mailbox {
 }
 
 impl Mailbox {
+    /// A mailbox not kept yet: nothing of it known.
+    fn new(name: &str, view: View, label_id: Option<&str>) -> Self {
+        Mailbox {
+            messages: lists_messages(name),
+            name: name.to_string(),
+            view,
+            label_id: label_id.map(String::from),
+            edge: None,
+            next_page: None,
+            complete: false,
+            stale: false,
+            at_window: false,
+        }
+    }
+
     fn takes(&self, summary: &Summary) -> bool {
         mail::is_message_row(&summary.id) == self.messages
             && self.view.takes(summary, self.label_id.as_deref())
@@ -1512,34 +1534,8 @@ fn add_mailbox(
     view: View,
     label_id: Option<&str>,
 ) -> Result<Mailbox> {
-    tx.execute(
-        "INSERT OR IGNORE INTO mailboxes (name, view, label_id, listed_ms) VALUES (?1, ?2, ?3, ?4)",
-        params![name, view.number() as i64, label_id, now_ms()],
-    )?;
-    let added = Mailbox {
-        messages: lists_messages(name),
-        name: name.to_string(),
-        view,
-        label_id: label_id.map(String::from),
-        edge: None,
-        next_page: None,
-        complete: false,
-        stale: false,
-        at_window: false,
-    };
-    // A label's threads all carry it: only those are read (a store can hold tens of
-    // thousands), then each is asked as any other.
-    // A list of messages takes message rows alone, and a list of conversations none.
-    let label = matches!(view, View::Label(_)).then_some(label_id).flatten();
-    let mut every = tx.prepare(&format!(
-        "SELECT {COLUMNS} FROM threads t LEFT JOIN contents c ON 0
-         WHERE {} AND (?1 IS NULL OR EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?1))",
-        rows_of(added.messages)
-    ))?;
-    let threads = every
-        .query_map(params![label], read_stored)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for kept in threads {
+    let added = insert_mailbox(tx, name, view, label_id)?;
+    for kept in kept_for(tx, &added, None)? {
         if added.takes(&kept.summary) {
             tx.execute(
                 "INSERT OR IGNORE INTO members (mailbox, thread, timestamp_ms) VALUES (?1, ?2, ?3)",
@@ -1550,33 +1546,153 @@ fn add_mailbox(
     Ok(added)
 }
 
+/// The row of a mailbox starting to be kept, with none of its threads listed yet.
+fn insert_mailbox(
+    tx: &Transaction,
+    name: &str,
+    view: View,
+    label_id: Option<&str>,
+) -> Result<Mailbox> {
+    tx.execute(
+        "INSERT OR IGNORE INTO mailboxes (name, view, label_id, listed_ms) VALUES (?1, ?2, ?3, ?4)",
+        params![name, view.number() as i64, label_id, now_ms()],
+    )?;
+    Ok(Mailbox::new(name, view, label_id))
+}
+
+/// The kept threads a mailbox may take (each still to be asked, `Mailbox::takes`): of its
+/// kind of row, and of its label for a label's. With `since`, every one of its kind kept
+/// at or after it (`fetched_ms`), with the label or not: one taken out of the label since
+/// must be found to come out of the mailbox.
+fn kept_for(db: &Connection, kept: &Mailbox, since: Option<i64>) -> Result<Vec<Kept>> {
+    // A label's threads all carry it: only those are read (a store can hold tens of
+    // thousands), then each is asked as any other.
+    // A list of messages takes message rows alone, and a list of conversations none.
+    let label = matches!(kept.view, View::Label(_))
+        .then_some(kept.label_id.as_deref())
+        .flatten()
+        .filter(|_| since.is_none());
+    let mut every = db.prepare(&format!(
+        "SELECT {COLUMNS} FROM threads t LEFT JOIN contents c ON 0
+         WHERE {} AND (?1 IS NULL OR EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?1))
+           AND (?2 IS NULL OR t.fetched_ms >= ?2)",
+        rows_of(kept.messages)
+    ))?;
+    let threads = every
+        .query_map(params![label, since], read_stored)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(threads)
+}
+
+/// The threads a mailbox never listed starts with, picked on a reader (`adoption`) so the
+/// write that adopts it (`adopt`) only adds them.
+struct Adoption {
+    /// The kept threads it takes, as the reader saw them.
+    members: Vec<i64>,
+    /// The latest a thread the reader saw was kept (`fetched_ms`). Writes go one after
+    /// the other, each stamping its threads as it runs, so any thread kept after the
+    /// reader looked is stamped at or after it, and is asked again in the write.
+    seen_ms: Option<i64>,
+}
+
+/// How far back from `Adoption::seen_ms` the write asks again: a clock set back a little
+/// (by the network's time) must not hide a thread kept meanwhile.
+const CLOCK_SLACK_MS: i64 = 5 * 60 * 1000;
+
+/// Whether a mailbox can be adopted (`adopt`): never listed, part of All Mail
+/// (`borrows_all_mail`), and the fill has that All Mail down to the window. That All
+/// Mail when it can.
+fn adoptable(
+    db: &Connection,
+    name: &str,
+    view: View,
+    label_id: Option<&str>,
+    shared: Option<bool>,
+) -> Result<Option<Mailbox>> {
+    if names_recipient(view)
+        || mailbox(db, name)?.is_some()
+        || !borrows_all_mail(db, view, name, label_id, shared)?
+    {
+        return Ok(None);
+    }
+    let Some(all) = mailbox(db, &all_mail_of(lists_messages(name)))? else {
+        return Ok(None);
+    };
+    Ok(down_to_window(db, &all)?.then_some(all))
+}
+
+/// Picks what a mailbox never listed would start with (`adopt`), when it can be adopted.
+/// Reads every kept thread of its kind: on a reader, never the writer.
+fn adoption(
+    db: &Connection,
+    name: &str,
+    view: View,
+    label_id: Option<&str>,
+    shared: Option<bool>,
+) -> Result<Option<Adoption>> {
+    if adoptable(db, name, view, label_id, shared)?.is_none() {
+        return Ok(None);
+    }
+    let seen_ms: Option<i64> =
+        db.query_row("SELECT max(fetched_ms) FROM threads", [], |r| r.get(0))?;
+    let wanted = Mailbox::new(name, view, label_id);
+    let members = kept_for(db, &wanted, None)?
+        .into_iter()
+        .filter(|kept| wanted.takes(&kept.summary))
+        .map(|kept| kept.rowid)
+        .collect();
+    Ok(Some(Adoption { members, seen_ms }))
+}
+
 /// Starts keeping a mailbox never listed from what the store has, as far down as All
-/// Mail, when it is part of All Mail (`borrows_all_mail`) and the fill has All Mail down
-/// to the window: it opens without the server, and `sync` keeps it up to date. A list of
-/// messages one by one (`stored_messages_name`) is adopted so from the messages' All Mail.
-/// Whether it did.
+/// Mail, when it can be adopted (`adoptable`): it opens without the server, and `sync`
+/// keeps it up to date. A list of messages one by one (`stored_messages_name`) is adopted
+/// so from the messages' All Mail. Its threads are those `adoption` picked, with any kept
+/// since asked again, so the writer never reads the whole store. Whether it did.
 fn adopt(
     tx: &Transaction,
     name: &str,
     view: View,
     label_id: Option<&str>,
     shared: Option<bool>,
+    picked: Adoption,
 ) -> Result<bool> {
-    if names_recipient(view)
-        || mailbox(tx, name)?.is_some()
-        || !borrows_all_mail(tx, view, name, label_id, shared)?
-    {
-        return Ok(false);
-    }
-    let Some(all) = mailbox(tx, &all_mail_of(lists_messages(name)))? else {
+    let Some(all) = adoptable(tx, name, view, label_id, shared)? else {
         return Ok(false);
     };
-    if !down_to_window(tx, &all)? {
-        return Ok(false);
+    let added = insert_mailbox(tx, name, view, label_id)?;
+    // A thread gone since the reader looked is not listed.
+    let mut listing = tx.prepare_cached(
+        "INSERT OR IGNORE INTO members (mailbox, thread, timestamp_ms)
+         SELECT ?1, rowid, timestamp_ms FROM threads WHERE rowid = ?2",
+    )?;
+    for rowid in picked.members {
+        listing.execute(params![name, rowid])?;
     }
-    add_mailbox(tx, name, view, label_id)?;
+    // Kept since (or the store had none): listed as they are now, in or out.
+    let since = picked.seen_ms.map(|seen| seen - CLOCK_SLACK_MS);
+    place_in(tx, &added, &kept_for(tx, &added, since)?)?;
     set_edge(tx, name, all.edge, None, all.complete, all.at_window)?;
     Ok(true)
+}
+
+/// Lists each of `threads` in `kept` when it belongs there, and takes it out when not.
+fn place_in(tx: &Transaction, kept: &Mailbox, threads: &[Kept]) -> Result<()> {
+    for thread in threads {
+        if kept.takes(&thread.summary) {
+            tx.execute(
+                "INSERT INTO members (mailbox, thread, timestamp_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT DO UPDATE SET timestamp_ms = excluded.timestamp_ms",
+                params![kept.name, thread.rowid, thread.summary.timestamp_ms],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM members WHERE mailbox = ?1 AND thread = ?2",
+                params![kept.name, thread.rowid],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether the store has all of a kept mailbox, or all of it down to the window (and the

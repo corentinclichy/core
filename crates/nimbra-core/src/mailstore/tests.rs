@@ -770,6 +770,90 @@ fn a_mailbox_never_listed_opens_from_the_store_once_all_mail_is_filled() {
     remove_db(&db);
 }
 
+#[test]
+fn a_mailbox_adopted_while_mail_changes_lists_it_as_it_is_now() {
+    let db = MailStore::temp();
+    let now = now_ms();
+    let fake = Fake::new("me@example.com");
+    for n in 0..30 {
+        fake.add(Fake::thread(
+            &format!("t{n}"),
+            &["Label_1"],
+            now - n * 60_000,
+        ));
+    }
+    fake.add(Fake::thread("other", &["INBOX"], now - 90 * 60_000));
+    while backfill_step(&*fake, &db).unwrap() == Step::More {}
+    let name = stored_name(View::Label(0), Some("Label_1")).unwrap();
+    // The threads are picked on a reader...
+    let picked = db
+        .read(|c| adoption(c, &name, View::Label(0), Some("Label_1"), None))
+        .unwrap()
+        .unwrap();
+    assert_eq!(picked.members.len(), 30);
+    // ...then, before the write, one is moved out, one is deleted and one arrives.
+    fake.relabel("t0", &["INBOX"], &["Label_1"]).unwrap();
+    fake.threads.lock().unwrap().retain(|t| t.id != "t1");
+    fake.add(Fake::thread("new", &["Label_1"], now + 1_000));
+    changed(&fake, &["t0", "t1", "new"]);
+    sync(&*fake, &db, &[]).unwrap();
+    let named = name.clone();
+    let adopted = db
+        .write(move |tx| adopt(tx, &named, View::Label(0), Some("Label_1"), None, picked))
+        .unwrap();
+    assert!(adopted);
+    let rows = ids(&db
+        .page(View::Label(0), Some("Label_1"), None, 100)
+        .unwrap()
+        .rows);
+    assert_eq!(rows.len(), 29);
+    assert_eq!(rows[0], "new");
+    assert!(!rows.iter().any(|id| id == "t0" || id == "t1"));
+    remove_db(&db);
+}
+
+#[test]
+fn adopting_a_mailbox_only_asks_again_the_threads_kept_since_it_was_read() {
+    let db = MailStore::temp();
+    let now = now_ms();
+    let fake = Fake::new("me@example.com");
+    for n in 0..10 {
+        fake.add(Fake::thread(
+            &format!("t{n}"),
+            &["Label_1"],
+            now - n * 60_000,
+        ));
+    }
+    while backfill_step(&*fake, &db).unwrap() == Step::More {}
+    let name = stored_name(View::Label(0), Some("Label_1")).unwrap();
+    // A reader that picked none of them, and saw them kept long ago: the write lists
+    // only what the reader picked and what was kept since, never reading the rest.
+    db.write(|tx| {
+        tx.execute("UPDATE threads SET fetched_ms = 0", [])?;
+        tx.execute(
+            "UPDATE threads SET fetched_ms = ?1 WHERE id = 't3'",
+            [now_ms()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let picked = Adoption {
+        members: Vec::new(),
+        seen_ms: Some(CLOCK_SLACK_MS + 1),
+    };
+    let named = name.clone();
+    assert!(
+        db.write(move |tx| adopt(tx, &named, View::Label(0), Some("Label_1"), None, picked))
+            .unwrap()
+    );
+    let rows = ids(&db
+        .page(View::Label(0), Some("Label_1"), None, 100)
+        .unwrap()
+        .rows);
+    assert_eq!(rows, ["t3"]);
+    remove_db(&db);
+}
+
 /// An account's mail database opened beside its record store, where its labels are kept
 /// as the apps keep them.
 fn with_labels(labels: Vec<mail::Label>) -> (Store, Arc<MailStore>) {
