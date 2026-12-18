@@ -4,7 +4,16 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+- `signature::with_picture` is gone: a signature's picture now lives in its text (below). `signature::inline_picture(html, picture)` puts one kept the old way there, and `Signature::full_html` uses it for a signature not migrated yet. `backup::SignatureBackup` has a new field `pictures` (`Vec<String>`): code that builds one as a struct literal adds `pictures: Vec::new()` or `..Default::default()`.
+
+### Added
+- A signature's own pictures (`nimbra-sig:`, `signature_pictures`) can sit anywhere in its text, as many as it likes, for the text editor to place, move and size them ([desktop#752](https://github.com/nimbra-mail/desktop/discussions/752)). `clean_simple` keeps an `<img>` whose source is a kept picture, with its `alt`, `width` and `height`, and still drops any other image (from the web, `data:`, anything else), which stays for the HTML editor. `signature::pictures(html)` and `Signature::pictures()` give the ids a signature uses, and `Settings::forget_unused_pictures` counts them, so a picture in the text is never deleted as the app starts. Sending needs nothing new: `signature_pictures::embed` already carried every kept picture in the HTML as an inline part.
+- Backups carry the pictures a signature's text shows (`SignatureBackup::pictures`, each as it was kept, at most 10 brought back a signature), and another device keeps the same bytes (`signature_pictures::adopt`), so the text's addresses hold there. An earlier version reading such a file keeps the text and shows no picture.
+
 ### Changed
+- `Settings::migrate` (on `load`) and restoring a backup put a picture kept the old way (`Signature::picture`, beside or above the text) into the text, on a line of its own at the start, at the size it was shown; `picture` is then empty. Files of earlier versions, with `picture`, still read.
+- A signature's picture is shown up to its own size: `signature::picture_size` no longer stops at half the picture's pixels, so a small logo (200×53, say) is no longer drawn at 27 points tall whatever size was chosen.
 - A server that offers only older encryption Nimbra doesn't use (TLS 1.0 or 1.1, CBC ciphers, or Diffie-Hellman key exchange without elliptic curves, `DHE`) no longer fails with a bare `received fatal alert: HandshakeFailure`: the error says the server's encryption is outdated and to ask the mail provider to update its TLS settings (`tls::handshake_error`, for IMAP and SMTP).
 
 ## [0.1.97] - 2026-12-18

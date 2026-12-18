@@ -213,7 +213,9 @@ pub struct Signature {
     /// in all of them.
     #[serde(default)]
     pub shared: bool,
-    /// A picture beside or above the text (a logo), sent inside each message.
+    /// A picture kept the old way, beside or above the text, from settings and backups
+    /// of earlier versions. `migrate` puts it into `html` (`inline_picture`), where the
+    /// signature's pictures are now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<SignaturePicture>,
 }
@@ -223,22 +225,42 @@ impl Settings {
     /// changed in an earlier run). For the app to call once as it starts, so a picture a
     /// message being written still shows is never gone.
     pub fn forget_unused_pictures(&self) {
-        let used: Vec<&str> = self
+        let used: Vec<String> = self
             .signatures
             .iter()
-            .filter_map(|s| s.picture.as_ref().map(|p| p.id.as_str()))
+            .flat_map(Signature::pictures)
             .collect();
+        let used: Vec<&str> = used.iter().map(String::as_str).collect();
         crate::signature_pictures::forget_unused(&used);
     }
 }
 
 impl Signature {
-    /// The signature as a message carries it: its HTML, with its picture laid out beside
-    /// or above it (`signature::with_picture`).
+    /// The signature as a message carries it: its HTML, with a picture kept the old way
+    /// put in (`signature::inline_picture`) if `migrate` has not done it yet.
     pub fn full_html(&self) -> String {
         match &self.picture {
-            Some(picture) => crate::signature::with_picture(&self.html, picture),
+            Some(picture) => crate::signature::inline_picture(&self.html, picture),
             None => self.html.clone(),
+        }
+    }
+
+    /// The ids of the kept pictures the signature uses (`signature_pictures`).
+    pub fn pictures(&self) -> Vec<String> {
+        let mut ids = crate::signature::pictures(&self.html);
+        if let Some(picture) = &self.picture
+            && !ids.contains(&picture.id)
+        {
+            ids.push(picture.id.clone());
+        }
+        ids
+    }
+
+    /// Puts a picture kept the old way into the HTML (`signature::inline_picture`), where
+    /// the text editor places, moves and sizes it.
+    pub fn inline_picture(&mut self) {
+        if let Some(picture) = self.picture.take() {
+            self.html = crate::signature::inline_picture(&self.html, &picture);
         }
     }
 }
@@ -271,7 +293,7 @@ pub enum PicturePlacement {
     Above,
 }
 
-/// How tall a signature's picture is shown.
+/// How tall a signature's picture kept the old way is shown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PictureSize {
@@ -282,7 +304,7 @@ pub enum PictureSize {
 }
 
 impl PictureSize {
-    /// Its height, in CSS pixels (the kept picture has twice as many, for sharp screens).
+    /// Its height, in CSS pixels (never more than the picture's own, `picture_size`).
     pub fn height(self) -> u32 {
         match self {
             Self::Small => 40,
@@ -1579,13 +1601,17 @@ impl Settings {
     }
 
     /// Brings settings kept by an earlier (or later) version up to this one. The sources of
-    /// sender pictures are made whole (`avatars::normalize`). Settings from before
+    /// sender pictures are made whole (`avatars::normalize`). A signature's picture kept
+    /// the old way goes into its text (`Signature::inline_picture`). Settings from before
     /// signatures belonged to accounts: the one plain-text signature becomes each account's
     /// first (and default) signature. Done once, when there are accounts to give it to; the
     /// old text is emptied so a signature deleted later stays deleted.
     pub fn migrate(&mut self) {
         self.avatar_sources = crate::avatars::normalize(&self.avatar_sources);
         self.images_from = crate::remote_images::normalize(&self.images_from);
+        self.signatures
+            .iter_mut()
+            .for_each(Signature::inline_picture);
         let old = self.signature.trim_end();
         if old.trim().is_empty() || !self.signatures.is_empty() || self.accounts.is_empty() {
             return;
@@ -3129,5 +3155,52 @@ mod tests {
         // Every message's images load while the setting is on.
         settings.load_images = true;
         assert!(settings.loads_images_from("a@b.com", Fail));
+    }
+
+    #[test]
+    fn a_signatures_picture_kept_the_old_way_goes_into_its_text() {
+        let id = "a".repeat(64);
+        let inline = "b".repeat(64);
+        let mut settings = Settings::default();
+        settings.signatures.push(Signature {
+            id: "s1".into(),
+            account: String::new(),
+            name: "Work".into(),
+            html: format!("<div>Ana</div><div><img src=\"nimbra-sig:{inline}\"></div>"),
+            shared: false,
+            picture: Some(SignaturePicture {
+                id: id.clone(),
+                width: 200,
+                height: 53,
+                alt: "Logo".into(),
+                placement: PicturePlacement::Beside,
+                size: PictureSize::Medium,
+            }),
+        });
+        // Both are in use, before and after: neither is forgotten at start.
+        let before = settings.signatures[0].pictures();
+        assert_eq!(before, vec![inline.clone(), id.clone()]);
+        let sent_before = settings.signatures[0].full_html();
+        settings.migrate();
+        let signature = &settings.signatures[0];
+        assert!(signature.picture.is_none());
+        assert_eq!(signature.pictures(), vec![id.clone(), inline]);
+        // Sent as it was laid out a moment ago, and kept as the text editor keeps it.
+        assert_eq!(signature.full_html(), sent_before);
+        assert_eq!(
+            crate::signature::clean_simple(&signature.html),
+            signature.html
+        );
+        assert!(
+            signature.html.starts_with(&format!(
+                "<div><img src=\"nimbra-sig:{id}\" alt=\"Logo\" width=\"200\" height=\"53\"></div><div>Ana</div>"
+            )),
+            "{}",
+            signature.html
+        );
+        // Done once.
+        let migrated = signature.html.clone();
+        settings.migrate();
+        assert_eq!(settings.signatures[0].html, migrated);
     }
 }

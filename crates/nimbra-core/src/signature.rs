@@ -144,6 +144,8 @@ const SIMPLE: &[&str] = &[
     "h3",
     "pre",
     "code",
+    // Only the signature's own pictures (`signature_pictures`): see `open_tag`.
+    "img",
 ];
 
 /// Kept in a forwarded message as well (`Profile::Message`): table columns and captions.
@@ -385,9 +387,8 @@ pub fn for_display_with(html: &str, image: impl Fn(&str) -> Option<String>) -> S
     out
 }
 
-/// The web addresses of the signature's images (those it keeps), in order, at most 10.
-/// Its own pictures (`signature_pictures`) are not among them: they are never downloaded.
-pub fn image_sources(html: &str) -> Vec<String> {
+/// The `src` of each image the signature keeps, in order, once each.
+fn sources(html: &str) -> Vec<String> {
     let html = clean(html);
     let fragment = Html::parse_fragment(&html);
     let mut sources: Vec<String> = Vec::new();
@@ -398,48 +399,53 @@ pub fn image_sources(html: &str) -> Vec<String> {
     {
         if element.value().name() == "img"
             && let Some(src) = element.value().attr("src")
-            && crate::signature_pictures::id_of(src).is_none()
             && !sources.iter().any(|s| s == src)
         {
             sources.push(src.to_string());
         }
     }
-    sources.truncate(10);
     sources
 }
 
-/// The signature's HTML with its picture laid out as `picture` says: beside the text (a
-/// table, as mail apps lay out a signature: no border, the picture centred on the text)
-/// or above it. Written as `clean` writes it, so a draft's signature can be told from it.
-pub fn with_picture(html: &str, picture: &crate::settings::SignaturePicture) -> String {
-    use crate::settings::PicturePlacement;
+/// The web addresses of the signature's images (those it keeps), in order, at most 10.
+/// Its own pictures (`signature_pictures`) are not among them: they are never downloaded.
+pub fn image_sources(html: &str) -> Vec<String> {
+    sources(html)
+        .into_iter()
+        .filter(|src| crate::signature_pictures::id_of(src).is_none())
+        .take(10)
+        .collect()
+}
+
+/// The ids of the signature's own pictures (`signature_pictures`), wherever they are in
+/// its text, in order, once each.
+pub fn pictures(html: &str) -> Vec<String> {
+    sources(html)
+        .iter()
+        .filter_map(|src| crate::signature_pictures::id_of(src).map(str::to_string))
+        .collect()
+}
+
+/// The signature's HTML with a picture kept the old way (`Signature::picture`, laid out
+/// beside or above the text) put into the text itself, on a line of its own at the start,
+/// at the size it was shown. Written as `clean` writes it (and the text editor keeps such a
+/// picture, `clean_simple`); the text as it was when the picture is not a kept one.
+pub fn inline_picture(html: &str, picture: &crate::settings::SignaturePicture) -> String {
     let src = crate::signature_pictures::src(&picture.id);
     if crate::signature_pictures::id_of(&src).is_none() {
         return html.to_string();
     }
     let (width, height) = picture_size(picture);
     let alt = escape_attr(&picture.alt.chars().take(200).collect::<String>());
-    let img = format!(
-        "<img src=\"{src}\" alt=\"{alt}\" width=\"{width}\" height=\"{height}\" style=\"display:block;border:0;min-width:{width}px\">"
-    );
-    let text = html.trim();
-    let laid_out = match picture.placement {
-        _ if text.is_empty() => img,
-        PicturePlacement::Beside => format!(
-            "<table cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"border-collapse:collapse\"><tbody><tr><td valign=\"middle\" width=\"{width}\" style=\"padding:0 16px 0 0;min-width:{width}px\">{img}</td><td valign=\"middle\">{text}</td></tr></tbody></table>"
-        ),
-        PicturePlacement::Above => {
-            format!("<div style=\"margin:0 0 12px 0\">{img}</div>{text}")
-        }
-    };
-    clean(&laid_out)
+    let img = format!("<img src=\"{src}\" alt=\"{alt}\" width=\"{width}\" height=\"{height}\">");
+    clean(&format!("<div>{img}</div>{}", html.trim()))
 }
 
-/// The size a signature's picture is shown at, in CSS pixels: as tall as its size says
-/// (never taller than half its pixels, so it stays sharp), at most 300 wide.
+/// The size a signature's picture kept the old way is shown at, in CSS pixels: as tall as
+/// its size says (never taller than the picture itself), at most 300 wide.
 pub fn picture_size(picture: &crate::settings::SignaturePicture) -> (u32, u32) {
     let (w, h) = (picture.width.max(1), picture.height.max(1));
-    let mut height = picture.size.height().min(h.div_ceil(2).max(16));
+    let mut height = picture.size.height().min(h);
     let mut width = (u64::from(w) * u64::from(height)).div_ceil(u64::from(h)) as u32;
     if width > 300 {
         width = 300;
@@ -849,6 +855,10 @@ fn open_tag(name: &str, element: &scraper::node::Element, profile: Profile) -> O
         let src = element.attr("src").and_then(|s| {
             if profile == Profile::Message {
                 safe_image_data(s).or_else(|| safe_url(s, false))
+            } else if profile == Profile::Simple {
+                // The text editor places, moves and sizes the signature's own pictures;
+                // an image from the web is for the HTML editor.
+                crate::signature_pictures::id_of(s).map(crate::signature_pictures::src)
             } else {
                 // A picture of the signature's own, kept on this device.
                 crate::signature_pictures::id_of(s)
@@ -1832,49 +1842,87 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_beside_the_text_is_a_table_written_as_clean_writes_it() {
+    fn a_picture_kept_the_old_way_goes_into_the_text_at_its_start() {
         use crate::settings::PicturePlacement;
-        let text = "<div><b>Luan</b></div><div><a href=\"https://nimbra.me\">nimbra.me</a></div>";
+        let text = "<div><b>Luan</b></div><div><a href=\"https://nimbra.me/\">nimbra.me</a></div>";
         for placement in [PicturePlacement::Beside, PicturePlacement::Above] {
-            let html = with_picture(text, &picture(placement));
+            let html = inline_picture(text, &picture(placement));
+            // Written as both cleans write it: the text editor keeps it as it is.
             assert_eq!(clean(&html), html, "{placement:?}");
-            assert!(html.contains(&format!("src=\"nimbra-sig:{}\"", "a".repeat(64))));
+            assert_eq!(clean_simple(&html), html, "{placement:?}");
+            assert!(
+                html.starts_with(&format!("<div><img src=\"nimbra-sig:{}\"", "a".repeat(64))),
+                "{html}"
+            );
             assert!(html.contains("width=\"128\" height=\"64\""), "{html}");
             assert!(html.contains("alt=\"Nimbra &quot;logo&quot;\""), "{html}");
-            assert!(html.contains("<b>Luan</b>"));
-            assert_eq!(
-                html.contains("<table"),
-                placement == PicturePlacement::Beside
-            );
+            assert!(html.ends_with(text), "{html}");
+            assert!(!html.contains("<table"));
+            assert_eq!(pictures(&html), vec!["a".repeat(64)]);
         }
         // No text: the picture alone.
-        let alone = with_picture("", &picture(PicturePlacement::Beside));
-        assert!(alone.starts_with("<img") && !alone.contains("<table"));
-        // A long line of text never squeezes the picture away.
-        let beside = with_picture(text, &picture(PicturePlacement::Beside));
+        let alone = inline_picture("", &picture(PicturePlacement::Beside));
         assert!(
-            beside.contains("<td valign=\"middle\" width=\"128\""),
-            "{beside}"
+            alone.starts_with("<div><img") && alone.ends_with("</div>"),
+            "{alone}"
         );
-        assert!(beside.contains("min-width:128px"), "{beside}");
         // Not a kept picture's id: the text as it was.
         let mut odd = picture(PicturePlacement::Beside);
         odd.id = "../x".into();
-        assert_eq!(with_picture(text, &odd), text);
+        assert_eq!(inline_picture(text, &odd), text);
     }
 
     #[test]
-    fn a_picture_is_never_shown_larger_than_sharp_or_wider_than_300() {
+    fn a_picture_is_never_shown_larger_than_itself_or_wider_than_300() {
         use crate::settings::PictureSize;
         let mut p = picture(crate::settings::PicturePlacement::Beside);
         p.size = PictureSize::Large;
-        assert_eq!(picture_size(&p), (128, 64));
+        assert_eq!(picture_size(&p), (192, 96));
         p.height = 192;
         p.width = 192;
         assert_eq!(picture_size(&p), (96, 96));
         p.width = 600;
         p.height = 100;
         assert_eq!(picture_size(&p), (300, 50));
+        // A small logo (#752: 200×53) at its own size, whichever size was asked.
+        p.width = 200;
+        p.height = 53;
+        for size in [PictureSize::Medium, PictureSize::Large] {
+            p.size = size;
+            assert_eq!(picture_size(&p), (200, 53), "{size:?}");
+        }
+        p.size = PictureSize::Small;
+        assert_eq!(picture_size(&p), (151, 40));
+    }
+
+    #[test]
+    fn the_text_editor_keeps_the_signatures_own_pictures_only() {
+        let id = "d".repeat(64);
+        let html = format!(
+            "<div>Ana</div><div><img src=\"nimbra-sig:{id}\" alt=\"Logo\" width=\"200\" height=\"53\"></div><div>Street 1</div>"
+        );
+        assert_eq!(clean_simple(&html), html);
+        // Linked, too.
+        let linked =
+            format!("<div><a href=\"https://nimbra.me/\"><img src=\"nimbra-sig:{id}\"></a></div>");
+        assert_eq!(clean_simple(&linked), linked);
+        // An image from the web, or any other address, is for the HTML editor.
+        for src in [
+            "https://e.com/l.png",
+            "data:image/png;base64,iVBORw0KGgo=",
+            "nimbra-sig:../a",
+            "file:///etc/passwd",
+        ] {
+            let out = clean_simple(&format!("<div>a<img src=\"{src}\">b</div>"));
+            assert_eq!(out, "<div>ab</div>", "{src}");
+        }
+        // Several pictures, anywhere, in order and once each.
+        let other = "e".repeat(64);
+        let two = format!(
+            "<img src=\"nimbra-sig:{other}\"><div>x</div><img src=\"nimbra-sig:{id}\"><img src=\"nimbra-sig:{other}\"><img src=\"https://e.com/l.png\">"
+        );
+        assert_eq!(pictures(&two), vec![other.clone(), id.clone()]);
+        assert_eq!(image_sources(&two), vec!["https://e.com/l.png".to_string()]);
     }
 
     #[test]
@@ -1908,7 +1956,7 @@ mod tests {
     fn a_drafts_picture_is_the_kept_one_again() {
         use base64::Engine as _;
         let id = "c".repeat(64);
-        let saved = with_picture("<div>Ana</div>", &{
+        let saved = inline_picture("<div>Ana</div>", &{
             let mut p = picture(crate::settings::PicturePlacement::Beside);
             p.id = id.clone();
             p
