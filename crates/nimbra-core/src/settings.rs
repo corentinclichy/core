@@ -3193,7 +3193,7 @@ mod tests {
         );
         assert!(
             signature.html.starts_with(&format!(
-                "<div><img src=\"nimbra-sig:{id}\" alt=\"Logo\" width=\"200\" height=\"53\"></div><div>Ana</div>"
+                "<table border=\"0\" cellpadding=\"0\" cellspacing=\"0\"><tbody><tr><td valign=\"middle\" style=\"padding-right:16px\"><img src=\"nimbra-sig:{id}\" alt=\"Logo\" width=\"200\" height=\"53\" style=\"vertical-align:middle\"></td><td valign=\"middle\"><div>Ana</div>"
             )),
             "{}",
             signature.html

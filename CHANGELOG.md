@@ -4,6 +4,13 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Added
+- A picture beside the text in the text editor: a table of one row, the signature's own picture in the first cell and the text in the second, both `valign="middle"`, the picture's cell `padding-right:16px`. `clean_simple` keeps tables (with `border`, `cellpadding`, `cellspacing` and a cell's `valign`), and `fits_text_editor` takes a table only in this shape (one row, two cells, a kept picture in the first); any other still sends a signature to the HTML view.
+
+### Changed
+- `Settings::migrate` lays a picture kept the old way beside the text (`PicturePlacement::Beside`) out in that table, rather than on a line above the text as 0.1.98 did; one above the text stays on its own line.
+- A signature's own pictures (`nimbra-sig:`) are centred on their line of text: every clean writes them with `style="vertical-align:middle"` (in place of any style they came with), and `for_display_with` shows them so, so a line of text beside a logo stands in its middle in the editor, the Preview and the message sent.
+
 ### Fixed
 - `signature::fits_text_editor` says yes to a signature with its own pictures (`nimbra-sig:`, with `alt`, `width`, `height` or `border`) in its text, as 0.1.98 puts them there: such a signature opened in the app's HTML view only, as if the text editor could not keep it. An image from the web still sends it to the HTML view. A picture's `width` may be a share of the message (`100%`), which every clean keeps.
 
