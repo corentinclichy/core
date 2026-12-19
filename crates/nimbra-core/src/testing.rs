@@ -470,6 +470,20 @@ impl Provider for Fake {
                 .into()
             })
     }
+    /// The thread one of whose messages has this Message-ID (`Summary::message_ids`), as
+    /// a server finds it.
+    fn find_message(&self, message_id: &str) -> Result<Option<String>> {
+        let Some(id) = crate::mail::normal_message_id(message_id) else {
+            return Ok(None);
+        };
+        Ok(self
+            .threads
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|thread| thread.message_ids.contains(&id))
+            .map(|thread| thread.id.clone()))
+    }
     fn thread(&self, id: &str) -> Result<Vec<Message>> {
         let summary = self.summary(id, false)?;
         if locked(&self.empty_threads).iter().any(|t| t == id) {
