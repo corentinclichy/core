@@ -2403,3 +2403,92 @@ fn a_running_write_says_where_it_was_handed_over() {
     assert!(locked(&db.tickets.running).is_none());
     remove_db(&db);
 }
+
+#[test]
+fn an_email_is_found_by_its_message_id_from_the_list_alone() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX"], 1_000), ("b", &["INBOX"], 2_000)]);
+    fake.threads.lock().unwrap()[0].message_ids = vec!["<first@x>".into(), "<second@x>".into()];
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    for asked in ["<second@x>", " second@x ", "<first@x>"] {
+        assert_eq!(
+            db.find_message(asked).unwrap().as_deref(),
+            Some("a"),
+            "{asked}"
+        );
+    }
+    for not in ["<other@x>", "", "not one", "<SECOND@x>"] {
+        assert_eq!(db.find_message(not).unwrap(), None, "{not}");
+    }
+    // Listed again from a cache that kept no ids: the ones kept stay.
+    fake.threads.lock().unwrap()[0].message_ids.clear();
+    changed(&fake, &["a"]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    assert_eq!(db.find_message("<first@x>").unwrap().as_deref(), Some("a"));
+    remove_db(&db);
+}
+
+#[test]
+fn an_email_is_found_by_its_message_id_from_the_conversation_kept() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX"], 1_000)]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let mut old = fake.thread("a").unwrap().remove(0);
+    old.message_id = "<old@x>".into();
+    old.timestamp_ms -= 1;
+    let mut reply = fake.thread("a").unwrap().remove(0);
+    reply.message_id = "<reply@x>".into();
+    assert!(db.keep_thread("a", vec![old, reply]).unwrap());
+    // The latest message's and the one before it, though the list gave neither.
+    assert_eq!(db.find_message("<reply@x>").unwrap().as_deref(), Some("a"));
+    assert_eq!(db.find_message("<old@x>").unwrap().as_deref(), Some("a"));
+    remove_db(&db);
+}
+
+#[test]
+fn a_store_from_before_message_ids_finds_the_conversations_it_kept() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX"], 1_000)]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let mut message = fake.thread("a").unwrap().remove(0);
+    message.message_id = "<kept@x>".into();
+    assert!(db.keep_thread("a", vec![message]).unwrap());
+    // As an older version left it: no ids, never filled.
+    db.write(|tx| {
+        tx.execute("DELETE FROM message_ids", [])?;
+        tx.execute(
+            "DELETE FROM state WHERE key = ?1",
+            params![MESSAGE_IDS_FILLED],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(db.find_message("<kept@x>").unwrap(), None);
+    let path = db.path().to_path_buf();
+    db.close();
+    let db = Arc::new(MailStore::open_at(&path, DbKey::from_bytes([3; 32])).unwrap());
+    assert_eq!(db.find_message("<kept@x>").unwrap().as_deref(), Some("a"));
+    remove_db(&db);
+}
+
+#[test]
+fn a_row_names_its_latest_message_for_a_link() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX"], 1_000)]);
+    fake.threads.lock().unwrap()[0].message_ids = vec!["<first@x>".into(), "<latest@x>".into()];
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    // Read back from the store, before its messages are.
+    let row = db.page(View::Inbox, None, None, 10).unwrap().rows.remove(0);
+    assert_eq!(row.message_id(), Some("<latest@x>"));
+    assert_eq!(
+        db.thread("a").unwrap().unwrap().message_id(),
+        Some("<latest@x>")
+    );
+    // Once read, the latest message's own header.
+    let mut message = fake.thread("a").unwrap().remove(0);
+    message.message_id = "<read@x>".into();
+    assert!(db.keep_thread("a", vec![message]).unwrap());
+    let row = db.page(View::Inbox, None, None, 10).unwrap().rows.remove(0);
+    assert_eq!(row.message_id(), Some("<read@x>"));
+    remove_db(&db);
+}

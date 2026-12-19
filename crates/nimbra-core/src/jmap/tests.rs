@@ -2485,3 +2485,20 @@ fn a_thread_id_shaped_like_a_message_row_is_refused() {
     assert!(client.delete_thread(&hostile).is_err());
     assert_eq!(mailboxes_of(&fake, &hostile), [["Inbox"], ["Inbox"]]);
 }
+
+#[test]
+fn an_email_is_found_by_its_message_id_on_the_server() {
+    let fake = Fake::start();
+    let (ana, ben, _) = three_threads(&fake);
+    let client = fake.client();
+    // The reply in Ana's conversation, with or without its brackets; Ben's.
+    assert_eq!(
+        client.find_message("<a2@x.test>").unwrap(),
+        Some(ana.clone())
+    );
+    assert_eq!(client.find_message(" a1@x.test ").unwrap(), Some(ana));
+    assert_eq!(client.find_message("<b1@x.test>").unwrap(), Some(ben));
+    assert_eq!(client.find_message("<nobody@x.test>").unwrap(), None);
+    // Not a Message-ID: nothing is asked.
+    assert_eq!(client.find_message("not one").unwrap(), None);
+}

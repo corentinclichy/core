@@ -592,6 +592,11 @@ impl Provider for Delegated {
     }
 
     /// The account's own: search looks there alone.
+    /// The account's own mail: a link names an email the account was sent, not one in a
+    /// mailbox it was given (those are found when kept, `MailStore::find_message`).
+    fn find_message(&self, message_id: &str) -> Result<Option<String>> {
+        self.own.find_message(message_id)
+    }
     fn search_count(&self, query: &str) -> Result<Option<SearchCount>> {
         self.own.search_count(query)
     }

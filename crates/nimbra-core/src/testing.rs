@@ -126,6 +126,7 @@ impl Fake {
             labels: labels.iter().map(|l| l.to_string()).collect(),
             message_labels: vec![labels.iter().map(|l| l.to_string()).collect()],
             senders: vec![format!("{id}@example.com")],
+            message_ids: Vec::new(),
             has_attachments: None,
             has_invite: None,
             people: Vec::new(),

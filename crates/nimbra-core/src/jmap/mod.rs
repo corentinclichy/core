@@ -1379,6 +1379,9 @@ impl Provider for Client {
 
     /// Conversations, counted by the server (`calculateTotal`), exactly. An empty query is
     /// 0 with no request. Blocking (network: one `Email/query`).
+    fn find_message(&self, message_id: &str) -> Result<Option<String>> {
+        self.find_by_message_id(message_id)
+    }
     fn search_count(&self, query: &str) -> Result<Option<SearchCount>> {
         self.count_search(query)
     }

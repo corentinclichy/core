@@ -654,6 +654,12 @@ pub(crate) fn row(
             .iter()
             .map(|m| first_from(m).address.trim().to_lowercase())
             .collect(),
+        // JMAP gives them without their angle brackets (`Email::message_id`).
+        message_ids: messages
+            .iter()
+            .filter_map(|m| m.message_id.as_deref())
+            .filter_map(crate::mail::normal_message_id)
+            .collect(),
         has_attachments,
         has_invite,
         people,

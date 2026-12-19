@@ -1624,6 +1624,19 @@ impl Client {
     /// gives with its first page (`resultSizeEstimate`): one request of one thread's id,
     /// 10 quota units, at foreground priority. `None` when Gmail gives no estimate; an
     /// empty or blank query is `Some(0)`, exact, with no request. Blocking (network).
+    /// The thread with the email whose Message-ID this is (`Provider::find_message`):
+    /// one `threads.list` searching `rfc822msgid:`, Spam and Trash included, asking for the
+    /// thread's id alone. 10 quota units, at foreground priority. Blocking (network).
+    pub fn find_message(&self, message_id: &str) -> Result<Option<String>> {
+        let Some(request) = find_request(message_id) else {
+            return Ok(None);
+        };
+        let listing: Listing = crate::quota::with(crate::quota::Priority::Foreground, || {
+            self.send(request, None)
+        })?;
+        Ok(listing.threads.into_iter().next().map(|thread| thread.id))
+    }
+
     pub fn search_count(&self, query: &str) -> Result<Option<SearchCount>> {
         if query.trim().is_empty() {
             return Ok(Some(SearchCount::NONE));
@@ -3091,6 +3104,9 @@ impl Provider for Client {
     ) -> Result<Option<String>> {
         Client::page_after(self, view, label_id, count)
     }
+    fn find_message(&self, message_id: &str) -> Result<Option<String>> {
+        Client::find_message(self, message_id)
+    }
     fn search_count(&self, query: &str) -> Result<Option<SearchCount>> {
         Client::search_count(self, query)
     }
@@ -3837,6 +3853,8 @@ const METADATA: &[(&str, &str)] = &[
     ("metadataHeaders", "Date"),
     ("metadataHeaders", "Authentication-Results"),
     ("metadataHeaders", "Delivered-To"),
+    // Each message's, for links to it (`Summary::message_ids`).
+    ("metadataHeaders", "Message-ID"),
     (
         "fields",
         "id,messages(snippet,labelIds,internalDate,payload/headers)",
@@ -4198,6 +4216,11 @@ fn summary_of(thread: Thread, recipient: bool) -> Summary {
             .iter()
             .map(|m| address_of(m.header("From")).to_lowercase())
             .collect(),
+        message_ids: thread
+            .messages
+            .iter()
+            .filter_map(|m| crate::mail::normal_message_id(m.header("Message-ID")))
+            .collect(),
         // Not in the metadata: asked for a run of rows at a time (`Client::attachment_flags`).
         has_attachments: None,
         has_invite: None,
@@ -4284,6 +4307,22 @@ fn search_query(query: Option<&str>) -> Result<String> {
 
 /// The request for a search's count: `threads.list` with the same `q` as the search's
 /// list (`Client::list`), one thread, and only the estimate in the answer.
+/// The search for the email with this Message-ID (`Client::find_message`): its thread's id
+/// alone, Spam and Trash included. `None` when it is not a Message-ID.
+fn find_request(message_id: &str) -> Option<crate::http::Request> {
+    let id = crate::mail::normal_message_id(message_id)?;
+    // Gmail's search takes it without its angle brackets.
+    let bare = &id[1..id.len() - 1];
+    Some(
+        http()
+            .get(&format!("{API}/threads"))
+            .query("maxResults", "1")
+            .query("includeSpamTrash", "true")
+            .query("fields", "threads(id)")
+            .query("q", &format!("rfc822msgid:{bare}")),
+    )
+}
+
 fn count_request(query: &str) -> Result<crate::http::Request> {
     Ok(http()
         .get(&format!("{API}/threads"))
@@ -5202,6 +5241,28 @@ mod tests {
     }
 
     #[test]
+    fn an_email_is_looked_for_by_its_message_id_alone() {
+        let request = find_request(" <CAF1+x@mail.gmail.com> ").unwrap();
+        assert_eq!(request.method(), "GET");
+        let url = request.request_url().unwrap();
+        assert!(url.path().ends_with("/gmail/v1/users/me/threads"));
+        assert_eq!(
+            url.query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect::<Vec<_>>(),
+            [
+                ("maxResults", "1"),
+                ("includeSpamTrash", "true"),
+                ("fields", "threads(id)"),
+                ("q", "rfc822msgid:CAF1+x@mail.gmail.com"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+        // Not a Message-ID: nothing is asked.
+        assert!(find_request("not one").is_none());
+    }
+
+    #[test]
     fn a_search_count_asks_for_the_estimate_of_the_searchs_own_query() {
         let request = count_request("  from:ana invoice ").unwrap();
         assert_eq!(request.method(), "GET");
@@ -5789,6 +5850,7 @@ mod tests {
                 .map(|m| m.iter().map(|l| l.to_string()).collect())
                 .collect(),
             senders: Vec::new(),
+            message_ids: Vec::new(),
             has_attachments: None,
             has_invite: None,
             people: Vec::new(),
@@ -5922,6 +5984,7 @@ mod tests {
                 .map(|m| m.iter().map(|l| l.to_string()).collect())
                 .collect(),
             senders: Vec::new(),
+            message_ids: Vec::new(),
             has_attachments: None,
             has_invite: None,
             people: Vec::new(),

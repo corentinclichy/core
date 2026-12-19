@@ -35,6 +35,9 @@
 //!   `settings`, `mailto`,
 //!   `signin_page`: address suggestions, blocked senders, signatures, preferences, email
 //!   links and the page a desktop sign-in ends on.
+//! - `links`: links to an email by its Message-ID (`nimbra://message/…`, as Apple Mail's
+//!   `message://`), found again through the store's index and each provider
+//!   (`docs/links.md`).
 //! - `system_contacts`: Apple Contacts as the app hands them over, for suggestions, people
 //!   search and sender pictures.
 //! - `push` (iOS only): new mail pushed the moment it arrives, through Nimbra's push server
@@ -62,6 +65,7 @@ pub mod imap_mail;
 pub mod jmap;
 pub mod label_colors;
 pub mod leaving;
+pub mod links;
 pub mod listing;
 pub mod mail;
 pub mod mailstore;

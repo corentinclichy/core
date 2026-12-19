@@ -584,6 +584,26 @@ impl MailStore {
         Some(label.shared.is_some())
     }
 
+    /// The kept thread that holds the email with this Message-ID (`links`): its id, a
+    /// thread's even when the email was kept as a row of its own (`mail::thread_of_row`),
+    /// the newest when several have it. `None` when no kept row or contents name it, or it
+    /// is not a Message-ID. Blocking (disk), never the network.
+    pub fn find_message(&self, message_id: &str) -> Result<Option<String>> {
+        let Some(id) = mail::normal_message_id(message_id) else {
+            return Ok(None);
+        };
+        let found: Option<String> = self.read(move |db| {
+            Ok(db
+                .prepare_cached(
+                    "SELECT t.id FROM message_ids m JOIN threads t ON t.rowid = m.thread
+                     WHERE m.message_id = ?1 ORDER BY t.timestamp_ms DESC LIMIT 1",
+                )?
+                .query_row(params![id], |row| row.get(0))
+                .optional()?)
+        })?;
+        Ok(found.map(|row| mail::thread_of_row(&row).to_string()))
+    }
+
     /// A thread as kept: its row, with its messages when they are kept and still current.
     /// Blocking (disk).
     pub fn thread(&self, thread_id: &str) -> Result<Option<Row>> {
@@ -1103,8 +1123,9 @@ const LEFT_SPAM_AND_TRASH: &str = "left_spam_and_trash";
 /// Fixes, once, what earlier versions kept wrongly. A flag in `state` rather than a schema
 /// version, so a database tidied this way still opens in those versions.
 fn tidy(connection: &mut Connection) -> Result<()> {
-    keep_attachments(connection)?;
+    keep_columns(connection)?;
     keep_listed(connection)?;
+    keep_message_ids(connection)?;
     forget_misnamed(connection)?;
     if get_value::<bool>(connection, LEFT_SPAM_AND_TRASH)?.is_some() {
         return Ok(());
@@ -1146,13 +1167,19 @@ fn forget_misnamed(connection: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-/// Adds `threads.attachments` and `threads.invite` (`Summary::has_attachments`,
-/// `Summary::has_invite`: 1, 0, or NULL when not known) to a database made before they
-/// were, once. Columns older versions do not name, so the database still opens in them.
-/// Rows kept before them are NULL until an app asks for them (`attachment_flags`), as it
-/// does for any row shown that does not know.
-fn keep_attachments(connection: &mut Connection) -> Result<()> {
-    for column in ["attachments", "invite"] {
+/// Adds to a database made before them, once, the `threads` columns that came later:
+/// `attachments` and `invite` (`Summary::has_attachments`, `Summary::has_invite`: 1, 0, or
+/// NULL when not known), and `message_id` (the latest message's Message-ID, from
+/// `Summary::message_ids`, for a link to the row). Columns older versions do not name, so
+/// the database still opens in them. Rows kept before them are NULL: the flags until an app
+/// asks for them (`attachment_flags`), as it does for any row shown that does not know;
+/// the Message-ID until the row is listed again.
+fn keep_columns(connection: &mut Connection) -> Result<()> {
+    for (column, kind) in [
+        ("attachments", "INTEGER"),
+        ("invite", "INTEGER"),
+        ("message_id", "TEXT"),
+    ] {
         let has: bool = connection.query_row(
             "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1",
             [column],
@@ -1160,7 +1187,7 @@ fn keep_attachments(connection: &mut Connection) -> Result<()> {
         )?;
         if !has {
             connection.execute(
-                &format!("ALTER TABLE threads ADD COLUMN {column} INTEGER"),
+                &format!("ALTER TABLE threads ADD COLUMN {column} {kind}"),
                 [],
             )?;
         }
@@ -1182,6 +1209,64 @@ fn keep_listed(connection: &mut Connection) -> Result<()> {
          ) WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS listed_time ON listed (timestamp_ms DESC);",
     )?;
+    Ok(())
+}
+
+/// The state key marking `message_ids` filled from the contents kept before it was.
+const MESSAGE_IDS_FILLED: &str = "message_ids_filled";
+
+/// Adds the `message_ids` table (`MailStore::find_message`): each kept message's
+/// Message-ID and the row it is in, filled as rows and contents are kept (`put_message_ids`).
+/// A table older versions do not name, so the database still opens in them; its rows go
+/// with their thread's. The first time, it is filled from the contents already kept, in
+/// SQL (reading them in Rust would hold the opening up on a large store).
+fn keep_message_ids(connection: &mut Connection) -> Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS message_ids (
+           message_id TEXT NOT NULL,
+           thread INTEGER NOT NULL REFERENCES threads (rowid) ON DELETE CASCADE,
+           PRIMARY KEY (message_id, thread)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS message_ids_thread ON message_ids (thread);",
+    )?;
+    // Each message's header in the kept contents (`Content`): the latest's, the earlier
+    // ones' and those set aside. Only what reads as a Message-ID (in angle brackets, no
+    // space), trimmed as `mail::normal_message_id` keeps them.
+    once(
+        connection,
+        MESSAGE_IDS_FILLED,
+        "INSERT OR IGNORE INTO message_ids (message_id, thread)
+         SELECT id, thread FROM (
+           SELECT trim(json_extract(CAST(data AS TEXT), '$.header.message_id')) AS id,
+             thread FROM contents WHERE json_valid(CAST(data AS TEXT))
+           UNION ALL
+           SELECT trim(json_extract(e.value, '$.header.message_id')), c.thread
+             FROM contents c, json_each(CAST(c.data AS TEXT), '$.earlier') e
+             WHERE json_valid(CAST(c.data AS TEXT))
+           UNION ALL
+           SELECT trim(json_extract(e.value, '$.header.message_id')), c.thread
+             FROM contents c, json_each(CAST(c.data AS TEXT), '$.aside') e
+             WHERE json_valid(CAST(c.data AS TEXT))
+         )
+         WHERE id LIKE '<%>' AND length(id) BETWEEN 3 AND 998 AND instr(id, ' ') = 0
+           AND instr(substr(id, 2, length(id) - 2), '<') = 0
+           AND instr(substr(id, 2, length(id) - 2), '>') = 0",
+    )
+}
+
+/// Keeps `ids` (Message-IDs, put in `mail::normal_message_id`'s form here) as the
+/// messages of row `rowid`. Ids kept before stay: a row written again with fewer (from a
+/// cache that kept none) loses none, and a thread that goes takes its ids with it.
+fn put_message_ids<'a>(
+    tx: &Transaction,
+    rowid: i64,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let mut insert = tx
+        .prepare_cached("INSERT OR IGNORE INTO message_ids (message_id, thread) VALUES (?1, ?2)")?;
+    for id in ids.into_iter().filter_map(mail::normal_message_id) {
+        insert.execute(params![id, rowid])?;
+    }
     Ok(())
 }
 
@@ -1912,7 +1997,8 @@ fn prune_listed(tx: &Transaction) -> Result<()> {
 const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain, t.recipient,
     t.recipient_address, t.subject, t.snippet, t.timestamp_ms, t.message_count, t.unread,
     t.starred, t.labels, t.message_labels, t.senders, t.history,
-    c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments, t.invite";
+    c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments, t.invite,
+    t.message_id";
 
 /// How `threads.authenticity` keeps it (NULL, for rows kept before it was, is `Unknown`).
 fn authenticity_text(authenticity: mail::Authenticity) -> Option<&'static str> {
@@ -1968,6 +2054,9 @@ fn read_stored(row: &rusqlite::Row) -> rusqlite::Result<Kept> {
             labels: json(row.get(13)?),
             message_labels: json(row.get(14)?),
             senders: json(row.get(15)?),
+            // The latest message's alone (`threads.message_id`); every message's is in
+            // `message_ids`, for `find_message`.
+            message_ids: row.get::<_, Option<String>>(24)?.into_iter().collect(),
             has_attachments: row.get::<_, Option<i64>>(22)?.map(|n| n != 0),
             has_invite: row.get::<_, Option<i64>>(23)?.map(|n| n != 0),
             people: Vec::new(),
@@ -2038,9 +2127,9 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
         "INSERT INTO threads (id, sender, sender_address, brand_domain, recipient,
            recipient_address, subject, snippet, timestamp_ms, message_count, unread, starred,
            labels, message_labels, senders, fetched_ms, authenticity, attachments,
-           invite)
+           invite, message_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-           ?19)
+           ?19, ?20)
          ON CONFLICT (id) DO UPDATE SET
            sender = excluded.sender, sender_address = excluded.sender_address,
            brand_domain = excluded.brand_domain, authenticity = excluded.authenticity,
@@ -2058,7 +2147,8 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
            invite = CASE
              WHEN excluded.timestamp_ms <> timestamp_ms
                OR excluded.message_count <> message_count THEN excluded.invite
-             ELSE coalesce(excluded.invite, invite) END
+             ELSE coalesce(excluded.invite, invite) END,
+           message_id = coalesce(excluded.message_id, message_id)
          RETURNING rowid",
         params![
             summary.id,
@@ -2080,6 +2170,10 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
             authenticity_text(summary.authenticity),
             summary.has_attachments,
             summary.has_invite,
+            summary
+                .message_ids
+                .last()
+                .and_then(|id| mail::normal_message_id(id)),
         ],
         |row| row.get(0),
     )?;
@@ -2091,6 +2185,7 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
         "UPDATE members SET timestamp_ms = ?2 WHERE thread = ?1",
         params![rowid, summary.timestamp_ms],
     )?;
+    put_message_ids(tx, rowid, summary.message_ids.iter().map(String::as_str))?;
     index(tx, rowid)?;
     Ok(rowid)
 }
@@ -2240,6 +2335,10 @@ fn put_content(tx: &Transaction, id: &str, content: &Content, html: Option<&str>
             now_ms()
         ],
     )?;
+    let headers = std::iter::once(&content.header)
+        .chain(content.earlier.iter().map(|e| &e.header))
+        .chain(content.aside.iter().map(|e| &e.header));
+    put_message_ids(tx, kept.rowid, headers.map(|h| h.message_id.as_str()))?;
     index(tx, kept.rowid)?;
     Ok(true)
 }

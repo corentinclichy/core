@@ -1764,6 +1764,20 @@ pub fn searches_anywhere(query: &str) -> bool {
         .any(|word| word.eq_ignore_ascii_case(ANYWHERE))
 }
 
+/// A Message-ID in the one form Nimbra keeps and compares them in: trimmed, in angle
+/// brackets (added when it came without), or `None` when it is not one (`is_message_id`).
+/// Its letters keep their case: a Message-ID's left part is case-sensitive.
+pub fn normal_message_id(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let inner = raw
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        .unwrap_or(raw)
+        .trim();
+    let id = format!("<{inner}>");
+    (!inner.is_empty() && !inner.contains(['<', '>']) && is_message_id(&id)).then_some(id)
+}
+
 pub(crate) fn is_message_id(value: &str) -> bool {
     value.len() <= 998
         && value.starts_with('<')
@@ -2069,6 +2083,11 @@ pub struct Summary {
     /// Each message's sender, as a bare lowercase address (for blocked senders).
     #[serde(default)]
     pub senders: Vec<String>,
+    /// Its messages' Message-IDs (`normal_message_id`), for links to an email (`links`):
+    /// the store keeps them (`MailStore::find_message`). Empty when the provider gave none,
+    /// or for a row kept before they were asked for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub message_ids: Vec<String>,
     /// Whether any of its messages has files attached other than an invitation's calendar
     /// (`is_invite_file`; images shown in the body are not files either), for a paperclip:
     /// an invitation alone shows only its calendar (`has_invite`). Gmail answers it for a
@@ -2557,6 +2576,18 @@ pub trait Provider: Send + Sync {
         _newest_ms: i64,
     ) -> Result<Vec<Attached>> {
         Ok(vec![Attached::default(); ids.len()])
+    }
+    /// The thread that holds the email with this Message-ID (`links`), asked of the server
+    /// for one not kept here (`MailStore::find_message` is asked first): its id as `thread`
+    /// takes it, or `None` when the account has no such email. Only finds, never changes.
+    /// - Gmail: one `threads.list` with `rfc822msgid:` (network, 10 quota units).
+    /// - IMAP: a UID SEARCH HEADER Message-ID in All Mail where the server has one, else
+    ///   in the Inbox, Sent and Archive, then the other folders, until it is found
+    ///   (network).
+    /// - JMAP: one `Email/query` with a header filter and an `Email/get` (network).
+    /// - Others: none (`None`).
+    fn find_message(&self, _message_id: &str) -> Result<Option<String>> {
+        Ok(None)
     }
     /// A thread's messages, oldest first.
     fn thread(&self, id: &str) -> Result<Vec<Message>>;

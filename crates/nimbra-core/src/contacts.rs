@@ -722,6 +722,9 @@ impl<P: Provider> Provider for Learning<P> {
     ) -> Result<Option<String>> {
         self.inner.page_after(view, label_id, count)
     }
+    fn find_message(&self, message_id: &str) -> Result<Option<String>> {
+        self.inner.find_message(message_id)
+    }
     fn search_count(&self, query: &str) -> Result<Option<SearchCount>> {
         self.inner.search_count(query)
     }
@@ -1099,6 +1102,7 @@ mod tests {
             labels: vec!["INBOX".into(), "DRAFT".into()],
             message_labels: vec![vec!["INBOX".into()], vec!["DRAFT".into()]],
             senders: Vec::new(),
+            message_ids: Vec::new(),
             has_attachments: None,
             has_invite: None,
             people: vec![

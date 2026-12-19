@@ -404,6 +404,32 @@ impl Client {
         }
     }
 
+    /// The thread of the email with this Message-ID (`Provider::find_message`): one
+    /// `Email/query` with a header filter, its first email's thread from an `Email/get`.
+    /// Blocking (network).
+    pub(super) fn find_by_message_id(&self, message_id: &str) -> Result<Option<String>> {
+        let Some(message_id) = crate::mail::normal_message_id(message_id) else {
+            return Ok(None);
+        };
+        let account = self.account_id()?;
+        let mut batch = Batch::new();
+        let query = batch.add(
+            "Email/query",
+            json!({ "accountId": account,
+                "filter": { "header": ["Message-ID", message_id] }, "limit": 1 }),
+        );
+        let got = batch.add(
+            "Email/get",
+            json!({ "accountId": account, "#ids": back(&query, "Email/query", "/ids"),
+                "properties": ["id", "threadId"] }),
+        );
+        let answers = self.call(&batch)?;
+        Ok(emails_in(answers.of(&got, "Email/get")?)
+            .into_iter()
+            .map(|email| email.thread_id)
+            .find(|thread| !thread.is_empty()))
+    }
+
     /// Whether a mailbox holds a message with this Message-ID. Blocking (network).
     pub(super) fn in_mailbox_by_message_id(&self, mailbox: &str, message_id: &str) -> Result<bool> {
         if !crate::mail::is_message_id(message_id) {

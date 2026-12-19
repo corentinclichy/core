@@ -1885,6 +1885,18 @@ impl Drop for Client {
 }
 
 impl Client {
+    /// The thread of the indexed message with this Message-ID (`normal_message_id`'s
+    /// form, as the index keeps them), if one is. Memory only.
+    fn indexed_thread(&self, message_id: &str) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .folders
+            .values()
+            .flat_map(|folder| folder.messages.values())
+            .find(|entry| entry.message_id == message_id)
+            .map(|entry| entry.thread.clone())
+    }
+
     pub fn new(account: String, email: String, servers: Servers, credential: Credential) -> Self {
         Client {
             account,
@@ -2864,7 +2876,7 @@ impl Client {
                 let message_id = if crate::mail::is_message_id(&headers.message_id) {
                     headers.message_id.clone()
                 } else {
-                    format!("<{key}@nimbra.invalid>")
+                    format!("<{key}@{MADE_UP_DOMAIN}>")
                 };
                 let timestamp_ms = crate::mail::shown_time(
                     Some(headers.timestamp_ms),
@@ -5730,6 +5742,30 @@ impl Provider for Client {
     /// command sent; otherwise counted by SEARCH alone in the folders a search looks in.
     /// An empty query, or one with nothing IMAP can search for, finds nothing: exactly 0,
     /// with no command sent.
+    /// The index first (every listed message's Message-ID, no network), then a UID SEARCH
+    /// HEADER Message-ID in the folders most likely to hold it, a group at a time, stopping
+    /// at the first that does (`find_places`); what is found is indexed as a search's is.
+    fn find_message(&self, message_id: &str) -> Result<Option<String>> {
+        let Some(id) = crate::mail::normal_message_id(message_id) else {
+            return Ok(None);
+        };
+        if let Some(thread) = self.indexed_thread(&id) {
+            return Ok(Some(thread));
+        }
+        let criteria = format!("HEADER Message-ID {}", quote(&id)?);
+        self.with(true, |connection| {
+            let folders = self.folders(connection)?;
+            let gmail = self.gmail_way(&folders).is_some();
+            for group in find_places(&folders, gmail) {
+                let (found, _) = self.search_folders(connection, &group, &criteria)?;
+                if let Some((thread, _)) = found.into_iter().next() {
+                    return Ok(Some(thread));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     fn search_count(&self, query: &str) -> Result<Option<SearchCount>> {
         if query.trim().is_empty() {
             return Ok(Some(SearchCount::NONE));
@@ -7840,10 +7876,55 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
             .iter()
             .map(|m| m.from.address.trim().to_lowercase())
             .collect(),
+        message_ids: messages
+            .iter()
+            .filter_map(|m| real_message_id(&m.message_id))
+            .collect(),
         has_attachments,
         has_invite,
         people,
     }
+}
+
+/// Where to look for an email by its Message-ID (`Provider::find_message`), a group at a
+/// time, most likely first: on Gmail's servers All Mail (every message but Spam and
+/// Trash), then those two; elsewhere the Inbox, Sent and the Archive, then every other
+/// folder of the account's own (never a shared mailbox's).
+fn find_places(folders: &[Folder], gmail: bool) -> Vec<Vec<Folder>> {
+    let of = |roles: &[Role]| -> Vec<Folder> {
+        folders
+            .iter()
+            .filter(|f| roles.contains(&f.role))
+            .cloned()
+            .collect()
+    };
+    let first: &[Role] = if gmail {
+        &[Role::All]
+    } else {
+        &[Role::Inbox, Role::Sent, Role::Archive]
+    };
+    let then = folders
+        .iter()
+        .filter(|f| f.role != Role::Shared && !first.contains(&f.role))
+        .filter(|f| !gmail || matches!(f.role, Role::Trash | Role::Junk))
+        .cloned()
+        .collect();
+    [of(first), then]
+        .into_iter()
+        .filter(|group: &Vec<Folder>| !group.is_empty())
+        .collect()
+}
+
+/// The domain of the Message-ID made up for a message that came without one
+/// (`<key@nimbra.invalid>`, `.invalid` being reserved for names that are never real).
+const MADE_UP_DOMAIN: &str = "nimbra.invalid";
+
+/// A message's Message-ID for links to it (`Summary::message_ids`): its own, never one made
+/// up for a message that came without (`MADE_UP_DOMAIN`), which no other app or device
+/// would know.
+fn real_message_id(message_id: &str) -> Option<String> {
+    crate::mail::normal_message_id(message_id)
+        .filter(|id| !id.ends_with(&format!("@{MADE_UP_DOMAIN}>")))
 }
 
 /// The id of the thread a message is in, as the listing names it: its first References,
@@ -9339,6 +9420,50 @@ mod exchange_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_email_is_looked_for_where_it_most_likely_is() {
+        let names = |groups: Vec<Vec<Folder>>| -> Vec<Vec<String>> {
+            groups
+                .into_iter()
+                .map(|g| g.into_iter().map(|f| f.name).collect())
+                .collect()
+        };
+        let folders = vec![
+            Folder::own("INBOX", Role::Inbox),
+            Folder::own("Sent", Role::Sent),
+            Folder::own("Drafts", Role::Drafts),
+            Folder::own("Archive", Role::Archive),
+            Folder::own("Trash", Role::Trash),
+            Folder::own("Projects", Role::Label),
+            Folder::own("Others/Team", Role::Shared),
+        ];
+        assert_eq!(
+            names(find_places(&folders, false)),
+            vec![
+                vec!["INBOX", "Sent", "Archive"],
+                vec!["Drafts", "Trash", "Projects"],
+            ]
+        );
+        // Gmail's servers: All Mail holds all but Spam and Trash.
+        let gmail = vec![
+            Folder::own("INBOX", Role::Inbox),
+            Folder::own("[Gmail]/All Mail", Role::All),
+            Folder::own("[Gmail]/Spam", Role::Junk),
+            Folder::own("[Gmail]/Trash", Role::Trash),
+            Folder::own("Work", Role::Label),
+        ];
+        assert_eq!(
+            names(find_places(&gmail, true)),
+            vec![
+                vec!["[Gmail]/All Mail"],
+                vec!["[Gmail]/Spam", "[Gmail]/Trash"]
+            ]
+        );
+        // A message made up an id for is never linked to.
+        assert_eq!(real_message_id("<k1@nimbra.invalid>"), None);
+        assert_eq!(real_message_id(" <a@x> ").as_deref(), Some("<a@x>"));
+    }
 
     #[test]
     fn a_refused_microsoft_token_says_what_the_server_said() {

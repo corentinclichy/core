@@ -217,6 +217,10 @@ pub struct Row {
     /// For a message listed on its own (`Provider::messages_page`), the provider's id of
     /// the message (`mail::message_row`); `None` for a conversation's row.
     pub message: Option<String>,
+    /// The latest message's Message-ID, as the list gave it (`Summary::message_ids`), for a
+    /// link to the row before its messages are read (`Row::message_id`). `None` when the
+    /// provider gave none, or for a row kept before they were asked for.
+    pub latest_message_id: Option<String>,
     pub sender: String,
     /// The address of whoever `sender` names (`Summary::sender_address`). Empty for rows
     /// kept before it was (until the thread changes) and for sample data.
@@ -279,9 +283,19 @@ pub struct Row {
 
 impl Row {
     /// A list row for a thread. Its messages are filled in by [`Row::fill`].
+    /// The Message-ID a link to this row names (`links::message_link`): the latest
+    /// message's, from its header once its messages are read, else as the list gave it.
+    /// `None` when neither is known.
+    pub fn message_id(&self) -> Option<&str> {
+        Some(self.header.message_id.as_str())
+            .filter(|id| !id.is_empty())
+            .or(self.latest_message_id.as_deref())
+    }
+
     pub fn from_summary(summary: Summary) -> Self {
         Row {
             message: mail::message_row(&summary.id).map(|(_, message)| message.to_string()),
+            latest_message_id: summary.message_ids.last().cloned(),
             id: Some(summary.id),
             participants: summary.sender.clone(),
             sender: summary.sender,
@@ -1959,6 +1973,7 @@ mod tests {
             labels: labels.iter().map(|l| l.to_string()).collect(),
             message_labels: vec![labels.iter().map(|l| l.to_string()).collect()],
             senders: Vec::new(),
+            message_ids: Vec::new(),
             has_attachments: None,
             has_invite: None,
             people: Vec::new(),

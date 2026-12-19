@@ -158,7 +158,25 @@ CREATE VIRTUAL TABLE search USING fts5 (
 -- Account-wide state, as JSON values: "history" (the change feed point every mailbox
 -- follows), "window" (how long mail is kept), "imported".
 CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+-- Each kept message's Message-ID and the thread it is in, for links to an email
+-- (`docs/links.md`, `MailStore::find_message`). Filled from the list (`Summary::message_ids`)
+-- and from kept contents (every message's header), never emptied by a row written again
+-- without them; a thread's go with it.
+CREATE TABLE message_ids (
+  message_id TEXT NOT NULL,                -- `mail::normal_message_id`: "<…>"
+  thread     INTEGER NOT NULL REFERENCES threads (rowid) ON DELETE CASCADE,
+  PRIMARY KEY (message_id, thread)
+) WITHOUT ROWID;
+CREATE INDEX message_ids_thread ON message_ids (thread);
 ```
+
+Added later, as columns and tables older versions do not name (`tidy`, each once), so a
+database still opens in the version before: `threads.attachments` and `threads.invite`
+(1, 0 or NULL), `threads.message_id` (the latest message's Message-ID, for a link to a row
+not read yet, `Row::message_id`), the `listed` table, and `message_ids` above. The first
+time `message_ids` is made it is filled from the contents already kept, in SQL
+(`json_each` over `contents.data`), so opening a large store is not held up.
 
 Why one content record per thread rather than a row per message: both apps work thread
 by thread (`Row`), the content's shape is exactly `Row`'s (so old view caches import as
@@ -385,6 +403,7 @@ let synced: Synced = mailstore::sync(&*client, &db, &count_ids)?;
 db.keep_thread(thread_id, messages)?;      // after Provider::thread; false if not kept
 db.keep_content(&row)?;                    // a loaded Row as the app holds it
 let row: Option<Row> = db.thread(thread_id)?;
+let thread: Option<String> = db.find_message("<id@host>")?;   // a link's email (docs/links.md)
 db.relabel(thread_id, &["STARRED"], &["INBOX"])?;   // a change the app just made
 db.relabel_soon(thread_id, add, remove);   // the same without waiting, in order (main thread)
 db.keep_content_soon(row);                 // keep_content without waiting
