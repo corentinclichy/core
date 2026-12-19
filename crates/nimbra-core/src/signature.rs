@@ -506,7 +506,8 @@ fn unescape(text: &str) -> String {
 }
 
 /// Whether the formatted text editor can edit this signature without dropping anything
-/// (images, tables, styles, fonts and the like are only kept by the HTML view).
+/// (images from the web, tables, styles, fonts and the like are only kept by the HTML
+/// view). Its own pictures (`signature_pictures`) it places and sizes itself.
 pub fn fits_text_editor(html: &str) -> bool {
     let html = clean(html);
     let fragment = Html::parse_fragment(&html);
@@ -522,6 +523,12 @@ pub fn fits_text_editor(html: &str) -> bool {
                     attr == "style" && edited_style(element.value().attr("style").unwrap_or(""))
                         || name == "a" && attr == "href"
                         || name == "font" && matches!(attr, "color" | "size" | "face")
+                        || name == "img"
+                            && matches!(attr, "src" | "alt" | "width" | "height" | "border")
+                            && element
+                                .value()
+                                .attr("src")
+                                .is_some_and(|src| crate::signature_pictures::id_of(src).is_some())
                 })
         })
 }
@@ -1850,6 +1857,7 @@ mod tests {
             // Written as both cleans write it: the text editor keeps it as it is.
             assert_eq!(clean(&html), html, "{placement:?}");
             assert_eq!(clean_simple(&html), html, "{placement:?}");
+            assert!(fits_text_editor(&html), "{placement:?}");
             assert!(
                 html.starts_with(&format!("<div><img src=\"nimbra-sig:{}\"", "a".repeat(64))),
                 "{html}"
@@ -1902,6 +1910,15 @@ mod tests {
             "<div>Ana</div><div><img src=\"nimbra-sig:{id}\" alt=\"Logo\" width=\"200\" height=\"53\"></div><div>Street 1</div>"
         );
         assert_eq!(clean_simple(&html), html);
+        assert!(fits_text_editor(&html));
+        // Full width, as a share of the message.
+        let full = format!("<div><img src=\"nimbra-sig:{id}\" width=\"100%\"></div>");
+        assert_eq!(clean_simple(&full), full);
+        assert!(fits_text_editor(&full));
+        // A picture from the web is still for the HTML view.
+        assert!(!fits_text_editor(
+            "<div><img src=\"https://e.com/l.png\"></div>"
+        ));
         // Linked, too.
         let linked =
             format!("<div><a href=\"https://nimbra.me/\"><img src=\"nimbra-sig:{id}\"></a></div>");

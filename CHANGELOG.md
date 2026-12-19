@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Fixed
+- `signature::fits_text_editor` says yes to a signature with its own pictures (`nimbra-sig:`, with `alt`, `width`, `height` or `border`) in its text, as 0.1.98 puts them there: such a signature opened in the app's HTML view only, as if the text editor could not keep it. An image from the web still sends it to the HTML view. A picture's `width` may be a share of the message (`100%`), which every clean keeps.
+
 ## [0.1.98] - 2026-12-19
 
 ### Breaking
