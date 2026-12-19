@@ -1620,10 +1620,6 @@ impl Client {
         Ok(self.list(view, label_id, count, None)?.next_page_token)
     }
 
-    /// How many threads Gmail's search finds for `query`, by the estimate `threads.list`
-    /// gives with its first page (`resultSizeEstimate`): one request of one thread's id,
-    /// 10 quota units, at foreground priority. `None` when Gmail gives no estimate; an
-    /// empty or blank query is `Some(0)`, exact, with no request. Blocking (network).
     /// The thread with the email whose Message-ID this is (`Provider::find_message`):
     /// one `threads.list` searching `rfc822msgid:`, Spam and Trash included, asking for the
     /// thread's id alone. 10 quota units, at foreground priority. Blocking (network).
@@ -1637,6 +1633,10 @@ impl Client {
         Ok(listing.threads.into_iter().next().map(|thread| thread.id))
     }
 
+    /// How many threads Gmail's search finds for `query`, by the estimate `threads.list`
+    /// gives with its first page (`resultSizeEstimate`): one request of one thread's id,
+    /// 10 quota units, at foreground priority. `None` when Gmail gives no estimate; an
+    /// empty or blank query is `Some(0)`, exact, with no request. Blocking (network).
     pub fn search_count(&self, query: &str) -> Result<Option<SearchCount>> {
         if query.trim().is_empty() {
             return Ok(Some(SearchCount::NONE));
@@ -4305,8 +4305,6 @@ fn search_query(query: Option<&str>) -> Result<String> {
     Ok(query.gmail(crate::query::today(), crate::query::midnight))
 }
 
-/// The request for a search's count: `threads.list` with the same `q` as the search's
-/// list (`Client::list`), one thread, and only the estimate in the answer.
 /// The search for the email with this Message-ID (`Client::find_message`): its thread's id
 /// alone, Spam and Trash included. `None` when it is not a Message-ID.
 fn find_request(message_id: &str) -> Option<crate::http::Request> {
@@ -4323,6 +4321,8 @@ fn find_request(message_id: &str) -> Option<crate::http::Request> {
     )
 }
 
+/// The request for a search's count: `threads.list` with the same `q` as the search's
+/// list (`Client::list`), one thread, and only the estimate in the answer.
 fn count_request(query: &str) -> Result<crate::http::Request> {
     Ok(http()
         .get(&format!("{API}/threads"))

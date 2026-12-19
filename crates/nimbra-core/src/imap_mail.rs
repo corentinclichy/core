@@ -5737,11 +5737,6 @@ impl Provider for Client {
         })
     }
 
-    /// The messages (not conversations) that match, so not exact as conversations. Right
-    /// after the same search (within `SEARCH_TOTAL_FRESH`), the total it found, with no
-    /// command sent; otherwise counted by SEARCH alone in the folders a search looks in.
-    /// An empty query, or one with nothing IMAP can search for, finds nothing: exactly 0,
-    /// with no command sent.
     /// The index first (every listed message's Message-ID, no network), then a UID SEARCH
     /// HEADER Message-ID in the folders most likely to hold it, a group at a time, stopping
     /// at the first that does (`find_places`); what is found is indexed as a search's is.
@@ -5766,6 +5761,11 @@ impl Provider for Client {
         })
     }
 
+    /// The messages (not conversations) that match, so not exact as conversations. Right
+    /// after the same search (within `SEARCH_TOTAL_FRESH`), the total it found, with no
+    /// command sent; otherwise counted by SEARCH alone in the folders a search looks in.
+    /// An empty query, or one with nothing IMAP can search for, finds nothing: exactly 0,
+    /// with no command sent.
     fn search_count(&self, query: &str) -> Result<Option<SearchCount>> {
         if query.trim().is_empty() {
             return Ok(Some(SearchCount::NONE));
