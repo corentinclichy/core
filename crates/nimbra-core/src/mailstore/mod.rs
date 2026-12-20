@@ -2183,12 +2183,20 @@ fn stored_thread(db: &Connection, id: &str) -> Result<Option<Kept>> {
 /// entry. A kept content made for another snippet or message count goes: the thread
 /// changed. So does one of a thread whose date moved with neither (a draft saved again,
 /// or sent). Its rowid.
+///
+/// The search entry is made again only when what it is made of changed (`INDEXED`, or a
+/// kept content gone), or the thread has none: making it reads the thread's kept HTML,
+/// every quoted reply in it, so doing it for each thread a page lists again unchanged
+/// held the database for a minute on a big account. A change to how entries are made
+/// (`index`, `Content::text_into`) indexes the kept threads again once, as
+/// `QUOTES_INDEXED` does.
 fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str)>) -> Result<i64> {
-    tx.execute(
+    let before = indexed_of(tx, &summary.id)?;
+    let mut changed = tx.execute(
         "DELETE FROM contents WHERE thread =
            (SELECT rowid FROM threads WHERE id = ?1 AND timestamp_ms <> ?2)",
         params![summary.id, summary.timestamp_ms],
-    )?;
+    )? > 0;
     let rowid: i64 = tx.query_row(
         "INSERT INTO threads (id, sender, sender_address, brand_domain, recipient,
            recipient_address, subject, snippet, timestamp_ms, message_count, unread, starred,
@@ -2247,16 +2255,28 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
         ],
         |row| row.get(0),
     )?;
-    tx.execute(
+    changed |= tx.execute(
         "DELETE FROM contents WHERE thread = ?1 AND (snippet <> ?2 OR message_count <> ?3)",
         params![rowid, summary.snippet, summary.message_count as i64],
-    )?;
+    )? > 0;
     tx.execute(
         "UPDATE members SET timestamp_ms = ?2 WHERE thread = ?1",
         params![rowid, summary.timestamp_ms],
     )?;
     put_message_ids(tx, rowid, summary.message_ids.iter().map(String::as_str))?;
-    index(tx, rowid)?;
+    let unindexed = || -> Result<bool> {
+        Ok(tx
+            .query_row(
+                "SELECT 1 FROM search WHERE rowid = ?1",
+                params![rowid],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_none())
+    };
+    if changed || before.is_none() || before != indexed_of(tx, &summary.id)? || unindexed()? {
+        index(tx, rowid)?;
+    }
     Ok(rowid)
 }
 
@@ -2350,6 +2370,21 @@ fn delete_messages_of(
     Ok(())
 }
 
+/// What a thread's search entry is made of from its row (`index`), besides its kept
+/// content: its subject, its people and its snippet. `put_thread` makes the entry again
+/// when these change, so anything `index` reads from the row goes here.
+const INDEXED: &str = "t.subject, t.sender || ' ' || t.sender_address || ' ' ||
+    coalesce(t.recipient, '') || ' ' || coalesce(t.recipient_address, '') || ' ' || t.senders,
+    t.snippet";
+
+/// A kept thread's `INDEXED`, by its id. None when it is not kept.
+fn indexed_of(tx: &Transaction, id: &str) -> Result<Option<(String, String, String)>> {
+    Ok(tx
+        .prepare_cached(&format!("SELECT {INDEXED} FROM threads t WHERE t.id = ?1"))?
+        .query_row(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?)
+}
+
 /// What the search index has of a thread: its subject, its people (each message's sender
 /// too, so that a `with:` search finds a thread they wrote to before its last message) and
 /// its text.
@@ -2362,11 +2397,10 @@ fn index(tx: &Transaction, rowid: i64) -> Result<()> {
         Option<Vec<u8>>,
         Option<String>,
     ) = tx.query_row(
-        "SELECT t.subject, t.sender || ' ' || t.sender_address || ' ' ||
-                coalesce(t.recipient, '') || ' ' || coalesce(t.recipient_address, '') || ' ' ||
-                t.senders,
-                t.snippet, c.data, c.html
-         FROM threads t LEFT JOIN contents c ON c.thread = t.rowid WHERE t.rowid = ?1",
+        &format!(
+            "SELECT {INDEXED}, c.data, c.html
+             FROM threads t LEFT JOIN contents c ON c.thread = t.rowid WHERE t.rowid = ?1"
+        ),
         params![rowid],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;

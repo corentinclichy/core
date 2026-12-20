@@ -731,6 +731,73 @@ fn search_finds_words_in_the_subject_people_and_text() {
 }
 
 #[test]
+fn a_thread_listed_again_unchanged_keeps_its_search_entry() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX"], 1_000)]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    keep_with(
+        &db,
+        &fake,
+        "a",
+        Some("<p>Reply</p><div class='gmail_quote'><blockquote>quasar</blockquote></div>"),
+    );
+    assert_eq!(ids(&db.typed("quasar", 10).unwrap()), ["a"]);
+    // The entry marked, to see whether a listing makes it again.
+    let mark = || {
+        db.write(|tx| {
+            let rowid: i64 =
+                tx.query_row("SELECT rowid FROM threads WHERE id = 'a'", [], |r| r.get(0))?;
+            tx.execute("DELETE FROM search WHERE rowid = ?1", params![rowid])?;
+            tx.execute(
+                "INSERT INTO search (rowid, subject, people, body) VALUES (?1, '', '', 'marked')",
+                params![rowid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    };
+    let put = |summary: Summary| {
+        db.write(move |tx| put_thread(tx, &summary, None).map(|_| ()))
+            .unwrap();
+    };
+    let listed = fake.threads.lock().unwrap()[0].clone();
+    mark();
+    // Listed again as it was: the entry is not made again (its kept HTML not read).
+    put(listed.clone());
+    assert_eq!(ids(&db.typed("marked", 10).unwrap()), ["a"]);
+    // Listed with another subject: made again, with the kept content's words.
+    let mut renamed = listed.clone();
+    renamed.subject = "Quarterly plan".into();
+    put(renamed.clone());
+    assert!(db.typed("marked", 10).unwrap().is_empty());
+    assert_eq!(ids(&db.typed("quarterly quasar", 10).unwrap()), ["a"]);
+    // Another sender, or a new snippet (its kept content goes): made again too.
+    mark();
+    let mut other = renamed.clone();
+    other.sender = "Zelda".into();
+    put(other.clone());
+    assert_eq!(ids(&db.typed("zelda", 10).unwrap()), ["a"]);
+    mark();
+    other.snippet = "A newer reply".into();
+    put(other.clone());
+    assert!(db.typed("marked", 10).unwrap().is_empty());
+    assert!(db.typed("quasar", 10).unwrap().is_empty());
+    // A thread kept without an entry gets one when it is listed, changed or not.
+    db.write(|tx| {
+        tx.execute(
+            "DELETE FROM search WHERE rowid = (SELECT rowid FROM threads WHERE id = 'a')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(db.typed("zelda", 10).unwrap().is_empty());
+    put(other);
+    assert_eq!(ids(&db.typed("zelda", 10).unwrap()), ["a"]);
+    remove_db(&db);
+}
+
+#[test]
 fn a_person_left_out_keeps_the_threads_kept_with_their_messages() {
     let db = MailStore::temp();
     let fake = fake_with(&[("a", &["INBOX"], 2_000), ("b", &["INBOX"], 1_000)]);
