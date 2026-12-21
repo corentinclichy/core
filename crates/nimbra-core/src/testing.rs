@@ -65,6 +65,11 @@ pub struct Fake {
     pub sending_unreachable: AtomicBool,
     /// The server accepts submissions but filing in Sent cannot be confirmed.
     pub sent_copy_missing: AtomicBool,
+    /// Copies kept on the device for a later filing (`retry_sent_copies`): one for each
+    /// message sent while `sent_copy_missing`.
+    pub kept_copies: AtomicUsize,
+    /// The server takes what is sent, but its answer never comes (`MayHaveArrived`).
+    pub send_answer_lost: AtomicBool,
     /// Changes and sending fail as `Busy` (the server had no room for them) while the
     /// server answers the rest.
     pub busy: AtomicBool,
@@ -93,6 +98,7 @@ pub struct Fake {
 impl Fake {
     fn filing_result(&self) -> crate::mail::SentCopy {
         if self.sent_copy_missing.load(Ordering::SeqCst) {
+            self.kept_copies.fetch_add(1, Ordering::SeqCst);
             crate::mail::SentCopy::SavedLocally
         } else {
             crate::mail::SentCopy::ProviderManaged
@@ -119,6 +125,8 @@ impl Fake {
             empty_threads: Mutex::new(Vec::new()),
             sending_unreachable: AtomicBool::new(false),
             sent_copy_missing: AtomicBool::new(false),
+            kept_copies: AtomicUsize::new(0),
+            send_answer_lost: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             changed: AtomicBool::new(false),
             counts_asked: AtomicU64::new(0),
@@ -231,6 +239,14 @@ impl Fake {
     /// The changes asked for, as `(thread, what)`.
     pub fn asked(&self) -> Vec<(String, String)> {
         locked(&self.asked).clone()
+    }
+
+    /// After a message was taken: fails as an answer that never came, when it is to.
+    fn answered(&self) -> Result<()> {
+        if self.send_answer_lost.load(Ordering::SeqCst) {
+            return Err(anyhow!(Offline).context(crate::mail::MayHaveArrived));
+        }
+        Ok(())
     }
 
     fn online(&self) -> Result<()> {
@@ -625,7 +641,7 @@ impl Provider for Fake {
         locked(&self.drafts).remove(id);
         locked(&self.draft_threads).remove(id);
         locked(&self.sent).push(outgoing.clone());
-        Ok(())
+        self.answered()
     }
     fn keep_as_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
         self.save_draft(id, outgoing)
@@ -637,7 +653,7 @@ impl Provider for Fake {
             .remove(id)
             .ok_or_else(|| anyhow!("Gmail error 404: no such draft"))?;
         locked(&self.sent).push(draft);
-        Ok(())
+        self.answered()
     }
     fn delete_draft(&self, id: &str) -> Result<()> {
         self.online()?;
@@ -669,7 +685,19 @@ impl Provider for Fake {
             return Err(anyhow!(Offline).context("the mail server closed the connection"));
         }
         locked(&self.sent).push(outgoing.clone());
-        Ok(())
+        self.answered()
+    }
+    /// Files the kept copies, unless the server still cannot (offline, or
+    /// `sent_copy_missing`).
+    fn retry_sent_copies(&self) -> Option<crate::mail::SentCopy> {
+        if self.kept_copies.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        if self.offline.load(Ordering::SeqCst) || self.sent_copy_missing.load(Ordering::SeqCst) {
+            return Some(crate::mail::SentCopy::SavedLocally);
+        }
+        self.kept_copies.store(0, Ordering::SeqCst);
+        Some(crate::mail::SentCopy::Confirmed)
     }
     /// A message row's id deletes that message alone.
     fn delete_thread(&self, id: &str) -> Result<()> {

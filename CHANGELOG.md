@@ -4,6 +4,13 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Added
+- The Swift and Kotlin API says what became of a sent message's copy in Sent, for core#301's report: `SentCopy` (`ProviderManaged`, `Confirmed`, `SavedLocally`, `Unconfirmed`), from `OutgoingSend::sent_copy` once `deliver` said `Sent`, and `CatchUpResult::sent_copy` (the copy most worth telling about of the messages `catch_up` sent; it defaults to `None`, so code that builds a `CatchUpResult` builds as before). `Engine::file_sent_copies` (network) files in Sent the copies an IMAP account kept, never sending one again, and says what became of them (`None`: none was kept). `Engine::send_due_with_report` (network) is `send_due` with a `ScheduledReport` (draft id, subject, `ScheduledOutcome`: `Sent` with its `SentCopy`, `Unknown` or `Gone`) for each message that left the send-later list: `Unknown` is one whose server's answer never came, never sent again by itself, for the app to tell the user to check Sent. Thanks, [Retengart](https://github.com/Retengart).
+- `testing::Fake::send_answer_lost` (a send the server takes but whose answer never comes) and `Fake::kept_copies`, with `retry_sent_copies` filing them once `sent_copy_missing` is off.
+
+### Changed
+- The Swift and Kotlin API sends as core#301 does: `OutgoingSend::deliver`, `Engine::catch_up` and `Engine::send_due` go through `Job::send_with_copy`, `outbox::catch_up_with_report` and `scheduled::send_with_report`. A send-later message whose server's answer never came (or that the app was stopped while sending) is no longer sent again on a later `send_due`, which on IMAP could send it twice: it leaves the list, its draft stays in Drafts, and `send_due` does not list it (`send_due_with_report` does, as `Unknown`). Thanks, [Retengart](https://github.com/Retengart).
+
 ## [0.1.109] - 2026-12-21
 
 ### Breaking

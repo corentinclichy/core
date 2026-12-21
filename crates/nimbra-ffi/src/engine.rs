@@ -2800,6 +2800,131 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_send_says_what_became_of_its_copy_in_sent_and_files_the_kept_ones_later() {
+        use std::sync::atomic::Ordering;
+        let engine = engine();
+        let (id, fake) = fake_account(&engine, "copies@example.com");
+        let message = OutgoingMessage {
+            to: "ana@example.com".into(),
+            cc: String::new(),
+            bcc: String::new(),
+            subject: "Hello".into(),
+            body: "Hi Ana".into(),
+            html: None,
+            files: Vec::new(),
+            kept: Vec::new(),
+            reply: None,
+            from: None,
+            reply_to: None,
+        };
+        assert_eq!(engine.file_sent_copies(id.clone()).unwrap(), None);
+        // Filed by the provider.
+        let send = engine
+            .queue_send(id.clone(), message.clone(), None)
+            .unwrap();
+        assert_eq!(send.sent_copy(), None);
+        assert_eq!(send.deliver(), SendOutcome::Sent);
+        assert_eq!(send.sent_copy(), Some(SentCopy::ProviderManaged));
+        // Sent, its copy kept on the device until Sent takes it.
+        fake.sent_copy_missing.store(true, Ordering::SeqCst);
+        let send = engine
+            .queue_send(id.clone(), message.clone(), None)
+            .unwrap();
+        assert_eq!(send.deliver(), SendOutcome::Sent);
+        assert_eq!(send.sent_copy(), Some(SentCopy::SavedLocally));
+        // The same for one that waited for the connection.
+        fake.offline.store(true, Ordering::SeqCst);
+        let waiting = engine
+            .queue_send(id.clone(), message.clone(), None)
+            .unwrap();
+        assert_eq!(waiting.deliver(), SendOutcome::WaitingForConnection);
+        engine.wait_for_connection(waiting.clone());
+        fake.offline.store(false, Ordering::SeqCst);
+        let done = engine.catch_up(id.clone()).unwrap();
+        assert_eq!(done.sent, 1);
+        assert_eq!(done.sent_copy, Some(SentCopy::SavedLocally));
+        assert_eq!(fake.sent.lock().unwrap().len(), 3);
+        // Filing them sends nothing again.
+        assert_eq!(
+            engine.file_sent_copies(id.clone()).unwrap(),
+            Some(SentCopy::SavedLocally)
+        );
+        fake.sent_copy_missing.store(false, Ordering::SeqCst);
+        assert_eq!(
+            engine.file_sent_copies(id.clone()).unwrap(),
+            Some(SentCopy::Confirmed)
+        );
+        assert_eq!(engine.file_sent_copies(id.clone()).unwrap(), None);
+        assert_eq!(fake.sent.lock().unwrap().len(), 3, "never sent again");
+        engine.remove_account(id).unwrap();
+    }
+
+    #[test]
+    fn a_scheduled_send_whose_answer_never_came_is_reported_and_never_sent_again() {
+        use std::sync::atomic::Ordering;
+        let engine = engine();
+        let (id, fake) = fake_account(&engine, "unsure@example.com");
+        let message = |subject: &str| OutgoingMessage {
+            to: "ana@example.com".into(),
+            cc: String::new(),
+            bcc: String::new(),
+            subject: subject.into(),
+            body: "Hi Ana".into(),
+            html: None,
+            files: Vec::new(),
+            kept: Vec::new(),
+            reply: None,
+            from: None,
+            reply_to: None,
+        };
+        let sent = engine
+            .schedule_send(id.clone(), message("Sent"), None, 1)
+            .unwrap();
+        let later = engine
+            .schedule_send(id.clone(), message("Later"), None, i64::MAX)
+            .unwrap();
+        assert_eq!(
+            engine.send_due_with_report(id.clone()).unwrap(),
+            [ScheduledReport {
+                draft_id: sent.draft_id,
+                subject: "Sent".into(),
+                outcome: ScheduledOutcome::Sent {
+                    sent_copy: SentCopy::ProviderManaged,
+                },
+            }]
+        );
+        // The server takes the next one, but its answer never comes.
+        fake.send_answer_lost.store(true, Ordering::SeqCst);
+        let unsure = engine
+            .schedule_send(id.clone(), message("Unsure"), None, 1)
+            .unwrap();
+        assert_eq!(
+            engine.send_due_with_report(id.clone()).unwrap(),
+            [ScheduledReport {
+                draft_id: unsure.draft_id.clone(),
+                subject: "Unsure".into(),
+                outcome: ScheduledOutcome::Unknown,
+            }]
+        );
+        assert_eq!(fake.sent.lock().unwrap().len(), 2);
+        // Off the list, never tried again; the one not due stays.
+        let left = engine.scheduled_sends(id.clone()).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].draft_id, later.draft_id);
+        fake.send_answer_lost.store(false, Ordering::SeqCst);
+        assert!(engine.send_due_with_report(id.clone()).unwrap().is_empty());
+        assert_eq!(fake.sent.lock().unwrap().len(), 2, "sent once, not twice");
+        // `send_due` leaves out what it cannot say was sent.
+        fake.send_answer_lost.store(true, Ordering::SeqCst);
+        engine
+            .schedule_send(id.clone(), message("Unsure too"), None, 1)
+            .unwrap();
+        assert!(engine.send_due(id.clone()).unwrap().is_empty());
+        assert_eq!(engine.scheduled_sends(id.clone()).unwrap().len(), 1);
+        engine.remove_account(id).unwrap();
+    }
+
+    #[test]
     fn an_action_on_many_threads_says_what_became_of_each_and_queues_those_offline() {
         use nimbra_core::testing::Fake;
         use std::sync::atomic::Ordering;

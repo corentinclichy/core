@@ -881,6 +881,53 @@ pub enum SendOutcome {
     NotWaiting,
 }
 
+/// What became of a sent message's copy in Sent (`nimbra_core::mail::SentCopy`). The
+/// message was sent whichever it is: none of these calls for sending it again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum SentCopy {
+    /// The provider files it in Sent itself.
+    ProviderManaged,
+    /// Found in Sent, or put there.
+    Confirmed,
+    /// Not in Sent yet: kept on the device (14 days at most) for `Engine::file_sent_copies`
+    /// to file, without sending it again (IMAP).
+    SavedLocally,
+    /// Not in Sent, and nothing kept to file it later.
+    Unconfirmed,
+}
+
+impl From<mail::SentCopy> for SentCopy {
+    fn from(copy: mail::SentCopy) -> Self {
+        match copy {
+            mail::SentCopy::ProviderManaged => SentCopy::ProviderManaged,
+            mail::SentCopy::Confirmed => SentCopy::Confirmed,
+            mail::SentCopy::SavedLocally => SentCopy::SavedLocally,
+            mail::SentCopy::Unconfirmed => SentCopy::Unconfirmed,
+        }
+    }
+}
+
+/// What became of a send-later message that was due (`Engine::send_due_with_report`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ScheduledOutcome {
+    /// Sent, and what became of its copy in Sent.
+    Sent { sent_copy: SentCopy },
+    /// The server's answer never came (or the app stopped while it was sent): it may have
+    /// gone. It left the list and its draft stays in Drafts; it is never sent again by
+    /// itself. Tell the user to check Sent.
+    Unknown,
+    /// Its draft is gone: sent already, or deleted. It left the list.
+    Gone,
+}
+
+/// A send-later message that left the list (`Engine::send_due_with_report`).
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ScheduledReport {
+    pub draft_id: String,
+    pub subject: String,
+    pub outcome: ScheduledOutcome,
+}
+
 /// Why a message went to Drafts instead of out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum LeftBehind {
@@ -918,6 +965,10 @@ pub struct CatchUpResult {
     pub moved_to_drafts: Vec<MovedToDrafts>,
     /// Nothing waits any more: back online.
     pub done: bool,
+    /// Of the messages sent, the copy in Sent most worth telling about: `Unconfirmed`, else
+    /// `SavedLocally`. `None`: each was filed, or none was sent.
+    #[uniffi(default = None)]
+    pub sent_copy: Option<SentCopy>,
 }
 
 /// What waits for an account, and when to look again (`Engine::pending_work`).

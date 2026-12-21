@@ -1075,6 +1075,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_catch_up(
     ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_file_sent_copies(
+    ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_pending_work(
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_queue_send(
@@ -1084,6 +1086,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_nimbra_ffi_checksum_method_engine_scheduled_sends(
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_send_due(
+    ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_send_due_with_report(
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_unsent(
     ): Int
@@ -1148,6 +1152,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_nimbra_ffi_checksum_method_outgoingsend_message(
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_outgoingsend_save_to_drafts(
+    ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_outgoingsend_sent_copy(
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_outgoingsend_stage(
     ): Int
@@ -1426,6 +1432,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_nimbra_ffi_fn_method_engine_catch_up(`ptr`: Long,`accountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_nimbra_ffi_fn_method_engine_file_sent_copies(`ptr`: Long,`accountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_engine_pending_work(`ptr`: Long,`accountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_engine_queue_send(`ptr`: Long,`accountId`: RustBuffer.ByValue,`message`: RustBuffer.ByValue,`draftId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1435,6 +1443,8 @@ internal object UniffiLib {
     external fun uniffi_nimbra_ffi_fn_method_engine_scheduled_sends(`ptr`: Long,`accountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_engine_send_due(`ptr`: Long,`accountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_nimbra_ffi_fn_method_engine_send_due_with_report(`ptr`: Long,`accountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_engine_unsent(`ptr`: Long,`accountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1521,6 +1531,8 @@ internal object UniffiLib {
     external fun uniffi_nimbra_ffi_fn_method_outgoingsend_message(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_outgoingsend_save_to_drafts(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_nimbra_ffi_fn_method_outgoingsend_sent_copy(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_outgoingsend_stage(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -2129,6 +2141,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_catch_up() and 0xFFFF) != 11260) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_file_sent_copies() and 0xFFFF) != 37490) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_pending_work() and 0xFFFF) != 54464) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2141,7 +2156,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_scheduled_sends() and 0xFFFF) != 31601) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_send_due() and 0xFFFF) != 32238) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_send_due() and 0xFFFF) != 54126) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_send_due_with_report() and 0xFFFF) != 50095) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_unsent() and 0xFFFF) != 21657) {
@@ -2238,6 +2256,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_outgoingsend_save_to_drafts() and 0xFFFF) != 8694) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_outgoingsend_sent_copy() and 0xFFFF) != 2827) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_outgoingsend_stage() and 0xFFFF) != 57493) {
@@ -4385,6 +4406,15 @@ public interface EngineInterface {
     fun `catchUp`(`accountId`: kotlin.String): CatchUpResult
     
     /**
+     * Files in Sent the copies this account kept of messages it sent (`SentCopy::
+     * SavedLocally`), never sending one again: for when the user reloads Sent, or the
+     * connection is back. What became of them: `Confirmed`, all filed; `SavedLocally`,
+     * some still kept for a later try; `Unconfirmed`, one cannot be filed (unreadable, or
+     * never confirmed as sent). `None`: none was kept (every provider but IMAP). Network.
+     */
+    fun `fileSentCopies`(`accountId`: kotlin.String): SentCopy?
+    
+    /**
      * What waits for this account, and when to look again: the soonest snooze or send
      * later, or the next retry while something waits for the connection. Schedule a timer
      * or a background task for `next_deadline_ms`, then call `wake_due`, `send_due` and
@@ -4413,9 +4443,20 @@ public interface EngineInterface {
     
     /**
      * Sends the send-later messages kept with this account that are due, each from its
-     * draft's own account. The drafts sent (or found gone). Network.
+     * draft's own account. The drafts sent (or found gone). One whose server's answer
+     * never came is not sent again: it leaves the list, its draft stays in Drafts, and it
+     * is not listed here (`send_due_with_report` says so). Network.
      */
     fun `sendDue`(`accountId`: kotlin.String): List<kotlin.String>
+    
+    /**
+     * `send_due`, saying what became of each message that left the list: sent (and its
+     * copy in Sent), gone, or `Unknown`, when the server's answer never came, which is
+     * never sent again by itself (tell the user to check Sent; its draft stays in Drafts).
+     * One that is not sent yet (offline, say) stays on the list and is not listed.
+     * Network.
+     */
+    fun `sendDueWithReport`(`accountId`: kotlin.String): List<ScheduledReport>
     
     /**
      * What an earlier run left unsent for this account, as the Mac picks it up: what never
@@ -7070,6 +7111,28 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
 
     
     /**
+     * Files in Sent the copies this account kept of messages it sent (`SentCopy::
+     * SavedLocally`), never sending one again: for when the user reloads Sent, or the
+     * connection is back. What became of them: `Confirmed`, all filed; `SavedLocally`,
+     * some still kept for a later try; `Unconfirmed`, one cannot be filed (unreadable, or
+     * never confirmed as sent). `None`: none was kept (every provider but IMAP). Network.
+     */
+    @Throws(NimbraException::class)override fun `fileSentCopies`(`accountId`: kotlin.String): SentCopy? {
+            return FfiConverterOptionalTypeSentCopy.lift(
+    callWithHandle {
+    uniffiRustCallWithError(NimbraException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_file_sent_copies(
+        it,
+        
+        FfiConverterString.lower(`accountId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * What waits for this account, and when to look again: the soonest snooze or send
      * later, or the next retry while something waits for the connection. Schedule a timer
      * or a background task for `next_deadline_ms`, then call `wake_due`, `send_due` and
@@ -7155,13 +7218,37 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
     
     /**
      * Sends the send-later messages kept with this account that are due, each from its
-     * draft's own account. The drafts sent (or found gone). Network.
+     * draft's own account. The drafts sent (or found gone). One whose server's answer
+     * never came is not sent again: it leaves the list, its draft stays in Drafts, and it
+     * is not listed here (`send_due_with_report` says so). Network.
      */
     @Throws(NimbraException::class)override fun `sendDue`(`accountId`: kotlin.String): List<kotlin.String> {
             return FfiConverterSequenceString.lift(
     callWithHandle {
     uniffiRustCallWithError(NimbraException) { _status ->
     UniffiLib.uniffi_nimbra_ffi_fn_method_engine_send_due(
+        it,
+        
+        FfiConverterString.lower(`accountId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `send_due`, saying what became of each message that left the list: sent (and its
+     * copy in Sent), gone, or `Unknown`, when the server's answer never came, which is
+     * never sent again by itself (tell the user to check Sent; its draft stays in Drafts).
+     * One that is not sent yet (offline, say) stays on the list and is not listed.
+     * Network.
+     */
+    @Throws(NimbraException::class)override fun `sendDueWithReport`(`accountId`: kotlin.String): List<ScheduledReport> {
+            return FfiConverterSequenceTypeScheduledReport.lift(
+    callWithHandle {
+    uniffiRustCallWithError(NimbraException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_send_due_with_report(
         it,
         
         FfiConverterString.lower(`accountId`),_status)
@@ -7712,6 +7799,13 @@ public interface OutgoingSendInterface {
     fun `saveToDrafts`(): kotlin.String?
     
     /**
+     * Once `deliver` said `Sent`: what became of its copy in Sent (`SavedLocally`: file it
+     * later with `Engine::file_sent_copies`). `None` before then, and for a message
+     * `catch_up` sent (its `CatchUpResult::sent_copy` says). Memory only.
+     */
+    fun `sentCopy`(): SentCopy?
+    
+    /**
      * Where it is on its way. Memory only.
      */
     fun `stage`(): SendStage
@@ -7947,6 +8041,24 @@ open class OutgoingSend: Disposable, AutoCloseable, OutgoingSendInterface
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_nimbra_ffi_fn_method_outgoingsend_save_to_drafts(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Once `deliver` said `Sent`: what became of its copy in Sent (`SavedLocally`: file it
+     * later with `Engine::file_sent_copies`). `None` before then, and for a message
+     * `catch_up` sent (its `CatchUpResult::sent_copy` says). Memory only.
+     */override fun `sentCopy`(): SentCopy? {
+            return FfiConverterOptionalTypeSentCopy.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_outgoingsend_sent_copy(
         it,
         _status)
 }
@@ -9694,6 +9806,12 @@ data class CatchUpResult (
      * Nothing waits any more: back online.
      */
     var `done`: kotlin.Boolean
+    , 
+    /**
+     * Of the messages sent, the copy in Sent most worth telling about: `Unconfirmed`, else
+     * `SavedLocally`. `None`: each was filed, or none was sent.
+     */
+    var `sentCopy`: SentCopy? = null 
     
 ){
     
@@ -9714,6 +9832,7 @@ public object FfiConverterTypeCatchUpResult: FfiConverterRustBuffer<CatchUpResul
             FfiConverterUInt.read(buf),
             FfiConverterSequenceTypeMovedToDrafts.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterOptionalTypeSentCopy.read(buf),
         )
     }
 
@@ -9721,7 +9840,8 @@ public object FfiConverterTypeCatchUpResult: FfiConverterRustBuffer<CatchUpResul
             FfiConverterUInt.allocationSize(value.`changes`) +
             FfiConverterUInt.allocationSize(value.`sent`) +
             FfiConverterSequenceTypeMovedToDrafts.allocationSize(value.`movedToDrafts`) +
-            FfiConverterBoolean.allocationSize(value.`done`)
+            FfiConverterBoolean.allocationSize(value.`done`) +
+            FfiConverterOptionalTypeSentCopy.allocationSize(value.`sentCopy`)
     )
 
     override fun write(value: CatchUpResult, buf: ByteBuffer) {
@@ -9729,6 +9849,7 @@ public object FfiConverterTypeCatchUpResult: FfiConverterRustBuffer<CatchUpResul
             FfiConverterUInt.write(value.`sent`, buf)
             FfiConverterSequenceTypeMovedToDrafts.write(value.`movedToDrafts`, buf)
             FfiConverterBoolean.write(value.`done`, buf)
+            FfiConverterOptionalTypeSentCopy.write(value.`sentCopy`, buf)
     }
 }
 
@@ -11813,6 +11934,52 @@ public object FfiConverterTypeSavedDraft: FfiConverterRustBuffer<SavedDraft> {
             FfiConverterString.write(value.`id`, buf)
             FfiConverterString.write(value.`messageId`, buf)
             FfiConverterString.write(value.`threadId`, buf)
+    }
+}
+
+
+
+/**
+ * A send-later message that left the list (`Engine::send_due_with_report`).
+ */
+data class ScheduledReport (
+    var `draftId`: kotlin.String
+    , 
+    var `subject`: kotlin.String
+    , 
+    var `outcome`: ScheduledOutcome
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeScheduledReport: FfiConverterRustBuffer<ScheduledReport> {
+    override fun read(buf: ByteBuffer): ScheduledReport {
+        return ScheduledReport(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeScheduledOutcome.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ScheduledReport) = (
+            FfiConverterString.allocationSize(value.`draftId`) +
+            FfiConverterString.allocationSize(value.`subject`) +
+            FfiConverterTypeScheduledOutcome.allocationSize(value.`outcome`)
+    )
+
+    override fun write(value: ScheduledReport, buf: ByteBuffer) {
+            FfiConverterString.write(value.`draftId`, buf)
+            FfiConverterString.write(value.`subject`, buf)
+            FfiConverterTypeScheduledOutcome.write(value.`outcome`, buf)
     }
 }
 
@@ -14842,6 +15009,107 @@ public object FfiConverterTypePushProvider: FfiConverterRustBuffer<PushProvider>
 
 
 
+/**
+ * What became of a send-later message that was due (`Engine::send_due_with_report`).
+ */
+sealed class ScheduledOutcome {
+    
+    /**
+     * Sent, and what became of its copy in Sent.
+     */
+    data class Sent(
+        val `sentCopy`: com.riangle.nimbra.core.SentCopy) : ScheduledOutcome()
+        
+    {
+        
+
+        companion object
+    }
+    
+    /**
+     * The server's answer never came (or the app stopped while it was sent): it may have
+     * gone. It left the list and its draft stays in Drafts; it is never sent again by
+     * itself. Tell the user to check Sent.
+     */
+    object Unknown : ScheduledOutcome()
+    
+    
+    /**
+     * Its draft is gone: sent already, or deleted. It left the list.
+     */
+    object Gone : ScheduledOutcome()
+    
+    
+
+    
+
+    
+    
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeScheduledOutcome : FfiConverterRustBuffer<ScheduledOutcome>{
+    override fun read(buf: ByteBuffer): ScheduledOutcome {
+        return when(buf.getInt()) {
+            1 -> ScheduledOutcome.Sent(
+                FfiConverterTypeSentCopy.read(buf),
+                )
+            2 -> ScheduledOutcome.Unknown
+            3 -> ScheduledOutcome.Gone
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: ScheduledOutcome): ULong = when(value) {
+        is ScheduledOutcome.Sent -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterTypeSentCopy.allocationSize(value.`sentCopy`)
+            )
+        }
+        is ScheduledOutcome.Unknown -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is ScheduledOutcome.Gone -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+    }
+
+    override fun write(value: ScheduledOutcome, buf: ByteBuffer) {
+        when(value) {
+            is ScheduledOutcome.Sent -> {
+                buf.putInt(1)
+                FfiConverterTypeSentCopy.write(value.`sentCopy`, buf)
+                Unit
+            }
+            is ScheduledOutcome.Unknown -> {
+                buf.putInt(2)
+                Unit
+            }
+            is ScheduledOutcome.Gone -> {
+                buf.putInt(3)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
 
 
 /**
@@ -15167,6 +15435,59 @@ public object FfiConverterTypeSendStage: FfiConverterRustBuffer<SendStage> {
     override fun allocationSize(value: SendStage) = 4UL
 
     override fun write(value: SendStage, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+/**
+ * What became of a sent message's copy in Sent (`nimbra_core::mail::SentCopy`). The
+ * message was sent whichever it is: none of these calls for sending it again.
+ */
+
+enum class SentCopy {
+    
+    /**
+     * The provider files it in Sent itself.
+     */
+    PROVIDER_MANAGED,
+    /**
+     * Found in Sent, or put there.
+     */
+    CONFIRMED,
+    /**
+     * Not in Sent yet: kept on the device (14 days at most) for `Engine::file_sent_copies`
+     * to file, without sending it again (IMAP).
+     */
+    SAVED_LOCALLY,
+    /**
+     * Not in Sent, and nothing kept to file it later.
+     */
+    UNCONFIRMED;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeSentCopy: FfiConverterRustBuffer<SentCopy> {
+    override fun read(buf: ByteBuffer) = try {
+        SentCopy.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: SentCopy) = 4UL
+
+    override fun write(value: SentCopy, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -16401,6 +16722,38 @@ public object FfiConverterOptionalTypeProtonPlace: FfiConverterRustBuffer<Proton
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeSentCopy: FfiConverterRustBuffer<SentCopy?> {
+    override fun read(buf: ByteBuffer): SentCopy? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeSentCopy.read(buf)
+    }
+
+    override fun allocationSize(value: SentCopy?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeSentCopy.allocationSize(value)
+        }
+    }
+
+    override fun write(value: SentCopy?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeSentCopy.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeSharedRole: FfiConverterRustBuffer<SharedRole?> {
     override fun read(buf: ByteBuffer): SharedRole? {
         if (buf.get().toInt() == 0) {
@@ -17047,6 +17400,34 @@ public object FfiConverterSequenceTypePushItem: FfiConverterRustBuffer<List<Push
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypePushItem.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeScheduledReport: FfiConverterRustBuffer<List<ScheduledReport>> {
+    override fun read(buf: ByteBuffer): List<ScheduledReport> {
+        val len = buf.getInt()
+        return List<ScheduledReport>(len) {
+            FfiConverterTypeScheduledReport.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<ScheduledReport>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeScheduledReport.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<ScheduledReport>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeScheduledReport.write(it, buf)
         }
     }
 }

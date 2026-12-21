@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use nimbra_core::outbox::{self, Failed, NotReady, PickUp};
+use nimbra_core::scheduled::SendReport;
 use nimbra_core::sending::{self, Job, Stage};
 use nimbra_core::{mail, scheduled, snooze};
 
@@ -19,11 +20,17 @@ pub struct OutgoingSend {
     pub(crate) job: Arc<Job>,
     /// When its undo time is over (ms since 1970): hand it over then (`deliver`).
     deliver_at_ms: i64,
+    /// What became of its copy in Sent, once `deliver` sent it.
+    sent_copy: std::sync::Mutex<Option<SentCopy>>,
 }
 
 impl OutgoingSend {
     fn new(job: Arc<Job>, deliver_at_ms: i64) -> Arc<Self> {
-        Arc::new(OutgoingSend { job, deliver_at_ms })
+        Arc::new(OutgoingSend {
+            job,
+            deliver_at_ms,
+            sent_copy: std::sync::Mutex::new(None),
+        })
     }
 }
 
@@ -65,11 +72,14 @@ impl OutgoingSend {
     /// it may have gone (saved to Drafts, never sent again by itself); or refused (show the
     /// message again, or `save_to_drafts`). Network.
     pub fn deliver(&self) -> SendOutcome {
-        let Some(result) = self.job.send() else {
+        let Some(result) = self.job.send_with_copy(|| {}) else {
             return SendOutcome::NotWaiting;
         };
         let error = match result {
-            Ok(()) => return SendOutcome::Sent,
+            Ok(copy) => {
+                *locked(&self.sent_copy) = Some(copy.into());
+                return SendOutcome::Sent;
+            }
             Err(error) => error,
         };
         if error.is::<mail::SignedOut>() {
@@ -84,6 +94,13 @@ impl OutgoingSend {
                 message: format!("{error:#}"),
             },
         }
+    }
+
+    /// Once `deliver` said `Sent`: what became of its copy in Sent (`SavedLocally`: file it
+    /// later with `Engine::file_sent_copies`). `None` before then, and for a message
+    /// `catch_up` sent (its `CatchUpResult::sent_copy` says). Memory only.
+    pub fn sent_copy(&self) -> Option<SentCopy> {
+        *locked(&self.sent_copy)
     }
 
     /// Undo send, or taking a refused message back to edit: nothing is left of it on the
@@ -219,9 +236,9 @@ impl Engine {
             .get(&account_id)
             .cloned()
             .unwrap_or_default();
-        let done = outbox::catch_up(&*open.client, &changes, &queue, &mut stuck);
+        let done = outbox::catch_up_with_report(&*open.client, &changes, &queue, &mut stuck);
         locked(&self.stuck).insert(account_id.clone(), stuck);
-        let done = done?;
+        let (done, sent_copy) = done?;
         let left = outbox::drop_caught_up(&open.store, done.changes)?;
         let mut waiting = locked(&self.waiting);
         if let Some(queue) = waiting.get_mut(&account_id) {
@@ -247,6 +264,7 @@ impl Engine {
                 })
                 .collect(),
             done: !left && !still_waiting,
+            sent_copy: sent_copy.map(SentCopy::from),
         })
     }
 
@@ -316,11 +334,27 @@ impl Engine {
     }
 
     /// Sends the send-later messages kept with this account that are due, each from its
-    /// draft's own account. The drafts sent (or found gone). Network.
+    /// draft's own account. The drafts sent (or found gone). One whose server's answer
+    /// never came is not sent again: it leaves the list, its draft stays in Drafts, and it
+    /// is not listed here (`send_due_with_report` says so). Network.
     pub fn send_due(&self, account_id: String) -> Result<Vec<String>> {
+        Ok(self
+            .send_due_with_report(account_id)?
+            .into_iter()
+            .filter(|report| report.outcome != ScheduledOutcome::Unknown)
+            .map(|report| report.draft_id)
+            .collect())
+    }
+
+    /// `send_due`, saying what became of each message that left the list: sent (and its
+    /// copy in Sent), gone, or `Unknown`, when the server's answer never came, which is
+    /// never sent again by itself (tell the user to check Sent; its draft stays in Drafts).
+    /// One that is not sent yet (offline, say) stays on the list and is not listed.
+    /// Network.
+    pub fn send_due_with_report(&self, account_id: String) -> Result<Vec<ScheduledReport>> {
         let open = self.connect(&account_id)?;
         let now = now_ms();
-        let mut sent = Vec::new();
+        let mut reports = Vec::new();
         for item in scheduled::list(&open.store) {
             if item.at_ms > now {
                 continue;
@@ -329,11 +363,33 @@ impl Engine {
             let Ok(theirs) = self.connect(&owner) else {
                 continue; // not connected: later
             };
-            if scheduled::send(&open.store, &*theirs.client, &item.draft_id).is_some() {
-                sent.push(item.draft_id);
-            }
+            let outcome =
+                match scheduled::send_with_report(&open.store, &*theirs.client, &item.draft_id) {
+                    Some(SendReport::Sent(copy)) => ScheduledOutcome::Sent {
+                        sent_copy: copy.into(),
+                    },
+                    Some(SendReport::Unknown) => ScheduledOutcome::Unknown,
+                    Some(SendReport::Gone) => ScheduledOutcome::Gone,
+                    // Still on the list: tried again later.
+                    Some(SendReport::NotSaved) | None => continue,
+                };
+            reports.push(ScheduledReport {
+                draft_id: item.draft_id,
+                subject: item.subject,
+                outcome,
+            });
         }
-        Ok(sent)
+        Ok(reports)
+    }
+
+    /// Files in Sent the copies this account kept of messages it sent (`SentCopy::
+    /// SavedLocally`), never sending one again: for when the user reloads Sent, or the
+    /// connection is back. What became of them: `Confirmed`, all filed; `SavedLocally`,
+    /// some still kept for a later try; `Unconfirmed`, one cannot be filed (unreadable, or
+    /// never confirmed as sent). `None`: none was kept (every provider but IMAP). Network.
+    pub fn file_sent_copies(&self, account_id: String) -> Result<Option<SentCopy>> {
+        let open = self.connect(&account_id)?;
+        Ok(open.client.retry_sent_copies().map(SentCopy::from))
     }
 }
 

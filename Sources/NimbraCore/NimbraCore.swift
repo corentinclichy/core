@@ -2005,6 +2005,15 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func catchUp(accountId: String) throws  -> CatchUpResult
     
     /**
+     * Files in Sent the copies this account kept of messages it sent (`SentCopy::
+     * SavedLocally`), never sending one again: for when the user reloads Sent, or the
+     * connection is back. What became of them: `Confirmed`, all filed; `SavedLocally`,
+     * some still kept for a later try; `Unconfirmed`, one cannot be filed (unreadable, or
+     * never confirmed as sent). `None`: none was kept (every provider but IMAP). Network.
+     */
+    func fileSentCopies(accountId: String) throws  -> SentCopy?
+    
+    /**
      * What waits for this account, and when to look again: the soonest snooze or send
      * later, or the next retry while something waits for the connection. Schedule a timer
      * or a background task for `next_deadline_ms`, then call `wake_due`, `send_due` and
@@ -2033,9 +2042,20 @@ public protocol EngineProtocol: AnyObject, Sendable {
     
     /**
      * Sends the send-later messages kept with this account that are due, each from its
-     * draft's own account. The drafts sent (or found gone). Network.
+     * draft's own account. The drafts sent (or found gone). One whose server's answer
+     * never came is not sent again: it leaves the list, its draft stays in Drafts, and it
+     * is not listed here (`send_due_with_report` says so). Network.
      */
     func sendDue(accountId: String) throws  -> [String]
+    
+    /**
+     * `send_due`, saying what became of each message that left the list: sent (and its
+     * copy in Sent), gone, or `Unknown`, when the server's answer never came, which is
+     * never sent again by itself (tell the user to check Sent; its draft stays in Drafts).
+     * One that is not sent yet (offline, say) stays on the list and is not listed.
+     * Network.
+     */
+    func sendDueWithReport(accountId: String) throws  -> [ScheduledReport]
     
     /**
      * What an earlier run left unsent for this account, as the Mac picks it up: what never
@@ -4092,6 +4112,23 @@ open func catchUp(accountId: String)throws  -> CatchUpResult  {
 }
     
     /**
+     * Files in Sent the copies this account kept of messages it sent (`SentCopy::
+     * SavedLocally`), never sending one again: for when the user reloads Sent, or the
+     * connection is back. What became of them: `Confirmed`, all filed; `SavedLocally`,
+     * some still kept for a later try; `Unconfirmed`, one cannot be filed (unreadable, or
+     * never confirmed as sent). `None`: none was kept (every provider but IMAP). Network.
+     */
+open func fileSentCopies(accountId: String)throws  -> SentCopy?  {
+    return try  FfiConverterOptionTypeSentCopy.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_file_sent_copies(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * What waits for this account, and when to look again: the soonest snooze or send
      * later, or the next retry while something waits for the connection. Schedule a timer
      * or a background task for `next_deadline_ms`, then call `wake_due`, `send_due` and
@@ -4157,12 +4194,31 @@ open func scheduledSends(accountId: String)throws  -> [ScheduledSend]  {
     
     /**
      * Sends the send-later messages kept with this account that are due, each from its
-     * draft's own account. The drafts sent (or found gone). Network.
+     * draft's own account. The drafts sent (or found gone). One whose server's answer
+     * never came is not sent again: it leaves the list, its draft stays in Drafts, and it
+     * is not listed here (`send_due_with_report` says so). Network.
      */
 open func sendDue(accountId: String)throws  -> [String]  {
     return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
         uniffiCallStatus in
     uniffi_nimbra_ffi_fn_method_engine_send_due(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * `send_due`, saying what became of each message that left the list: sent (and its
+     * copy in Sent), gone, or `Unknown`, when the server's answer never came, which is
+     * never sent again by itself (tell the user to check Sent; its draft stays in Drafts).
+     * One that is not sent yet (offline, say) stays on the list and is not listed.
+     * Network.
+     */
+open func sendDueWithReport(accountId: String)throws  -> [ScheduledReport]  {
+    return try  FfiConverterSequenceTypeScheduledReport.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_send_due_with_report(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(accountId),uniffiCallStatus
     )
@@ -4538,6 +4594,13 @@ public protocol OutgoingSendProtocol: AnyObject, Sendable {
     func saveToDrafts()  -> String?
     
     /**
+     * Once `deliver` said `Sent`: what became of its copy in Sent (`SavedLocally`: file it
+     * later with `Engine::file_sent_copies`). `None` before then, and for a message
+     * `catch_up` sent (its `CatchUpResult::sent_copy` says). Memory only.
+     */
+    func sentCopy()  -> SentCopy?
+    
+    /**
      * Where it is on its way. Memory only.
      */
     func stage()  -> SendStage
@@ -4693,6 +4756,20 @@ open func saveToDrafts() -> String?  {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_nimbra_ffi_fn_method_outgoingsend_save_to_drafts(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Once `deliver` said `Sent`: what became of its copy in Sent (`SavedLocally`: file it
+     * later with `Engine::file_sent_copies`). `None` before then, and for a message
+     * `catch_up` sent (its `CatchUpResult::sent_copy` says). Memory only.
+     */
+open func sentCopy() -> SentCopy?  {
+    return try!  FfiConverterOptionTypeSentCopy.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_outgoingsend_sent_copy(
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
@@ -6257,17 +6334,27 @@ public struct CatchUpResult: Equatable, Hashable {
      * Nothing waits any more: back online.
      */
     public var done: Bool
+    /**
+     * Of the messages sent, the copy in Sent most worth telling about: `Unconfirmed`, else
+     * `SavedLocally`. `None`: each was filed, or none was sent.
+     */
+    public var sentCopy: SentCopy?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(changes: UInt32, sent: UInt32, movedToDrafts: [MovedToDrafts], 
         /**
          * Nothing waits any more: back online.
-         */done: Bool) {
+         */done: Bool, 
+        /**
+         * Of the messages sent, the copy in Sent most worth telling about: `Unconfirmed`, else
+         * `SavedLocally`. `None`: each was filed, or none was sent.
+         */sentCopy: SentCopy? = nil) {
         self.changes = changes
         self.sent = sent
         self.movedToDrafts = movedToDrafts
         self.done = done
+        self.sentCopy = sentCopy
     }
 
     
@@ -6289,7 +6376,8 @@ public struct FfiConverterTypeCatchUpResult: FfiConverterRustBuffer {
                 changes: FfiConverterUInt32.read(from: &buf), 
                 sent: FfiConverterUInt32.read(from: &buf), 
                 movedToDrafts: FfiConverterSequenceTypeMovedToDrafts.read(from: &buf), 
-                done: FfiConverterBool.read(from: &buf)
+                done: FfiConverterBool.read(from: &buf), 
+                sentCopy: FfiConverterOptionTypeSentCopy.read(from: &buf)
         )
     }
 
@@ -6298,6 +6386,7 @@ public struct FfiConverterTypeCatchUpResult: FfiConverterRustBuffer {
         FfiConverterUInt32.write(value.sent, into: &buf)
         FfiConverterSequenceTypeMovedToDrafts.write(value.movedToDrafts, into: &buf)
         FfiConverterBool.write(value.done, into: &buf)
+        FfiConverterOptionTypeSentCopy.write(value.sentCopy, into: &buf)
     }
 }
 
@@ -9112,6 +9201,67 @@ public func FfiConverterTypeSavedDraft_lift(_ buf: RustBuffer) throws -> SavedDr
 #endif
 @Sendable public func FfiConverterTypeSavedDraft_lower(_ value: SavedDraft) -> RustBuffer {
     return FfiConverterTypeSavedDraft.lower(value)
+}
+
+
+/**
+ * A send-later message that left the list (`Engine::send_due_with_report`).
+ */
+public struct ScheduledReport: Equatable, Hashable {
+    public var draftId: String
+    public var subject: String
+    public var outcome: ScheduledOutcome
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(draftId: String, subject: String, outcome: ScheduledOutcome) {
+        self.draftId = draftId
+        self.subject = subject
+        self.outcome = outcome
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ScheduledReport: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeScheduledReport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ScheduledReport {
+        return
+            try ScheduledReport(
+                draftId: FfiConverterString.read(from: &buf), 
+                subject: FfiConverterString.read(from: &buf), 
+                outcome: FfiConverterTypeScheduledOutcome.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ScheduledReport, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.draftId, into: &buf)
+        FfiConverterString.write(value.subject, into: &buf)
+        FfiConverterTypeScheduledOutcome.write(value.outcome, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeScheduledReport_lift(_ buf: RustBuffer) throws -> ScheduledReport {
+    return try FfiConverterTypeScheduledReport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeScheduledReport_lower(_ value: ScheduledReport) -> RustBuffer {
+    return FfiConverterTypeScheduledReport.lower(value)
 }
 
 
@@ -12801,6 +12951,96 @@ public func FfiConverterTypePushProvider_lift(_ buf: RustBuffer) throws -> PushP
 
 
 /**
+ * What became of a send-later message that was due (`Engine::send_due_with_report`).
+ */
+
+public enum ScheduledOutcome: Equatable, Hashable {
+    
+    /**
+     * Sent, and what became of its copy in Sent.
+     */
+    case sent(sentCopy: SentCopy
+    )
+    /**
+     * The server's answer never came (or the app stopped while it was sent): it may have
+     * gone. It left the list and its draft stays in Drafts; it is never sent again by
+     * itself. Tell the user to check Sent.
+     */
+    case unknown
+    /**
+     * Its draft is gone: sent already, or deleted. It left the list.
+     */
+    case gone
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ScheduledOutcome: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeScheduledOutcome: FfiConverterRustBuffer {
+    typealias SwiftType = ScheduledOutcome
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ScheduledOutcome {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .sent(sentCopy: try FfiConverterTypeSentCopy.read(from: &buf)
+        )
+        
+        case 2: return .unknown
+        
+        case 3: return .gone
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ScheduledOutcome, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .sent(sentCopy):
+            writeInt(&buf, Int32(1))
+            FfiConverterTypeSentCopy.write(sentCopy, into: &buf)
+            
+        
+        case .unknown:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .gone:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeScheduledOutcome_lift(_ buf: RustBuffer) throws -> ScheduledOutcome {
+    return try FfiConverterTypeScheduledOutcome.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeScheduledOutcome_lower(_ value: ScheduledOutcome) -> RustBuffer {
+    return FfiConverterTypeScheduledOutcome.lower(value)
+}
+
+
+
+/**
  * Why a secret could not be read or written. `NotFound` is the only answer that means
  * there is none: anything else is an error, never "signed out".
  */
@@ -13188,6 +13428,103 @@ public func FfiConverterTypeSendStage_lift(_ buf: RustBuffer) throws -> SendStag
 #endif
 @Sendable public func FfiConverterTypeSendStage_lower(_ value: SendStage) -> RustBuffer {
     return FfiConverterTypeSendStage.lower(value)
+}
+
+
+
+/**
+ * What became of a sent message's copy in Sent (`nimbra_core::mail::SentCopy`). The
+ * message was sent whichever it is: none of these calls for sending it again.
+ */
+
+public enum SentCopy: Equatable, Hashable {
+    
+    /**
+     * The provider files it in Sent itself.
+     */
+    case providerManaged
+    /**
+     * Found in Sent, or put there.
+     */
+    case confirmed
+    /**
+     * Not in Sent yet: kept on the device (14 days at most) for `Engine::file_sent_copies`
+     * to file, without sending it again (IMAP).
+     */
+    case savedLocally
+    /**
+     * Not in Sent, and nothing kept to file it later.
+     */
+    case unconfirmed
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SentCopy: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSentCopy: FfiConverterRustBuffer {
+    typealias SwiftType = SentCopy
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SentCopy {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .providerManaged
+        
+        case 2: return .confirmed
+        
+        case 3: return .savedLocally
+        
+        case 4: return .unconfirmed
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SentCopy, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .providerManaged:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .confirmed:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .savedLocally:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .unconfirmed:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSentCopy_lift(_ buf: RustBuffer) throws -> SentCopy {
+    return try FfiConverterTypeSentCopy.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSentCopy_lower(_ value: SentCopy) -> RustBuffer {
+    return FfiConverterTypeSentCopy.lower(value)
 }
 
 
@@ -14566,6 +14903,30 @@ fileprivate struct FfiConverterOptionTypeProtonPlace: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeSentCopy: FfiConverterRustBuffer {
+    typealias SwiftType = SentCopy?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeSentCopy.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeSentCopy.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeSharedRole: FfiConverterRustBuffer {
     typealias SwiftType = SharedRole?
 
@@ -15130,6 +15491,31 @@ fileprivate struct FfiConverterSequenceTypePushItem: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypePushItem.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeScheduledReport: FfiConverterRustBuffer {
+    typealias SwiftType = [ScheduledReport]
+
+    public static func write(_ value: [ScheduledReport], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeScheduledReport.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ScheduledReport] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ScheduledReport]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeScheduledReport.read(from: &buf))
         }
         return seq
     }
@@ -16310,6 +16696,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_catch_up() != 11260) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nimbra_ffi_checksum_method_engine_file_sent_copies() != 37490) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nimbra_ffi_checksum_method_engine_pending_work() != 54464) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -16322,7 +16711,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_scheduled_sends() != 31601) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_send_due() != 32238) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_send_due() != 54126) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_send_due_with_report() != 50095) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_unsent() != 21657) {
@@ -16419,6 +16811,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_outgoingsend_save_to_drafts() != 8694) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_outgoingsend_sent_copy() != 2827) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_outgoingsend_stage() != 57493) {
