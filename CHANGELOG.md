@@ -4,6 +4,12 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+- `mail::Message` and `listing::Header` have a new public field, `draft`, so code that builds one with a struct literal must add it (`false`). The Swift API is unchanged.
+
+### Added
+- `mail::Message::draft` and `listing::Header::draft`: the message was written but not sent, whoever saved it (the app, an assistant, another mail app), so an app can say so in a conversation. `own_copy` is true for a draft and a sent message alike, and nothing told them apart. Read from the labels a message has already (`DRAFT` without `SENT`: Gmail's, the IMAP folders its copies are in, the JMAP mailboxes), which `mail::is_unsent` checks for a row's `Summary::message_labels` too. A conversation kept with a draft that did not say so, or that was sent since, is read again when opened. A draft in a shared mailbox is not marked, as `own_copy` is not.
+
 ## [0.1.112] - 2026-12-22
 
 ### Fixed
