@@ -76,7 +76,9 @@ file of the folder while a database may be open. Clearing kept mail
 - **One writer thread per database** (`nimbra-mail-db`), as `store.rs` has one writer: it
   owns the only write connection, runs each write in one transaction, in the order handed
   over. `write` waits for its answer (background threads); `write_soon` returns at once
-  (any thread, the main thread included).
+  (any thread, the main thread included). Label changes (`relabel_soon`) waiting one behind
+  the other share a transaction, up to 50: a selection archived is written at once, not a
+  commit for each. If one fails, all of them are rolled back and each is made on its own.
 - **Reads** use a small pool of read connections (WAL lets them run beside the writer).
   A read waits for the writes handed over before it, so a page read after a sync sees it.
   Reads are blocking: never on the main thread.

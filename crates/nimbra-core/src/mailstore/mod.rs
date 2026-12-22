@@ -5,10 +5,11 @@
 //! - One SQLite database per account (SQLCipher: AES-256, CommonCrypto on Apple), in a
 //!   folder inside the account's record store (`store.rs`), keyed from that store's key:
 //!   signing out (`store::wipe`) removes both.
-//! - One writer thread per database runs every write, in one transaction each, in the
-//!   order handed over; reads use a few connections of their own (WAL) and wait for the
-//!   writes handed over before them. Everything here blocks: never on the main thread,
-//!   except `write_soon` and `clear_soon`, which return at once.
+//! - One writer thread per database runs every write, in one transaction each (label
+//!   changes waiting one behind the other share one), in the order handed over; reads use
+//!   a few connections of their own (WAL) and wait for the writes handed over before them.
+//!   Everything here blocks: never on the main thread, except `write_soon`, `clear_soon`
+//!   and the others in `_soon`, which return at once.
 //! - `page` lists a mailbox from the store first and from the server only past what the
 //!   store has of it; `sync` applies the change feed to every mailbox kept; `Backfill`
 //!   fills older mail in the background.
@@ -81,7 +82,30 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+type Work = Box<dyn FnOnce(&mut Connection) + Send>;
+
+/// A write in the queue.
+enum Job {
+    /// One that runs alone, in a transaction of its own (`in_transaction`).
+    Alone(Work),
+    /// A change to a thread's labels, which shares its transaction with those right behind
+    /// it (`relabel_together`).
+    Relabel(Relabel),
+}
+
+/// A write in the queue, with where in the code it was handed over.
+type Queued = (Job, &'static Location<'static>);
+
+/// What `MailStore::relabel_soon` was asked.
+struct Relabel {
+    id: String,
+    add: Vec<String>,
+    remove: Vec<String>,
+}
+
+/// The most label changes one transaction takes (`waiting_with`): most of what sharing one
+/// saves, and still a short wait for the reads and writes behind it.
+const RELABELS_TOGETHER: usize = 50;
 
 /// Writes handed over, and writes done.
 #[derive(Default)]
@@ -107,8 +131,9 @@ fn handed_from(from: &Location) -> String {
 }
 
 impl Tickets {
-    fn finish(&self) {
-        locked(&self.counts).1 += 1;
+    /// So many more writes are done, in the order they were handed over.
+    fn finish(&self, writes: usize) {
+        locked(&self.counts).1 += writes as u64;
         self.done.notify_all();
     }
 
@@ -140,7 +165,7 @@ pub struct KeptMail {
 pub struct MailStore {
     path: PathBuf,
     key: DbKey,
-    jobs: Mutex<Option<mpsc::Sender<(Job, &'static Location<'static>)>>>,
+    jobs: Mutex<Option<mpsc::Sender<Queued>>>,
     tickets: Arc<Tickets>,
     /// The writer thread, joined on `close` and on drop: its connection closes before
     /// they return, never while the process exits (SQLCipher frees its memory at exit).
@@ -220,7 +245,7 @@ impl MailStore {
             restrict(&file, 0o600);
         }
         let tickets = Arc::new(Tickets::default());
-        let (sender, jobs) = mpsc::channel::<(Job, &'static Location<'static>)>();
+        let (sender, jobs) = mpsc::channel::<Queued>();
         let done = tickets.clone();
         let readers: Arc<Mutex<Vec<Connection>>> = Arc::default();
         let used = Arc::new(AtomicBool::new(false));
@@ -230,16 +255,34 @@ impl MailStore {
             .spawn(move || {
                 ON_WRITER.set(true);
                 let mut connection = connection;
+                // Taken off the queue with label changes it does not go with: the next.
+                let mut next = None;
                 loop {
-                    match jobs.recv_timeout(QUIET) {
+                    let queued = match next.take() {
+                        Some(queued) => Ok(queued),
+                        None => jobs.recv_timeout(QUIET),
+                    };
+                    match queued {
                         Ok((job, from)) => {
                             idle.store(true, Ordering::SeqCst);
                             let started = Instant::now();
                             *locked(&done.running) = Some((from, started));
-                            // A write that panics must not take the ones after it down too.
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                job(&mut connection)
-                            }));
+                            let writes = match job {
+                                Job::Alone(work) => {
+                                    // A write that panics must not take the ones after it
+                                    // down too.
+                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || work(&mut connection),
+                                    ));
+                                    1
+                                }
+                                Job::Relabel(first) => {
+                                    let relabels;
+                                    (relabels, next) = waiting_with(first, &jobs);
+                                    relabel_together(&mut connection, &relabels);
+                                    relabels.len()
+                                }
+                            };
                             *locked(&done.running) = None;
                             let took = started.elapsed();
                             if took >= SLOW_WRITE {
@@ -249,7 +292,7 @@ impl MailStore {
                                     handed_from(from)
                                 );
                             }
-                            done.finish();
+                            done.finish(writes);
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if idle.swap(false, Ordering::SeqCst) {
@@ -292,7 +335,12 @@ impl MailStore {
     // ------------------------------------------------------------ the writer and readers
 
     #[track_caller]
-    fn hand_over(&self, job: Job) -> u64 {
+    fn hand_over(&self, work: Work) -> u64 {
+        self.queue(Job::Alone(work))
+    }
+
+    #[track_caller]
+    fn queue(&self, job: Job) -> u64 {
         let from = Location::caller();
         let jobs = locked(&self.jobs);
         let ticket = {
@@ -306,7 +354,7 @@ impl MailStore {
         };
         if !sent {
             // Closed: the job is dropped, and counted as done so nothing waits for it.
-            self.tickets.finish();
+            self.tickets.finish(1);
         }
         ticket
     }
@@ -366,10 +414,7 @@ impl MailStore {
     pub fn write_soon(&self, work: impl FnOnce(&Transaction) -> Result<()> + Send + 'static) {
         self.hand_over(Box::new(move |connection| {
             if let Err(error) = in_transaction(connection, work) {
-                eprintln!(
-                    "nimbra: a mail database write failed: {}",
-                    error.root_cause()
-                );
+                say_failed(&error);
             }
         }));
     }
@@ -785,10 +830,15 @@ impl MailStore {
     }
 
     /// `relabel` without waiting: changes land in the order they were handed over (star
-    /// then unstar, archive then undo). For the main thread.
+    /// then unstar, archive then undo). Those of a selection, handed over one after the
+    /// other, are written together. A failure is reported as `write_soon`'s is, and undoes
+    /// that change alone. For the main thread.
     pub fn relabel_soon(&self, thread_id: &str, add: Vec<String>, remove: Vec<String>) {
-        let id = thread_id.to_string();
-        self.write_soon(move |tx| relabel_in(tx, &id, &add, &remove));
+        self.queue(Job::Relabel(Relabel {
+            id: thread_id.to_string(),
+            add,
+            remove,
+        }));
     }
 
     /// Adds and takes off labels of a kept thread, as a change the app just asked the
@@ -968,6 +1018,54 @@ fn relabel_in(tx: &Transaction, id: &str, add: &[String], remove: &[String]) -> 
         }
     }
     Ok(())
+}
+
+/// The label changes that go in one transaction: `first`, and those waiting right behind
+/// it, `RELABELS_TOGETHER` at most. Never one behind another write, so all land in the
+/// order they were handed over; that write, taken off the queue to look, is the second.
+fn waiting_with(first: Relabel, jobs: &mpsc::Receiver<Queued>) -> (Vec<Relabel>, Option<Queued>) {
+    let mut relabels = vec![first];
+    while relabels.len() < RELABELS_TOGETHER {
+        match jobs.try_recv() {
+            Ok((Job::Relabel(relabel), _)) => relabels.push(relabel),
+            Ok(other) => return (relabels, Some(other)),
+            Err(_) => break,
+        }
+    }
+    (relabels, None)
+}
+
+/// Makes these label changes, in order, in one transaction. When anything in it fails, all
+/// of it is rolled back and each is made again in a transaction of its own, so the one that
+/// fails is the only one lost.
+fn relabel_together(connection: &mut Connection, relabels: &[Relabel]) {
+    // `None` when it panicked, which must not take the writes after it down too.
+    let mut make = |relabels: &[Relabel]| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            in_transaction(connection, |tx| {
+                relabels
+                    .iter()
+                    .try_for_each(|r| relabel_in(tx, &r.id, &r.add, &r.remove))
+            })
+        }))
+        .ok()
+    };
+    if relabels.len() > 1 && matches!(make(relabels), Some(Ok(()))) {
+        return;
+    }
+    for relabel in relabels {
+        if let Some(Err(error)) = make(std::slice::from_ref(relabel)) {
+            say_failed(&error);
+        }
+    }
+}
+
+/// Says in the log that a write nobody waits for failed, without its data.
+fn say_failed(error: &anyhow::Error) {
+    eprintln!(
+        "nimbra: a mail database write failed: {}",
+        error.root_cause()
+    );
 }
 
 /// Signing out: closes the mail database in a record store's folder, if it is open,

@@ -1913,6 +1913,130 @@ fn changes_handed_over_without_waiting_land_in_order() {
     remove_db(&db);
 }
 
+/// The writer busy until the sender is told: what is handed over meanwhile waits.
+fn held_writer(db: &MailStore) -> std::sync::mpsc::Sender<()> {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    db.write_soon(move |_| {
+        released.recv().ok();
+        Ok(())
+    });
+    release
+}
+
+#[test]
+fn label_changes_waiting_together_go_in_one_write_up_to_the_next_other_one() {
+    let (sender, jobs) = std::sync::mpsc::channel::<Queued>();
+    let relabel = |n: usize| Relabel {
+        id: n.to_string(),
+        add: Vec::new(),
+        remove: Vec::new(),
+    };
+    let hand_over = |job: Job| sender.send((job, Location::caller())).unwrap();
+    let names = |relabels: &[Relabel]| -> Vec<usize> {
+        relabels.iter().map(|r| r.id.parse().unwrap()).collect()
+    };
+    let most = RELABELS_TOGETHER;
+    for n in 1..most + 3 {
+        hand_over(Job::Relabel(relabel(n)));
+    }
+    hand_over(Job::Alone(Box::new(|_| ())));
+    hand_over(Job::Relabel(relabel(most + 3)));
+    let (first, next) = waiting_with(relabel(0), &jobs);
+    assert_eq!(names(&first), (0..most).collect::<Vec<_>>());
+    assert!(next.is_none());
+    let Ok((Job::Relabel(more), _)) = jobs.try_recv() else {
+        panic!("the change after the most one write takes");
+    };
+    let (second, next) = waiting_with(more, &jobs);
+    assert_eq!(names(&second), [most, most + 1, most + 2]);
+    assert!(matches!(next, Some((Job::Alone(_), _))));
+    let (last, next) = waiting_with(relabel(9), &jobs);
+    assert_eq!(names(&last), [9, most + 3]);
+    assert!(next.is_none());
+}
+
+#[test]
+fn label_changes_written_together_keep_their_order_with_the_writes_between_them() {
+    let db = MailStore::temp();
+    let threads: Vec<String> = (0..RELABELS_TOGETHER * 2 + 7)
+        .map(|n| format!("t{n}"))
+        .collect();
+    let fake = inbox(threads.len());
+    page(&*fake, &db, View::Inbox, None, None, 200).unwrap();
+    page(&*fake, &db, View::Starred, None, None, 10).unwrap();
+    let starred = || ids(&db.page(View::Starred, None, None, 200).unwrap().rows);
+    let star = || vec!["STARRED".to_string()];
+    let writer = held_writer(&db);
+    for id in &threads {
+        db.relabel_soon(id, star(), Vec::new());
+    }
+    // One deleted between two changes to it stays deleted.
+    let gone = threads[3].clone();
+    db.write_soon(move |tx| delete_thread(tx, &gone));
+    db.relabel_soon(&threads[3], Vec::new(), star());
+    db.relabel_soon(&threads[4], Vec::new(), star());
+    db.relabel_soon("unknown", star(), Vec::new());
+    assert!(!db.flush(Instant::now() + Duration::from_millis(50)));
+    writer.send(()).unwrap();
+    // Read after the writes: every change is there, the last one made winning.
+    let left: Vec<&String> = threads
+        .iter()
+        .filter(|id| ![&threads[3], &threads[4]].contains(id))
+        .collect();
+    assert_eq!(starred().iter().collect::<Vec<_>>(), left);
+    assert!(db.thread(&threads[3]).unwrap().is_none());
+    // What waits when it closes is written first.
+    let writer = held_writer(&db);
+    for id in &threads {
+        db.relabel_soon(id, Vec::new(), star());
+    }
+    writer.send(()).unwrap();
+    db.close();
+    let again = MailStore::open_at(db.path(), DbKey::from_bytes([3; 32])).unwrap();
+    assert!(
+        again
+            .page(View::Starred, None, None, 10)
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    remove_db(&again);
+}
+
+#[test]
+fn a_label_change_that_fails_undoes_none_of_those_written_with_it() {
+    // The database refusing one change: that statement alone, or the whole transaction
+    // (as SQLite does itself when the disk is full).
+    for refusal in ["ABORT", "ROLLBACK"] {
+        let db = MailStore::temp();
+        page(&*inbox(5), &db, View::Inbox, None, None, 10).unwrap();
+        db.write(move |tx| {
+            tx.execute_batch(&format!(
+                "CREATE TRIGGER refuse BEFORE UPDATE ON threads WHEN new.id = 't2'
+                 BEGIN SELECT RAISE({refusal}, 'refused'); END;"
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+        let writer = held_writer(&db);
+        for n in 0..5 {
+            db.relabel_soon(&format!("t{n}"), vec!["STARRED".into()], Vec::new());
+        }
+        db.relabel_soon("t4", Vec::new(), vec!["STARRED".into()]);
+        writer.send(()).unwrap();
+        let starred = |id: &str| db.thread(id).unwrap().unwrap().starred;
+        assert_eq!(
+            ["t0", "t1", "t2", "t3", "t4"].map(starred),
+            [true, true, false, true, false],
+            "{refusal}"
+        );
+        // The writer goes on.
+        db.relabel("t4", &["STARRED"], &[]).unwrap();
+        assert!(starred("t4"));
+        remove_db(&db);
+    }
+}
+
 #[test]
 fn the_window_is_a_setting_of_its_own() {
     let db = MailStore::temp();
