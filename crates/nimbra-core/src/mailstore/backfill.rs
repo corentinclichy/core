@@ -646,9 +646,25 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
                 }
             }
         }
+        let stalled = match &step {
+            // Paused or stopped while it waited: asked again on resume, no error.
+            Err(error) if !error.is::<crate::quota::Held>() => Stalled::of(error),
+            _ => None,
+        };
+        {
+            let mut control = locked(&shared.control);
+            control.progress.stalled = stalled;
+            control.progress.retry_at = None;
+            // A wake ends the next wait from now on, even one that comes while what is kept
+            // is counted below, but never one from before the step ended.
+            control.woken = false;
+        }
+        // Read before the lock is taken: an app draws from it (`Backfill::progress`) on its
+        // main thread, which must never wait for the database, nor for its writer.
+        let now = progress(db);
         let mut control = locked(&shared.control);
         control.progress.step_since = None;
-        if let Ok(now) = progress(db) {
+        if let Ok(now) = now {
             control.progress.threads = now.threads;
             control.progress.oldest_ms = now.oldest_ms;
             control.progress.listed = now.listed;
@@ -673,8 +689,6 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
         match step {
             Ok(Step::Done) => {
                 control.progress.done = true;
-                control.progress.stalled = None;
-                control.progress.retry_at = None;
                 eprintln!(
                     "nimbra: older mail all kept ({} threads, {} passed over)",
                     control.progress.threads,
@@ -682,21 +696,10 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
                 );
                 break;
             }
-            Ok(Step::More) => {
-                control.progress.stalled = None;
-                control.progress.retry_at = None;
-                wait = page_pause(pace, adaptive, started.elapsed());
-            }
-            // Paused or stopped while it waited: asked again on resume, no error.
-            Err(error) if error.is::<crate::quota::Held>() => {
-                control.progress.stalled = None;
-                control.progress.retry_at = None;
-            }
+            Ok(Step::More) => wait = page_pause(pace, adaptive, started.elapsed()),
+            Err(error) if error.is::<crate::quota::Held>() => {}
             Err(error) => {
-                let stalled = Stalled::of(&error);
                 let why = stalled.map_or("the account is busy", Stalled::words);
-                control.progress.stalled = stalled;
-                control.progress.retry_at = None;
                 if stalled == Some(Stalled::SignedOut) {
                     eprintln!("nimbra: older mail stopped ({why})");
                     break;
@@ -715,8 +718,6 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
                 );
             }
         }
-        // Only a wake from now on ends this wait, never one from before it.
-        control.woken = false;
         let (control, _) = shared
             .wake
             // A pause ends the wait too: the loop then waits for `resume`.

@@ -1445,6 +1445,44 @@ fn a_fill_job_runs_on_its_own_and_stops_when_told() {
 }
 
 #[test]
+fn a_fills_progress_is_there_at_once_while_it_waits_for_the_database() {
+    let db = MailStore::temp();
+    let fake = inbox(1);
+    db.set_window(Window::Everything).unwrap();
+    while !backfill_progress(&db).unwrap().listed {
+        backfill_step(&*fake, &db).unwrap();
+    }
+    // The server's answer (no messages, so nothing is written) is held back until the
+    // writer is busy: the step then ends, and how far it came waits for the writer.
+    locked(&fake.empty_threads).push("t0".into());
+    let answer = locked(&fake.empty_threads);
+    let asked = fake.downloaded.load(Ordering::SeqCst);
+    let job = Backfill::start(fake.clone(), db.clone(), Pace::DEFAULT);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while fake.downloaded.load(Ordering::SeqCst) == asked && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    db.write_soon(move |_| {
+        released.recv().ok();
+        Ok(())
+    });
+    drop(answer);
+    std::thread::sleep(Duration::from_millis(300));
+    let looked = Instant::now();
+    assert!(job.progress().running);
+    assert!(looked.elapsed() < READ_WAIT / 2, "{:?}", looked.elapsed());
+    release.send(()).unwrap();
+    while job.progress().running && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let done = job.progress();
+    assert!(done.done && done.step_since.is_none(), "{done:?}");
+    assert_eq!(done.without_messages, 1);
+    remove_db(&db);
+}
+
+#[test]
 fn a_woken_fill_tries_again_at_once() {
     let db = MailStore::temp();
     let fake = inbox(20);
@@ -1470,6 +1508,53 @@ fn a_woken_fill_tries_again_at_once() {
     }
     assert_eq!(job.progress().stalled, None);
     job.stop();
+    remove_db(&db);
+}
+
+#[test]
+fn a_fill_woken_while_it_counts_what_it_kept_tries_again_at_once() {
+    let db = MailStore::temp();
+    let fake = inbox(2);
+    db.set_window(Window::Everything).unwrap();
+    while !backfill_progress(&db).unwrap().listed {
+        backfill_step(&*fake, &db).unwrap();
+    }
+    // The first answer is held back until the writer is busy, and the second never comes:
+    // the step ends offline, and counting what is kept waits for the writer.
+    locked(&fake.empty_threads).extend(["t0".to_string(), "t1".to_string()]);
+    let answer = locked(&fake.empty_threads);
+    let asked = fake.downloaded.load(Ordering::SeqCst);
+    // Waits far longer than the test: only `wake` moves it on.
+    let pace = Pace {
+        pause: Duration::from_secs(600),
+        longest_wait: Duration::from_secs(600),
+        ..Pace::DEFAULT
+    };
+    let job = Backfill::start(fake.clone(), db.clone(), pace);
+    let deadline = Instant::now() + READ_WAIT / 2;
+    while fake.downloaded.load(Ordering::SeqCst) == asked && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    db.write_soon(move |_| {
+        released.recv().ok();
+        Ok(())
+    });
+    fake.offline.store(true, Ordering::SeqCst);
+    drop(answer);
+    while job.progress().stalled.is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(job.progress().stalled, Some(Stalled::Offline));
+    fake.offline.store(false, Ordering::SeqCst);
+    job.wake();
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while job.progress().running && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let done = job.progress();
+    assert!(done.done && done.stalled.is_none(), "{done:?}");
     remove_db(&db);
 }
 
