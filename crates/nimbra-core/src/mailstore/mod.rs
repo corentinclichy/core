@@ -2266,12 +2266,16 @@ fn stored_thread(db: &Connection, id: &str) -> Result<Option<Kept>> {
 /// `QUOTES_INDEXED` does.
 fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str)>) -> Result<i64> {
     let before = indexed_of(tx, &summary.id)?;
-    let mut changed = tx.execute(
-        "DELETE FROM contents WHERE thread =
-           (SELECT rowid FROM threads WHERE id = ?1 AND timestamp_ms <> ?2)",
-        params![summary.id, summary.timestamp_ms],
-    )? > 0;
-    let rowid: i64 = tx.query_row(
+    // Prepared once and kept, as `place`'s are: a page listed or a selection changed runs
+    // them for each of its threads.
+    let mut changed = tx
+        .prepare_cached(
+            "DELETE FROM contents WHERE thread =
+               (SELECT rowid FROM threads WHERE id = ?1 AND timestamp_ms <> ?2)",
+        )?
+        .execute(params![summary.id, summary.timestamp_ms])?
+        > 0;
+    let mut put = tx.prepare_cached(
         "INSERT INTO threads (id, sender, sender_address, brand_domain, recipient,
            recipient_address, subject, snippet, timestamp_ms, message_count, unread, starred,
            labels, message_labels, senders, fetched_ms, authenticity, attachments,
@@ -2299,6 +2303,8 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
            message_id = coalesce(excluded.message_id, message_id),
            people = coalesce(excluded.people, people)
          RETURNING rowid",
+    )?;
+    let rowid: i64 = put.query_row(
         params![
             summary.id,
             summary.sender,
@@ -2329,22 +2335,22 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
         ],
         |row| row.get(0),
     )?;
-    changed |= tx.execute(
-        "DELETE FROM contents WHERE thread = ?1 AND (snippet <> ?2 OR message_count <> ?3)",
-        params![rowid, summary.snippet, summary.message_count as i64],
-    )? > 0;
-    tx.execute(
-        "UPDATE members SET timestamp_ms = ?2 WHERE thread = ?1",
-        params![rowid, summary.timestamp_ms],
-    )?;
+    changed |=
+        tx.prepare_cached(
+            "DELETE FROM contents WHERE thread = ?1 AND (snippet <> ?2 OR message_count <> ?3)",
+        )?
+        .execute(params![
+            rowid,
+            summary.snippet,
+            summary.message_count as i64
+        ])? > 0;
+    tx.prepare_cached("UPDATE members SET timestamp_ms = ?2 WHERE thread = ?1")?
+        .execute(params![rowid, summary.timestamp_ms])?;
     put_message_ids(tx, rowid, summary.message_ids.iter().map(String::as_str))?;
     let unindexed = || -> Result<bool> {
         Ok(tx
-            .query_row(
-                "SELECT 1 FROM search WHERE rowid = ?1",
-                params![rowid],
-                |_| Ok(()),
-            )
+            .prepare_cached("SELECT 1 FROM search WHERE rowid = ?1")?
+            .query_row(params![rowid], |_| Ok(()))
             .optional()?
             .is_none())
     };
@@ -2356,18 +2362,17 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
 
 /// Lists a kept thread in every kept mailbox it belongs in, and in none it does not.
 fn place(tx: &Transaction, rowid: i64, summary: &Summary, all: &[Mailbox]) -> Result<()> {
+    let mut list = tx.prepare_cached(
+        "INSERT INTO members (mailbox, thread, timestamp_ms) VALUES (?1, ?2, ?3)
+         ON CONFLICT DO UPDATE SET timestamp_ms = excluded.timestamp_ms",
+    )?;
+    let mut take_out =
+        tx.prepare_cached("DELETE FROM members WHERE mailbox = ?1 AND thread = ?2")?;
     for kept in all {
         if kept.takes(summary) {
-            tx.execute(
-                "INSERT INTO members (mailbox, thread, timestamp_ms) VALUES (?1, ?2, ?3)
-                 ON CONFLICT DO UPDATE SET timestamp_ms = excluded.timestamp_ms",
-                params![kept.name, rowid, summary.timestamp_ms],
-            )?;
+            list.execute(params![kept.name, rowid, summary.timestamp_ms])?;
         } else {
-            tx.execute(
-                "DELETE FROM members WHERE mailbox = ?1 AND thread = ?2",
-                params![kept.name, rowid],
-            )?;
+            take_out.execute(params![kept.name, rowid])?;
         }
     }
     Ok(())
