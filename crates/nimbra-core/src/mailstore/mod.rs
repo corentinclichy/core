@@ -698,17 +698,15 @@ impl MailStore {
         let Some((matching, rest)) = fts_query(query) else {
             return Ok(Vec::new());
         };
-        // More than asked for: some may not be found in the end.
-        let asked = count.saturating_mul(4);
-        let kind = rows_of(messages);
+        // More than asked for when each row is still to be settled: some may not be found
+        // in the end.
+        let asked = if rest.is_empty() {
+            count
+        } else {
+            count.saturating_mul(4)
+        };
         let rows = self.read(move |db| {
-            let mut statement = db.prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM search s JOIN threads t ON t.rowid = s.rowid
-                 LEFT JOIN contents c ON c.thread = t.rowid
-                 WHERE search MATCH ?1 AND {kind}
-                   AND NOT EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?3)
-                 ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2"
-            ))?;
+            let mut statement = db.prepare_cached(&search_sql(messages))?;
             let rows = statement
                 .query_map(params![matching, asked as i64, mail::SHARED], |row| {
                     read_row(row, false, None)
@@ -2122,6 +2120,22 @@ const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain
     t.starred, t.labels, t.message_labels, t.senders, t.history,
     c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments, t.invite,
     t.message_id, t.people";
+
+/// The newest rows the index finds (`MailStore::search`), with their contents: of `?1` (an
+/// FTS5 query), `?2` at most, none labelled `?3`. They are picked first and only those are
+/// read: a common word is in most of the mail kept, which would all be read to keep a few.
+fn search_sql(messages: bool) -> String {
+    let kind = rows_of(messages);
+    format!(
+        "SELECT {COLUMNS} FROM (
+           SELECT t.rowid AS found FROM search s JOIN threads t ON t.rowid = s.rowid
+           WHERE search MATCH ?1 AND {kind}
+             AND NOT EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?3)
+           ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2)
+         JOIN threads t ON t.rowid = found LEFT JOIN contents c ON c.thread = t.rowid
+         ORDER BY t.timestamp_ms DESC, t.rowid DESC"
+    )
+}
 
 /// How `threads.authenticity` keeps it (NULL, for rows kept before it was, is `Unknown`).
 fn authenticity_text(authenticity: mail::Authenticity) -> Option<&'static str> {

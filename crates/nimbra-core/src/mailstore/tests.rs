@@ -2405,6 +2405,82 @@ fn a_search_of_messages_finds_the_kept_message_rows_alone() {
 }
 
 #[test]
+fn a_search_reads_only_the_newest_rows_it_answers() {
+    let db = MailStore::temp();
+    // Conversations and message rows, every other one with its contents, some at the same
+    // time, one a shared mailbox's.
+    let at = now_ms() - DAY;
+    db.write(move |tx| {
+        for n in 0..40 {
+            let labels: &[&str] = match n {
+                3 => &[mail::SHARED],
+                22..27 => &["INBOX", "UNREAD"],
+                _ => &["INBOX"],
+            };
+            let mut summary = Fake::thread(&format!("t{n}"), labels, at + n / 4);
+            put_thread(tx, &summary, None)?;
+            summary.id = row(&summary.id, "m");
+            put_thread(tx, &summary, None)?;
+        }
+        tx.execute(
+            "INSERT INTO contents (thread, snippet, message_count, data, html, bytes, opened_ms)
+             SELECT rowid, '', 1, zeroblob(100), NULL, 100, 0 FROM threads WHERE rowid % 4 < 2",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let steps = |c: &Connection, sql: &str| -> Result<Vec<String>> {
+        Ok(c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map(params!["Subject*", 5, mail::SHARED], |r| r.get(3))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    for messages in [false, true] {
+        let sql = search_sql(messages);
+        // The same rows in the same order as every row found, read and sorted.
+        let every = format!(
+            "SELECT {COLUMNS} FROM search s JOIN threads t ON t.rowid = s.rowid
+             LEFT JOIN contents c ON c.thread = t.rowid
+             WHERE search MATCH ?1 AND {}
+               AND NOT EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?3)
+             ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2",
+            rows_of(messages)
+        );
+        db.read(|c| {
+            let found = |sql: &str, count: i64| -> Result<Vec<(String, Option<Vec<u8>>)>> {
+                Ok(c.prepare(sql)?
+                    .query_map(params!["Subject*", count, mail::SHARED], |r| {
+                        Ok((r.get(1)?, r.get(19)?))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?)
+            };
+            for count in [0, 1, 5, 38, 39, 100] {
+                let rows = found(&sql, count)?;
+                assert_eq!(rows.len() as i64, count.min(39));
+                assert_eq!(rows, found(&every, count)?);
+            }
+            // The contents are looked up once the rows are sorted and cut.
+            let plan = steps(c, &sql)?;
+            let at = |start: &str| plan.iter().position(|step| step.starts_with(start));
+            let (sorted, read) = (at("USE TEMP B-TREE FOR ORDER BY"), at("SEARCH c "));
+            assert!(sorted.is_some() && sorted < read, "{plan:?}");
+            assert!(
+                plan.iter().all(|step| !step.starts_with("SCAN t")),
+                "{plan:?}"
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+    // What the index cannot settle is looked for past the first few it finds.
+    assert_eq!(
+        ids(&db.typed("Subject is:unread", 5).unwrap()),
+        ["t26", "t25", "t24", "t23", "t22"]
+    );
+    remove_db(&db);
+}
+
+#[test]
 fn a_provider_of_threads_alone_lists_its_conversations() {
     let db = MailStore::temp();
     let fake = inbox(2);
