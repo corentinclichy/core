@@ -5,11 +5,11 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ## [Unreleased]
 
 ### Breaking
-- `MailStore::page`, `page_of`, `mailstore::page`, `messages_page` and `initial_page` list every row without its messages: `Row::loaded` is false and `body`, `earlier`, `header` and `html` are empty, also when the messages are kept. An app reads them when a row is opened, with `MailStore::thread_listed`. Each page read, decrypted and parsed the whole text of every conversation on it, at every check: a page of 500 took 22 ms and takes 0.6 ms. `listing::Row` has a new field, `decrypted_preview`.
+- `MailStore::page`, `page_of`, `mailstore::page`, `messages_page` and `initial_page` list every row without its messages: `Row::loaded` is false and `body`, `earlier`, `header` and `html` are empty, also when the messages are kept. An app reads them when a row is opened, with `MailStore::thread_listed`. Each page read, decrypted and parsed the whole text of every conversation on it, at every check: a page of 500 took 22 ms and takes 0.6 ms. `listing::Row` has a new field, `decrypted_preview`. Thanks, [corentinclichy](https://github.com/corentinclichy).
 
 ### Added
-- `MailStore::thread_listed` reads a listed row's thread as that row shows it: in Trash or Spam only its messages there, where `MailStore::thread` lays them out as they were kept.
-- The Subject and preview an encrypted conversation gave once read are kept with its row (`threads.decrypted`), so a list still shows them without reading its messages.
+- `MailStore::thread_listed` reads a listed row's thread as that row shows it: in Trash or Spam only its messages there, where `MailStore::thread` lays them out as they were kept. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- The Subject and preview an encrypted conversation gave once read are kept with its row (`threads.decrypted`), so a list still shows them without reading its messages. Thanks, [corentinclichy](https://github.com/corentinclichy).
 
 ## [0.1.115] - 2026-12-23
 
