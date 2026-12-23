@@ -580,12 +580,20 @@ fn a_kept_conversation_shows_in_each_mailbox_what_that_mailbox_shows() {
     reply.message_id = "<reply@x>".into();
     reply.bin = None;
     assert!(db.keep_thread("a", vec![old, reply]).unwrap());
-    let inbox = db.page(View::Inbox, None, None, 10).unwrap().rows.remove(0);
+    // A row opened from the mailbox that lists it.
+    let opened = |view: View| {
+        let row = db.page(view, None, None, 10).unwrap().rows.remove(0);
+        assert!(!row.loaded && row.body.is_empty());
+        let read = db.thread_listed(&row).unwrap().unwrap();
+        assert_eq!((&read.thread, &read.labels), (&row.thread, &row.labels));
+        read
+    };
+    let inbox = opened(View::Inbox);
     assert!(inbox.loaded);
     assert_eq!(inbox.thread, None);
     assert_eq!(inbox.header.message_id, "<reply@x>");
     assert_eq!(inbox.aside.len(), 1);
-    let trash = db.page(View::Trash, None, None, 10).unwrap().rows.remove(0);
+    let trash = opened(View::Trash);
     assert!(trash.loaded);
     assert_eq!(trash.header.message_id, "<old@x>");
     assert!(trash.earlier.is_empty());
@@ -622,7 +630,8 @@ fn a_conversation_whose_reply_is_trashed_too_is_read_again() {
     reply.bin = Some(crate::mail::Bin::Trash);
     assert!(db.keep_thread("a", vec![old, reply]).unwrap());
     db.relabel("a", &["STARRED"], &[]).unwrap();
-    let trash = db.page(View::Trash, None, None, 10).unwrap().rows.remove(0);
+    let listed = db.page(View::Trash, None, None, 10).unwrap().rows.remove(0);
+    let trash = db.thread_listed(&listed).unwrap().unwrap();
     assert!(trash.loaded);
     assert!(trash.aside.is_empty());
     assert_eq!(trash.thread.as_deref(), Some("2"));
@@ -642,7 +651,12 @@ fn a_thread_kept_with_its_messages_opens_from_the_store_until_it_changes() {
     assert_eq!(kept.body[0].text, "Body of a");
     // Not the account's own copy (the fake's thread is in INBOX alone).
     assert!(!kept.header.own_copy);
-    assert!(db.page(View::Inbox, None, None, 10).unwrap().rows[0].loaded);
+    // Its row is listed without them, and opens with them.
+    let listed = db.page(View::Inbox, None, None, 10).unwrap().rows.remove(0);
+    assert!(!listed.loaded && listed.body.is_empty() && listed.html.is_none());
+    let opened = db.thread_listed(&listed).unwrap().unwrap();
+    assert!(opened.loaded);
+    assert_eq!(opened.body[0].text, "Body of a");
     // A reply: the snippet changes, the messages are fetched again.
     fake.threads.lock().unwrap()[0].snippet = "A reply".into();
     changed(&fake, &["a"]);
@@ -811,6 +825,47 @@ fn signed_mail_kept_when_its_signed_part_could_name_the_sender_is_fetched_again_
     let db = reopen();
     assert!(loaded(&db, "signed"));
     assert!(loaded(&db, "sealed"));
+    remove_db(&db);
+}
+
+#[test]
+fn encrypted_mail_kept_before_its_row_said_what_it_is_about_is_listed_by_it() {
+    use crate::protection::{Encryption, Scheme, Security};
+    let db = MailStore::temp();
+    let fake = fake_with(&[("sealed", &["INBOX"], 2_000), ("plain", &["INBOX"], 1_000)]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let mut messages = fake.thread("sealed").unwrap();
+    messages[0].security = Security {
+        scheme: Scheme::OpenPgp,
+        encryption: Encryption::Decrypted,
+        ..Default::default()
+    };
+    messages[0].protected_subject = Some("The merger".into());
+    messages[0].snippet = "We sign on Friday".into();
+    db.keep_thread("sealed", messages).unwrap();
+    db.keep_thread("plain", fake.thread("plain").unwrap())
+        .unwrap();
+    // As a database made before it.
+    db.write(|tx| {
+        tx.execute_batch("ALTER TABLE threads DROP COLUMN decrypted")?;
+        tx.execute("DELETE FROM state WHERE key = ?1", params![DECRYPTED_KEPT])?;
+        Ok(())
+    })
+    .unwrap();
+    let path = db.path().to_path_buf();
+    db.close();
+    drop(db);
+    let db = MailStore::open_at(&path, DbKey::from_bytes([3; 32])).unwrap();
+    let rows = db.page(View::Inbox, None, None, 10).unwrap().rows;
+    assert!(rows.iter().all(|row| !row.loaded));
+    let shown: Vec<_> = rows.iter().map(|r| (&*r.subject, r.preview())).collect();
+    assert_eq!(
+        shown,
+        [
+            ("The merger", "We sign on Friday"),
+            ("Subject plain", "Snippet plain")
+        ]
+    );
     remove_db(&db);
 }
 
@@ -1745,7 +1800,7 @@ fn drafts_are_never_pruned_by_the_window() {
     // Its row, its place in Drafts and All Mail, its messages and its search entry stay.
     let drafts = db.page(View::Drafts, None, None, 10).unwrap();
     assert_eq!(ids(&drafts.rows), ["draft"]);
-    assert!(drafts.rows[0].loaded);
+    assert!(db.thread_listed(&drafts.rows[0]).unwrap().unwrap().loaded);
     assert_eq!(ids(&db.typed("Body", 10).unwrap()), ["draft"]);
     assert!(db.thread("mail").unwrap().is_none());
     // A sync naming an old draft keeps it too.
@@ -2214,7 +2269,7 @@ fn the_old_mailbox_records_come_in_once() {
     assert_eq!(db.history().unwrap().as_deref(), Some("99"));
     let inbox = db.page(View::Inbox, None, None, 10).unwrap();
     assert_eq!(ids(&inbox.rows), ["k0", "k1", "k2", "k3", "k4"]);
-    assert!(inbox.rows[0].loaded);
+    assert!(db.thread_listed(&inbox.rows[0]).unwrap().unwrap().loaded);
     assert_eq!(
         ids(&db
             .page(View::Label(0), Some("Label_1"), None, 10)
@@ -3338,7 +3393,7 @@ fn a_row_names_its_latest_message_for_a_link() {
     let mut message = fake.thread("a").unwrap().remove(0);
     message.message_id = "<read@x>".into();
     assert!(db.keep_thread("a", vec![message]).unwrap());
-    let row = db.page(View::Inbox, None, None, 10).unwrap().rows.remove(0);
+    let row = db.thread("a").unwrap().unwrap();
     assert_eq!(row.message_id(), Some("<read@x>"));
     remove_db(&db);
 }

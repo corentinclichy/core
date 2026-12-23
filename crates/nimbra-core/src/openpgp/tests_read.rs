@@ -759,12 +759,21 @@ fn a_protected_subject_is_listed_and_found() {
             protected
         );
         assert_eq!(search(word), [protected]);
-        // And an app's own list, merged with the server's again.
+        // And an app's own list, opened and merged with the server's again.
         let fresh = vec![crate::listing::Row::from_summary(
             fake.threads.lock().unwrap()[0].clone(),
         )];
-        let merged = crate::listing::merge(&listed, fresh);
+        let opened = db.thread_listed(&listed[0]).unwrap().unwrap();
+        assert!(opened.loaded && opened.preview() == listed[0].preview());
+        let merged = crate::listing::merge(&[opened], fresh);
         assert_eq!(merged[0].subject, protected);
+
+        // A reply came: what the row said of the messages before it goes.
+        fake.threads.lock().unwrap()[0].snippet = "A reply".into();
+        page(&*fake, &db, View::AllMail, None, None, 10).unwrap();
+        let listed = db.page(View::Inbox, None, None, 10).unwrap().rows;
+        assert_eq!(listed[0].subject, subject(raw, &Keys::none()));
+        assert_eq!(listed[0].preview(), "A reply");
         db.close();
         if let Some(dir) = db.path().parent() {
             let _ = std::fs::remove_dir_all(dir);

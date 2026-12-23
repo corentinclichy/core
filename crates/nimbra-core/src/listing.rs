@@ -216,6 +216,12 @@ impl Header {
         }
     }
 
+    /// Whether its text was encrypted with OpenPGP and is read here.
+    pub(crate) fn decrypted_from_openpgp(&self) -> bool {
+        self.security.scheme == crate::protection::Scheme::OpenPgp
+            && self.security.encryption == crate::protection::Encryption::Decrypted
+    }
+
     /// Who replies go to: Reply-To if set, else the sender.
     pub fn reply_address(&self) -> &str {
         self.reply_to
@@ -305,7 +311,9 @@ pub struct Row {
     pub earlier: Shared<Vec<Earlier>>,
     /// The latest message's text.
     pub body: Shared<Vec<Block>>,
-    /// Whether `body` and `earlier` have been fetched. Kept as `fetched`: rows kept as
+    /// Whether `body` and `earlier` have been fetched. False for a row a page of the store
+    /// lists, even when its messages are kept (`MailStore::thread_listed` reads them). Kept
+    /// as `fetched`: rows kept as
     /// `loaded`, before earlier messages kept their HTML, are fetched again when opened.
     #[serde(rename = "fetched")]
     pub loaded: bool,
@@ -339,6 +347,9 @@ pub struct Row {
     /// The latest shown message's sender and snippet, to arrange it again (`place`).
     pub latest_sender: String,
     pub latest_snippet: String,
+    /// The latest message's own text when it was decrypted from OpenPGP, for a row the store
+    /// lists without its messages (`MailStore::page`). `preview` shows it.
+    pub decrypted_preview: Option<String>,
 }
 
 impl Row {
@@ -562,16 +573,13 @@ impl Row {
     /// was decrypted from OpenPGP (the list's snippet is of the encrypted message); else the
     /// list's snippet.
     pub fn preview(&self) -> &str {
-        let security = &self.header.security;
-        if self.loaded
-            && security.scheme == crate::protection::Scheme::OpenPgp
-            && security.encryption == crate::protection::Encryption::Decrypted
-            && !self.latest_snippet.is_empty()
-        {
-            &self.latest_snippet
-        } else {
-            &self.snippet
+        if self.loaded {
+            if self.header.decrypted_from_openpgp() && !self.latest_snippet.is_empty() {
+                return &self.latest_snippet;
+            }
+            return &self.snippet;
         }
+        self.decrypted_preview.as_deref().unwrap_or(&self.snippet)
     }
 
     /// How many of its messages are written but not sent, as their labels say

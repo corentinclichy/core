@@ -112,7 +112,9 @@ CREATE TABLE threads (
   labels         TEXT NOT NULL,            -- JSON: every label of any message
   message_labels TEXT NOT NULL,            -- JSON: each message's labels (View::takes)
   senders        TEXT NOT NULL,            -- JSON: bare sender addresses (blocking)
-  fetched_ms     INTEGER NOT NULL
+  fetched_ms     INTEGER NOT NULL,
+  decrypted      TEXT                      -- JSON: the Subject and preview its encrypted
+                                           --   messages gave once read, for the list
 );
 CREATE INDEX threads_time ON threads (timestamp_ms DESC);
 
@@ -398,7 +400,7 @@ let db: Arc<MailStore> = MailStore::for_store(&store)?;
 // Paging, store first. `cursor` is None for the first page, then the last page.cursor.
 // Network only past what is kept (and for the first listing of a mailbox).
 let page: Page = mailstore::page(&*client, &db, view, label_id, cursor, 50)?;
-//   page.rows: Vec<Row> (with their messages when kept), page.cursor: Option<String>,
+//   page.rows: Vec<Row> (without their messages, kept or not), page.cursor: Option<String>,
 //   page.more: bool, page.fetched: bool (the server was asked)
 let kept: StoredPage = db.page(view, label_id, cursor, 50)?;   // the store only
 //   kept.rows, kept.cursor, kept.at_edge (paging on asks the server), kept.end
@@ -411,7 +413,9 @@ let synced: Synced = mailstore::sync(&*client, &db, &count_ids)?;
 // Threads. Disk.
 db.keep_thread(thread_id, messages)?;      // after Provider::thread; false if not kept
 db.keep_content(&row)?;                    // a loaded Row as the app holds it
-let row: Option<Row> = db.thread(thread_id)?;
+let row: Option<Row> = db.thread(thread_id)?;                // with its messages when kept
+let row: Option<Row> = db.thread_listed(&listed)?;           // the same, of a page's row: in
+                                                             // Trash, its messages there only
 let thread: Option<String> = db.find_message("<id@host>")?;   // a link's email (docs/links.md)
 db.relabel(thread_id, &["STARRED"], &["INBOX"])?;   // a change the app just made
 db.relabel_soon(thread_id, add, remove);   // the same without waiting, in order (main thread)

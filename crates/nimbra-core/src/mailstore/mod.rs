@@ -592,7 +592,10 @@ impl MailStore {
 
     /// A page of a kept mailbox from the store alone (never the network): up to `count`
     /// rows older than `cursor` (from the newest without one), and not past what the store
-    /// is known to have all of. Empty for a mailbox that is not kept. Blocking (disk).
+    /// is known to have all of. Empty for a mailbox that is not kept. The rows come without
+    /// their messages (`Row::loaded` is false), kept or not: reading those takes far longer
+    /// than reading the rows, and `thread_listed` has them once a row is opened. Blocking
+    /// (disk).
     pub fn page(
         &self,
         view: View,
@@ -693,6 +696,24 @@ impl MailStore {
     /// A thread as kept: its row, with its messages when they are kept and still current.
     /// Blocking (disk).
     pub fn thread(&self, thread_id: &str) -> Result<Option<Row>> {
+        self.thread_in(thread_id, None)
+    }
+
+    /// `thread` of a listed row, showing what that row shows of it: in Trash or Spam only its
+    /// messages there (`Row::place`). `None` for a row with no thread. Blocking (disk).
+    pub fn thread_listed(&self, row: &Row) -> Result<Option<Row>> {
+        let Some(id) = row.id.as_deref() else {
+            return Ok(None);
+        };
+        let view = match row.listed_in {
+            Some(mail::Bin::Trash) => View::Trash,
+            Some(mail::Bin::Spam) => View::Spam,
+            None => View::Inbox,
+        };
+        self.thread_in(id, Some(view))
+    }
+
+    fn thread_in(&self, thread_id: &str, view: Option<View>) -> Result<Option<Row>> {
         let id = thread_id.to_string();
         self.read(move |db| {
             let mut statement = db.prepare_cached(&format!(
@@ -700,7 +721,7 @@ impl MailStore {
                  WHERE t.id = ?1"
             ))?;
             Ok(statement
-                .query_row(params![id], |row| read_row(row, false, None))
+                .query_row(params![id], |row| read_row(row, false, view))
                 .optional()?
                 .map(|(_, row)| row))
         })
@@ -1293,6 +1314,7 @@ const LEFT_SPAM_AND_TRASH: &str = "left_spam_and_trash";
 /// version, so a database tidied this way still opens in those versions.
 fn tidy(connection: &mut Connection) -> Result<()> {
     keep_columns(connection)?;
+    keep_decrypted(connection)?;
     keep_listed(connection)?;
     keep_message_ids(connection)?;
     forget_misnamed(connection)?;
@@ -1339,17 +1361,19 @@ fn forget_misnamed(connection: &mut Connection) -> Result<()> {
 /// Adds to a database made before them, once, the `threads` columns that came later:
 /// `attachments` and `invite` (`Summary::has_attachments`, `Summary::has_invite`: 1, 0, or
 /// NULL when not known), `message_id` (the latest message's Message-ID, from
-/// `Summary::message_ids`, for a link to the row) and `people` (`Row::cast`, as JSON).
+/// `Summary::message_ids`, for a link to the row), `people` (`Row::cast`, as JSON) and
+/// `decrypted` (`Decrypted`, as JSON).
 /// Columns older versions do not name, so the database still opens in them. Rows kept
 /// before them are NULL: the flags until an app asks for them (`attachment_flags`), as it
 /// does for any row shown that does not know; the Message-ID and people until the row is
-/// listed again.
+/// listed again. What was decrypted is filled in at once (`keep_decrypted`).
 fn keep_columns(connection: &mut Connection) -> Result<()> {
     for (column, kind) in [
         ("attachments", "INTEGER"),
         ("invite", "INTEGER"),
         ("message_id", "TEXT"),
         ("people", "TEXT"),
+        ("decrypted", "TEXT"),
     ] {
         let has: bool = connection.query_row(
             "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1",
@@ -1363,6 +1387,14 @@ fn keep_columns(connection: &mut Connection) -> Result<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+fn put_decrypted(tx: &Transaction, rowid: i64, content: &Content) -> Result<()> {
+    tx.execute(
+        "UPDATE threads SET decrypted = ?2 WHERE rowid = ?1 AND decrypted IS NOT ?2",
+        params![rowid, content.decrypted().map(|d| to_json(&d))],
+    )?;
     Ok(())
 }
 
@@ -1537,6 +1569,34 @@ fn refetch_signed_sender(connection: &mut Connection) -> Result<()> {
          WHERE CAST(data AS TEXT) LIKE '%\"verdict\":%'
             OR CAST(data AS TEXT) LIKE '%\"encryption\":%'",
     )
+}
+
+/// Set once `threads.decrypted` is filled in from the messages kept before it was: a thread
+/// that does not change is never kept again on its own, so a list would show its encrypted
+/// message's Subject for good. After those let go of above, which are read again.
+const DECRYPTED_KEPT: &str = "decrypted_kept";
+
+fn keep_decrypted(connection: &mut Connection) -> Result<()> {
+    if get_value::<i32>(connection, DECRYPTED_KEPT)?.is_some() {
+        return Ok(());
+    }
+    let tx = connection.transaction()?;
+    let kept: Vec<(i64, Vec<u8>)> = tx
+        .prepare(
+            "SELECT t.rowid, c.data FROM contents c JOIN threads t ON t.rowid = c.thread
+             WHERE CAST(c.data AS TEXT) LIKE '%\"encryption\":%'
+               AND c.snippet = t.snippet AND c.message_count = t.message_count",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (rowid, data) in kept {
+        if let Ok(content) = serde_json::from_slice::<Content>(&data) {
+            put_decrypted(&tx, rowid, &content)?;
+        }
+    }
+    set_value(&tx, DECRYPTED_KEPT, &1)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Runs `sql` the first time a database is opened after `mark` came in, then never again.
@@ -2077,6 +2137,7 @@ pub struct StoredPage {
     pub end: bool,
 }
 
+/// A page's rows, without their messages (`MailStore::page`).
 fn stored_page(
     db: &Connection,
     name: &str,
@@ -2095,7 +2156,7 @@ fn stored_page(
     let after = after.unwrap_or(Cursor::TOP);
     let mut statement = db.prepare_cached(&format!(
         "SELECT {COLUMNS} FROM members m JOIN threads t ON t.rowid = m.thread
-         LEFT JOIN contents c ON c.thread = t.rowid
+         {NO_CONTENTS}
          WHERE m.mailbox = ?1 AND (m.timestamp_ms, m.thread) < (?2, ?3)
            AND (m.timestamp_ms, m.thread) >= (?4, ?5)
          ORDER BY m.timestamp_ms DESC, m.thread DESC LIMIT ?6"
@@ -2217,7 +2278,7 @@ const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain
     t.recipient_address, t.subject, t.snippet, t.timestamp_ms, t.message_count, t.unread,
     t.starred, t.labels, t.message_labels, t.senders, t.history,
     c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments, t.invite,
-    t.message_id, t.people";
+    t.message_id, t.people, t.decrypted";
 
 /// The newest rows the index finds (`MailStore::search`), with their contents: of `?1` (an
 /// FTS5 query), `?2` at most, none labelled `?3`. They are picked first and only those are
@@ -2320,6 +2381,13 @@ fn read_row(
     if let Some(cast) = row.get::<_, Option<String>>(25)? {
         listed.cast = json(Some(cast));
     }
+    if let Some(decrypted) = row.get::<_, Option<String>>(26)? {
+        let decrypted: Decrypted = json(Some(decrypted));
+        if let Some(subject) = decrypted.subject {
+            listed.subject = subject;
+        }
+        listed.decrypted_preview = decrypted.preview;
+    }
     if recipient && let Some((name, address)) = kept.recipient {
         listed.sender = name.clone();
         listed.participants = name;
@@ -2399,7 +2467,11 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
                OR excluded.message_count <> message_count THEN excluded.invite
              ELSE coalesce(excluded.invite, invite) END,
            message_id = coalesce(excluded.message_id, message_id),
-           people = coalesce(excluded.people, people)
+           people = coalesce(excluded.people, people),
+           decrypted = CASE
+             WHEN excluded.timestamp_ms <> timestamp_ms OR excluded.snippet <> snippet
+               OR excluded.message_count <> message_count THEN NULL
+             ELSE decrypted END
          RETURNING rowid",
     )?;
     let rowid: i64 = put.query_row(
@@ -2625,6 +2697,7 @@ fn put_content(tx: &Transaction, id: &str, content: &Content, html: Option<&str>
         .chain(content.earlier.iter().map(|e| &e.header))
         .chain(content.aside.iter().map(|e| &e.header));
     put_message_ids(tx, kept.rowid, headers.map(|h| h.message_id.as_str()))?;
+    put_decrypted(tx, kept.rowid, content)?;
     index(tx, kept.rowid)?;
     Ok(true)
 }
@@ -2656,6 +2729,19 @@ fn to_json<T: Serialize>(value: &T) -> String {
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+/// What a list shows of a thread's messages that only decrypting them told, kept with its
+/// row: a page is read without its messages (`stored_page`), and the server's Subject and
+/// snippet are the encrypted message's.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Decrypted {
+    /// `Content::protected_subject`.
+    subject: Option<String>,
+    /// `Row::decrypted_preview`. `None` when some of its messages are set aside, as the
+    /// latest one shown is then not the same in every mailbox.
+    preview: Option<String>,
 }
 
 /// What a row has once its messages are fetched (`Row::fill`), as kept beside it.
@@ -2722,6 +2808,17 @@ impl Content {
         std::iter::once(&self.header)
             .chain(self.earlier.iter().map(|m| &m.header))
             .find_map(|header| header.protected_subject.as_deref())
+    }
+
+    /// What a list shows of it that the server does not know, when anything.
+    fn decrypted(&self) -> Option<Decrypted> {
+        let subject = self.protected_subject().map(String::from);
+        let preview = self
+            .header
+            .decrypted_from_openpgp()
+            .then(|| self.latest_snippet.clone())
+            .filter(|preview| !preview.is_empty() && self.aside.is_empty());
+        (subject.is_some() || preview.is_some()).then_some(Decrypted { subject, preview })
     }
 
     /// Whether its messages are in Trash and Spam, and drafts, as the row's labels have them
