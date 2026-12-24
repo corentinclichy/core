@@ -3108,7 +3108,14 @@ pub trait Provider: Send + Sync {
         }
         Ok(deleted)
     }
+    /// The account's own labels (IMAP: its folders). Asked for again just after they were
+    /// listed, IMAP gives the same ones. Blocking (network).
     fn labels(&self) -> Result<Vec<Label>>;
+    /// `labels`, always as the server lists them now: when the user asks to reload.
+    /// Blocking (network).
+    fn fresh_labels(&self) -> Result<Vec<Label>> {
+        self.labels()
+    }
     /// Whether the account keeps each message in one folder (Zoho, or a server seen to move
     /// a message it was asked to copy): a label is then a folder a conversation moves to,
     /// not one it is added to, so the app offers Move to rather than labels. Not blocking:

@@ -120,6 +120,39 @@ impl Delegated {
         share.map_or(&*self.own, |share| &*share.client)
     }
 
+    /// The account's own labels, then each shared mailbox's, as `list` asks a client for
+    /// them: one that fails gives the labels it had (none, if never listed). Blocking
+    /// (network: a LIST each).
+    fn labels_by(
+        &self,
+        list: impl Fn(&crate::mail::Client) -> Result<Vec<Label>>,
+    ) -> Result<Vec<Label>> {
+        let mut labels = list(&*self.own)?;
+        for share in &self.shares {
+            let theirs = match list(&*share.client) {
+                Ok(theirs) => {
+                    let theirs = theirs.scoped(&share.id);
+                    self.kept_labels
+                        .lock()
+                        .unwrap()
+                        .insert(share.id.clone(), theirs.clone());
+                    theirs
+                }
+                Err(error) => {
+                    skipped(&error);
+                    self.kept_labels
+                        .lock()
+                        .unwrap()
+                        .get(&share.id)
+                        .cloned()
+                        .unwrap_or_default()
+                }
+            };
+            labels.extend(theirs);
+        }
+        Ok(labels)
+    }
+
     /// Which client a thread's, message row's, message's or draft's id is for: an id with
     /// no mailbox's id before it is the account's own (an IMAP id has no `;`), one of a
     /// mailbox no longer read is gone.
@@ -757,33 +790,12 @@ impl Provider for Delegated {
         self.own.empty_bin(bin)
     }
 
-    /// The account's own, then each shared mailbox's: one that fails gives the labels it
-    /// had (none, if never listed). Blocking (network: a LIST each).
     fn labels(&self) -> Result<Vec<Label>> {
-        let mut labels = self.own.labels()?;
-        for share in &self.shares {
-            let theirs = match share.client.labels() {
-                Ok(theirs) => {
-                    let theirs = theirs.scoped(&share.id);
-                    self.kept_labels
-                        .lock()
-                        .unwrap()
-                        .insert(share.id.clone(), theirs.clone());
-                    theirs
-                }
-                Err(error) => {
-                    skipped(&error);
-                    self.kept_labels
-                        .lock()
-                        .unwrap()
-                        .get(&share.id)
-                        .cloned()
-                        .unwrap_or_default()
-                }
-            };
-            labels.extend(theirs);
-        }
-        Ok(labels)
+        self.labels_by(|client| client.labels())
+    }
+
+    fn fresh_labels(&self) -> Result<Vec<Label>> {
+        self.labels_by(|client| client.fresh_labels())
     }
 
     fn folders_only(&self) -> bool {
