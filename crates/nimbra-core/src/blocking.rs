@@ -523,6 +523,7 @@ mod tests {
             subject: String::new(),
             snippet: String::new(),
             timestamp_ms: 0,
+            received_ms: None,
             message_count: messages.len(),
             unread: true,
             starred: false,

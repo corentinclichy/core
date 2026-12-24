@@ -866,6 +866,7 @@ pub(crate) fn row(
             .unwrap_or_default(),
         snippet: latest.map(|m| m.preview.clone()).unwrap_or_default(),
         timestamp_ms: latest.map_or(0, |m| m.timestamp_ms()),
+        received_ms: None,
         message_count: messages.len(),
         unread: labels.iter().any(|l| l == "UNREAD"),
         starred: labels.iter().any(|l| l == "STARRED"),
@@ -886,4 +887,5 @@ pub(crate) fn row(
         people,
         shapes: messages.iter().map(|m| Some(m.shape)).collect(),
     }
+    .with_received(recipient)
 }

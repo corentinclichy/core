@@ -506,6 +506,67 @@ fn sent_names_the_recipient_and_the_inbox_the_sender() {
     remove_db(&db);
 }
 
+/// A reply sent leaves its conversation where the Inbox had it, and shows when the last
+/// message came in, as Gmail does; Sent lists it by the reply.
+#[test]
+fn a_reply_sent_moves_its_conversation_in_sent_only() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX", "SENT"], 3_000), ("b", &["INBOX"], 2_000)]);
+    let base = fake.threads.lock().unwrap()[1].timestamp_ms - 2_000;
+    {
+        let mut threads = fake.threads.lock().unwrap();
+        let a = threads.iter_mut().find(|t| t.id == "a").unwrap();
+        a.message_count = 2;
+        a.message_labels = vec![vec!["INBOX".into()], vec!["SENT".into()]];
+        a.received_ms = Some(base + 1_000);
+    }
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    page(&*fake, &db, View::Sent, None, None, 10).unwrap();
+    let inbox = db.page(View::Inbox, None, None, 10).unwrap().rows;
+    assert_eq!(ids(&inbox), ["b", "a"]);
+    assert_eq!(inbox[1].timestamp_ms, base + 1_000);
+    let sent = db.page(View::Sent, None, None, 10).unwrap().rows;
+    assert_eq!(sent[0].timestamp_ms, base + 3_000);
+    // Sent's listing leaves the Inbox's time as it was.
+    assert_eq!(
+        db.page(View::Inbox, None, None, 10).unwrap().rows[1].timestamp_ms,
+        base + 1_000
+    );
+    remove_db(&db);
+}
+
+/// An old conversation replied to today is at the top of All Mail, as the server lists it:
+/// placed by when its last message came in, the store would take All Mail (and the
+/// mailboxes that go as far down as it) for listed that far back, and page past the rest.
+#[test]
+fn a_reply_to_an_old_conversation_hides_nothing_in_all_mail() {
+    let db = MailStore::temp();
+    let ids_of: Vec<String> = (0..150).map(|n| format!("t{n}")).collect();
+    let threads: Vec<(&str, &[&str], i64)> = ids_of
+        .iter()
+        .enumerate()
+        .map(|(n, id)| (id.as_str(), &["INBOX"][..], 1_000_000 - n as i64 * 1_000))
+        .collect();
+    let fake = fake_with(&threads);
+    {
+        let mut kept = fake.threads.lock().unwrap();
+        let old = kept.iter_mut().find(|t| t.id == "t0").unwrap();
+        old.received_ms = Some(old.timestamp_ms - 900_000);
+    }
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = page(&*fake, &db, View::AllMail, None, cursor.as_deref(), 20).unwrap();
+        seen.extend(ids(&page.rows));
+        cursor = page.cursor;
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(seen, ids_of);
+    remove_db(&db);
+}
+
 #[test]
 fn the_accounts_own_copy_is_kept_with_its_thread() {
     let db = MailStore::temp();

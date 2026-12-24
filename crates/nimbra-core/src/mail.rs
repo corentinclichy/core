@@ -2375,6 +2375,11 @@ pub struct Summary {
     pub subject: String,
     pub snippet: String,
     pub timestamp_ms: i64,
+    /// Its newest received message's time (`newest_received`), which every mailbox but Sent,
+    /// Drafts and All Mail lists it by (`shown_ms`). `None` when not known, and in a row listed for
+    /// Sent or Drafts: `timestamp_ms` then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_ms: Option<i64>,
     pub message_count: usize,
     pub unread: bool,
     pub starred: bool,
@@ -2424,6 +2429,60 @@ pub struct Met {
     /// write it.
     #[serde(default)]
     pub sent: bool,
+}
+
+impl Summary {
+    /// Its newest message's time that the account received: of each message's labels and
+    /// time (`message_labels`, `people`), one that is not only in Sent or Drafts. `None`
+    /// when it has none, or those are not each message's.
+    pub(crate) fn newest_received(&self) -> Option<i64> {
+        if self.people.len() != self.message_labels.len() {
+            return None;
+        }
+        self.message_labels
+            .iter()
+            .zip(&self.people)
+            .filter(|(labels, _)| came_in(labels))
+            .map(|(_, met)| met.timestamp_ms)
+            .max()
+    }
+
+    /// With `received_ms` read from its messages (`newest_received`), but for a row of Sent
+    /// and Drafts (`recipient`), which list by the newest.
+    pub(crate) fn with_received(mut self, recipient: bool) -> Self {
+        self.received_ms = (!recipient).then(|| self.newest_received()).flatten();
+        self
+    }
+
+    /// The time it shows in `view`, and is listed by there (`shown_ms`).
+    pub fn shown_ms(&self, view: View) -> i64 {
+        shown_ms(view, self.timestamp_ms, self.received_ms)
+    }
+}
+
+/// Whether a message with these labels is one the account received: in the inbox, or
+/// not only its own in Sent or Drafts.
+pub(crate) fn came_in(labels: &[String]) -> bool {
+    let has = |label: &str| labels.iter().any(|l| l == label);
+    has("INBOX") || !(has("SENT") || has("DRAFT"))
+}
+
+/// Whether `view` lists threads by their newest message, sent ones too (`shown_ms`): Sent
+/// and Drafts, and All Mail, which has every message. Servers list All Mail so (JMAP), and
+/// how far down it is kept (`mailstore`) is told by the last row listed.
+pub(crate) fn lists_newest(view: View) -> bool {
+    matches!(view.base(), View::Sent | View::Drafts | View::AllMail)
+}
+
+/// The time a thread shows in `view`: in Sent, Drafts and All Mail its newest message's
+/// (`newest`), elsewhere its newest received message's (`received`), so a reply sent does
+/// not move a conversation up the Inbox. `newest` when `received` is not known.
+pub fn shown_ms(view: View, newest: i64, received: Option<i64>) -> i64 {
+    if lists_newest(view) {
+        newest
+    } else {
+        received.unwrap_or(newest)
+    }
 }
 
 /// Who a list row can name (`Row::cast`), each person once by address: its messages'
@@ -3514,6 +3573,35 @@ mod references_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Inbox (and every mailbox but Sent, Drafts and All Mail) lists by the newest
+    /// message that came in, those three by the newest; a row knows both (`place`).
+    #[test]
+    fn a_reply_sent_dates_its_thread_in_sent_and_drafts_only() {
+        let met = |at| Met {
+            timestamp_ms: at,
+            ..Default::default()
+        };
+        let mut thread = crate::testing::Fake::thread("t", &["INBOX"], 3);
+        thread.message_labels = vec![
+            vec!["INBOX".into()],
+            vec!["UNREAD".into()],
+            vec!["SENT".into()],
+        ];
+        thread.people = vec![met(1), met(2), met(3)];
+        thread.message_count = 3;
+        let thread = thread.with_received(false);
+        assert_eq!(thread.received_ms, Some(2));
+        assert_eq!(thread.shown_ms(View::Inbox), 2);
+        assert_eq!(thread.shown_ms(View::every(View::Inbox)), 2);
+        assert_eq!(thread.shown_ms(View::Sent), 3);
+        assert_eq!(thread.shown_ms(View::AllMail), 3);
+        let mut row = crate::listing::Row::listed(thread.clone(), View::Inbox);
+        assert_eq!(row.timestamp_ms, 2);
+        row.place(View::Sent);
+        assert_eq!(row.timestamp_ms, 3);
+        assert_eq!(thread.with_received(true).received_ms, None);
+    }
 
     #[test]
     fn an_address_shown_keeps_its_at() {

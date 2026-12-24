@@ -610,16 +610,16 @@ fn horizon(edges: &[(bool, Option<i64>)]) -> Option<i64> {
         .max()
 }
 
-/// The rows no older than the `horizon` of the folders' `edges`. A row at the horizon's
+/// The rows of `view` listed no further down than the `horizon` of the folders' `edges`. A row at the horizon's
 /// very time stays: a message found later at that time, sorting above a page's cursor, is
 /// told by the feed (`extend_folder`), and holding such rows back would index a folder
 /// of messages of one date (an import) whole before its first page.
-fn settled(rows: Vec<Summary>, edges: &[(bool, Option<i64>)]) -> Vec<Summary> {
+fn settled(rows: Vec<Summary>, view: View, edges: &[(bool, Option<i64>)]) -> Vec<Summary> {
     let Some(horizon) = horizon(edges) else {
         return rows;
     };
     rows.into_iter()
-        .filter(|row| row.timestamp_ms >= horizon)
+        .filter(|row| row.shown_ms(view) >= horizon)
         .collect()
 }
 
@@ -4315,12 +4315,14 @@ impl Client {
     fn rows(
         &self,
         folders: &[Folder],
-        recipient: bool,
+        view: View,
         messages: bool,
         takes: &impl Takes,
         after: Option<(i64, &str)>,
         needed: usize,
     ) -> Result<Vec<Summary>> {
+        let recipient = matches!(view, View::Sent | View::Drafts);
+        let newest = crate::mail::lists_newest(view);
         let tags = self.keeps_tags();
         let state = self.state.lock().unwrap();
         let indexed: Vec<(&Folder, &Indexed)> = folders
@@ -4354,7 +4356,7 @@ impl Client {
         let mut unmade: Vec<Unmade> = Vec::new();
         for (thread, copies) in threads {
             if !messages {
-                unmade.push(Unmade::new(thread, None, copies));
+                unmade.push(Unmade::new(thread, None, copies, newest));
                 continue;
             }
             for (message, copies) in by_message(&copies) {
@@ -4362,7 +4364,7 @@ impl Client {
                     .iter()
                     .any(|(f, e)| takes.may_take_all(f) || takes.may_take(e))
                 {
-                    unmade.push(Unmade::new(thread, Some(message), copies));
+                    unmade.push(Unmade::new(thread, Some(message), copies, newest));
                 }
             }
         }
@@ -4379,9 +4381,11 @@ impl Client {
             let mut made: Vec<Summary> = same_time
                 .iter()
                 .map(|row| self.shown(row.summary(recipient), tags))
-                .filter(|row| takes.takes(row) && after.is_none_or(|after| row_key(row) < after))
+                .filter(|row| {
+                    takes.takes(row) && after.is_none_or(|after| row_key(row, view) < after)
+                })
                 .collect();
-            made.sort_by(|a, b| row_key(b).cmp(&row_key(a)));
+            made.sort_by(|a, b| row_key(b, view).cmp(&row_key(a, view)));
             rows.extend(made);
         }
         Ok(rows)
@@ -4784,7 +4788,7 @@ impl Client {
             let rows = self.search(connection, label_id.unwrap_or_default(), messages)?;
             return Ok(rows
                 .into_iter()
-                .filter(|row| after.is_none_or(|after| row_key(row) < after))
+                .filter(|row| after.is_none_or(|after| row_key(row, view) < after))
                 .collect());
         }
         let shown = self.view_folders(connection, view, label_id)?;
@@ -4799,14 +4803,13 @@ impl Client {
             // indexed otherwise (that folder opened and scrolled, the background fill), as
             // a search's are; the count (`tag_counts`) is of the same rows.
             let takes = Shown::new(view, label_id, &shown);
-            return self.rows(&all, false, messages, &takes, after, needed);
+            return self.rows(&all, view, messages, &takes, after, needed);
         }
         // The folders shown before the first page. Sent and Drafts (a thread's replies) come
         // with the first look for changes right after (`sync_watched`), or when a thread is
         // opened (`thread`), and the other folders' labels with the feed as they are indexed:
         // none holds up the page (each is a few round trips, a large account has dozens).
         *indexed |= self.ensure_indexed(connection, &shown)?;
-        let recipient = matches!(view, View::Sent | View::Drafts);
         let takes = Shown::new(view, label_id, &shown);
         let edges_now = || -> Vec<(bool, Option<i64>)> {
             let state = self.state.lock().unwrap();
@@ -4822,12 +4825,12 @@ impl Client {
         };
         loop {
             let edges = edges_now();
-            let rows = self.rows(&all, recipient, messages, &takes, after, needed)?;
+            let rows = self.rows(&all, view, messages, &takes, after, needed)?;
             // The time of the row the page needs last, were every folder indexed that far.
             let target = rows
                 .get(needed.saturating_sub(1))
-                .map(|row| row.timestamp_ms);
-            let rows = settled(rows, &edges);
+                .map(|row| row.shown_ms(view));
+            let rows = settled(rows, view, &edges);
             if rows.len() >= needed || horizon(&edges).is_none() {
                 return Ok(rows);
             }
@@ -4938,7 +4941,7 @@ impl Client {
         let rows = rows?;
         let page: Vec<Summary> = rows.iter().take(limit).cloned().collect();
         let next = (rows.len() > limit)
-            .then(|| page.last().map(PageFrom::after))
+            .then(|| page.last().map(|row| PageFrom::after(row, view)))
             .flatten();
         Ok((page, next))
     }
@@ -5063,7 +5066,7 @@ impl Client {
             messages: &found,
             threads: found.iter().map(|(thread, _)| thread.as_str()).collect(),
         };
-        self.rows(&all, false, messages, &takes, None, usize::MAX)
+        self.rows(&all, View::Search, messages, &takes, None, usize::MAX)
     }
 
     /// The SEARCH criteria for a search: Gmail's own servers take its search words
@@ -7360,7 +7363,7 @@ impl Provider for Client {
                 &mut false,
             )
         })?;
-        Ok((rows.len() > count).then(|| PageFrom::after(&rows[count - 1])))
+        Ok((rows.len() > count).then(|| PageFrom::after(&rows[count - 1], view)))
     }
 
     /// The newest messages of Sent or the inbox, a page at a time, older than the UID in
@@ -9804,10 +9807,11 @@ fn find_by_message_id<S: Read + Write>(
     Ok(found.into_iter().max())
 }
 
-/// A list row's place in the list: newest first, then by thread id, so rows of the same
-/// moment keep one order from one listing to the next.
-fn row_key(row: &Summary) -> (i64, &str) {
-    (row.timestamp_ms, row.id.as_str())
+/// A row's place in the list of `view`: newest first by the time it is listed by there
+/// (`Summary::shown_ms`), then by thread id, so rows of the same moment keep one order from
+/// one listing to the next.
+fn row_key(row: &Summary, view: View) -> (i64, &str) {
+    (row.shown_ms(view), row.id.as_str())
 }
 
 /// Where a page of a list starts (`threads_page`'s token).
@@ -9820,9 +9824,10 @@ enum PageFrom {
 }
 
 impl PageFrom {
-    /// The token of the page after `row`.
-    fn after(row: &Summary) -> String {
-        format!("a{}:{}", row.timestamp_ms, row.id)
+    /// The token of the page of `view` after `row`.
+    fn after(row: &Summary, view: View) -> String {
+        let (at, id) = row_key(row, view);
+        format!("a{at}:{id}")
     }
 
     fn parse(token: &str) -> Result<Self> {
@@ -10131,12 +10136,7 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
             .filter(|(_, e)| e.message_id == message.message_id);
         let (mut received, mut seen, mut flagged) = (false, false, false);
         for (folder, entry) in copies_of {
-            // In All Mail, a message that is only the account's own (Sent, Drafts).
-            let own_in_all = folder.role == Role::All
-                && entry.labels.as_ref().is_some_and(|l| {
-                    l.iter().any(|l| l == "SENT" || l == "DRAFT") && !l.iter().any(|l| l == "INBOX")
-                });
-            if !matches!(folder.role_in_place(), Role::Sent | Role::Drafts) && !own_in_all {
+            if came_in(folder, entry) {
                 received = true;
                 seen |= entry.seen;
             }
@@ -10231,6 +10231,7 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
             .unwrap_or_default(),
         snippet: latest.map(|m| m.snippet.clone()).unwrap_or_default(),
         timestamp_ms: latest.map_or(0, |m| m.timestamp_ms),
+        received_ms: (!recipient).then(|| received_at(copies)).flatten(),
         message_count: messages.len(),
         unread: labels.iter().any(|l| l == "UNREAD"),
         starred: labels.iter().any(|l| l == "STARRED"),
@@ -10249,6 +10250,16 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
         people,
         shapes: messages.iter().map(|m| m.shape).collect(),
     }
+}
+
+/// Whether a copy is of a message the account received: not its own in Sent or Drafts, nor
+/// in All Mail one that is only there (Gmail's labels say so).
+fn came_in(folder: &Folder, entry: &Entry) -> bool {
+    let own_in_all = folder.role == Role::All
+        && entry.labels.as_ref().is_some_and(|l| {
+            l.iter().any(|l| l == "SENT" || l == "DRAFT") && !l.iter().any(|l| l == "INBOX")
+        });
+    !matches!(folder.role_in_place(), Role::Sent | Role::Drafts) && !own_in_all
 }
 
 /// Where to look for an email by its Message-ID (`Provider::find_message`), a group at a
@@ -10411,7 +10422,7 @@ fn message_summaries(thread: &str, copies: &[(&Folder, &Entry)], recipient: bool
     let mut rows: Vec<Summary> = by_message(copies)
         .into_iter()
         .map(|(message_id, copies)| {
-            Unmade::new(thread, Some(message_id), copies).summary(recipient)
+            Unmade::new(thread, Some(message_id), copies, recipient).summary(recipient)
         })
         .collect();
     rows.sort_by_key(|row| row.timestamp_ms);
@@ -10443,13 +10454,17 @@ struct Unmade<'a> {
 }
 
 impl<'a> Unmade<'a> {
+    /// Placed as its row will be (`row_key`): by its newest message where the mailbox lists
+    /// so (`newest`, `mail::lists_newest`), elsewhere by its newest received one.
     fn new(
         thread: &'a str,
         message: Option<&'a str>,
         copies: Vec<(&'a Folder, &'a Entry)>,
+        newest: bool,
     ) -> Self {
+        let received = (!newest).then(|| received_at(&copies)).flatten();
         Self {
-            at: shown_at(&copies),
+            at: received.unwrap_or_else(|| shown_at(&copies)),
             thread,
             message,
             copies,
@@ -10476,6 +10491,21 @@ fn shown_at(copies: &[(&Folder, &Entry)]) -> i64 {
         .map(|entry| entry.timestamp_ms)
         .max()
         .unwrap_or(0)
+}
+
+/// Its newest received message's time (`summary`'s `received_ms`): of those with a copy
+/// that came in (`came_in`), each message's from the copy its thread shows.
+fn received_at(copies: &[(&Folder, &Entry)]) -> Option<i64> {
+    let came: HashSet<&str> = copies
+        .iter()
+        .filter(|(folder, entry)| came_in(folder, entry))
+        .map(|(_, entry)| entry.message_id.as_str())
+        .collect();
+    shown_copies(copies)
+        .iter()
+        .filter(|entry| came.contains(entry.message_id.as_str()))
+        .map(|entry| entry.timestamp_ms)
+        .max()
 }
 
 /// How a server writes a folder inside another: the separator its LIST gives (often "/",
@@ -14993,7 +15023,7 @@ mod tests {
             client
                 .rows(
                     &folders,
-                    false,
+                    view,
                     false,
                     &Shown::new(view, label, &shown),
                     None,
@@ -16011,7 +16041,9 @@ mod tests {
         );
         let listed = |view| {
             let takes = Shown::new(view, None, &inbox);
-            let rows = client.rows(&inbox, false, false, &takes, None, 50).unwrap();
+            let rows = client
+                .rows(&inbox, View::Inbox, false, &takes, None, 50)
+                .unwrap();
             let mut senders: Vec<String> = rows.into_iter().map(|r| r.sender_address).collect();
             senders.sort();
             senders
@@ -16130,7 +16162,7 @@ mod tests {
     fn every_row(client: &Client, folders: &[Folder], messages: bool) -> Vec<Summary> {
         let every = Shown::new(View::AllMail, None, &[]);
         client
-            .rows(folders, false, messages, &every, None, usize::MAX)
+            .rows(folders, View::AllMail, messages, &every, None, usize::MAX)
             .unwrap()
     }
 
@@ -16164,7 +16196,7 @@ mod tests {
         assert_eq!(ids, [row_a.as_str(), row_b.as_str()]);
         assert!(found[1].is_none());
         // A page token after a message row reads back.
-        let token = PageFrom::after(&rows[0]);
+        let token = PageFrom::after(&rows[0], View::Inbox);
         assert_eq!(
             PageFrom::parse(&token).unwrap(),
             PageFrom::After((2_000, row_b.clone()))
@@ -16178,11 +16210,12 @@ mod tests {
     fn rows_before(
         client: &Client,
         all: &[Folder],
-        recipient: bool,
+        view: View,
         messages: bool,
         takes: impl Fn(&Summary) -> bool,
         after: Option<(i64, &str)>,
     ) -> Vec<Summary> {
+        let recipient = matches!(view, View::Sent | View::Drafts);
         let state = client.state.lock().unwrap();
         let mut threads: HashMap<&str, Vec<(&Folder, &Entry)>> = HashMap::new();
         for folder in all {
@@ -16206,10 +16239,10 @@ mod tests {
                 .map(|(id, copies)| summary(id, &copies, recipient))
                 .collect()
         };
-        rows.sort_by(|a, b| row_key(b).cmp(&row_key(a)));
+        rows.sort_by(|a, b| row_key(b, view).cmp(&row_key(a, view)));
         rows.into_iter()
             .filter(|row| takes(row))
-            .filter(|row| after.is_none_or(|after| row_key(row) < after))
+            .filter(|row| after.is_none_or(|after| row_key(row, view) < after))
             .collect()
     }
 
@@ -16415,12 +16448,11 @@ mod tests {
             for (view, label, shown) in mailboxes(&folders, gmail) {
                 let all = read_for(&shown, &folders, gmail);
                 let label_id = label.as_deref();
-                let recipient = matches!(view, View::Sent | View::Drafts);
                 let takes = Shown::new(view, label_id, &shown);
                 for messages in [false, true] {
                     let before = |after| {
                         let in_view = |row: &Summary| in_view_before(row, view, label_id, &shown);
-                        rows_before(&client, &all, recipient, messages, in_view, after)
+                        rows_before(&client, &all, view, messages, in_view, after)
                     };
                     let every = before(None);
                     assert!(every.len() > 3, "{view:?} lists too little to tell");
@@ -16429,15 +16461,15 @@ mod tests {
                     let middle = every.len() / 2;
                     let mut cursors = vec![
                         None,
-                        Some(row_key(&every[2])),
-                        Some(row_key(&every[middle])),
+                        Some(row_key(&every[2], view)),
+                        Some(row_key(&every[middle], view)),
                     ];
-                    cursors.push(Some((every[3].timestamp_ms, "")));
+                    cursors.push(Some((every[3].shown_ms(view), "")));
                     for after in cursors {
                         let wanted = before(after);
                         for needed in [1, 3, 11, usize::MAX] {
                             let rows = client
-                                .rows(&all, recipient, messages, &takes, after, needed)
+                                .rows(&all, view, messages, &takes, after, needed)
                                 .unwrap();
                             let case = format!(
                                 "{view:?} gmail {gmail} messages {messages} after {after:?} needed {needed}"
@@ -16473,10 +16505,11 @@ mod tests {
             threads: found.iter().map(|(thread, _)| thread.as_str()).collect(),
         };
         for messages in [false, true] {
-            let wanted = rows_before(&client, &all, false, messages, |row| takes.takes(row), None);
+            let found = |row: &Summary| takes.takes(row);
+            let wanted = rows_before(&client, &all, View::Search, messages, found, None);
             assert!(!wanted.is_empty());
             let rows = client
-                .rows(&all, false, messages, &takes, None, usize::MAX)
+                .rows(&all, View::Search, messages, &takes, None, usize::MAX)
                 .unwrap();
             assert_eq!(json(&rows), json(&wanted));
         }
@@ -16488,7 +16521,7 @@ mod tests {
         let folders = account_folders(false);
         mixed_index(&client, &folders, 20);
         let takes = Shown::new(View::Inbox, None, &folders[..1]);
-        let list = || client.rows(&folders, false, true, &takes, None, 50);
+        let list = || client.rows(&folders, View::Inbox, true, &takes, None, 50);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         assert!(!crate::quota::unless(&stop, list).unwrap().is_empty());
         stop.store(true, Ordering::SeqCst);
@@ -16550,11 +16583,11 @@ mod tests {
         for messages in [false, true] {
             let started = Instant::now();
             let in_view = |row: &Summary| in_view_before(row, View::Inbox, None, shown);
-            let before = rows_before(&client, &folders, false, messages, in_view, None);
+            let before = rows_before(&client, &folders, View::Inbox, messages, in_view, None);
             let took_before = started.elapsed();
             let started = Instant::now();
             let now = client
-                .rows(&folders, false, messages, &takes, None, 51)
+                .rows(&folders, View::Inbox, messages, &takes, None, 51)
                 .unwrap();
             let took_now = started.elapsed();
             assert_eq!(json(&now), json(&before));
@@ -16664,6 +16697,34 @@ mod tests {
             assert_eq!(row.timestamp_ms, 1);
             assert_eq!(shown_at(&copies), 1);
         }
+    }
+
+    /// A reply sent leaves its conversation where the Inbox had it, as Gmail does: listed
+    /// by the newest message that came in, but in Sent by the reply.
+    #[test]
+    fn a_reply_sent_is_listed_by_in_sent_only() {
+        let inbox = folder("INBOX", Role::Inbox);
+        let sent = folder("Sent", Role::Sent);
+        let received = entry("<a@x>", "t", 1, true);
+        let reply = entry("<b@x>", "t", 2, true);
+        let copies = [(&inbox, &received), (&sent, &reply)];
+        let row = summary("t", &copies, false);
+        assert_eq!((row.timestamp_ms, row.received_ms), (2, Some(1)));
+        assert_eq!(row_key(&row, View::Inbox).0, 1);
+        assert_eq!(row_key(&row, View::AllMail).0, 2);
+        // Listed no further down than the folders shown are indexed, by the same time.
+        let edges = [(false, Some(2))];
+        assert!(settled(vec![row.clone()], View::Starred, &edges).is_empty());
+        assert_eq!(settled(vec![row], View::AllMail, &edges).len(), 1);
+        assert_eq!(Unmade::new("t", None, copies.to_vec(), false).at, 1);
+        let sent_row = summary("t", &copies, true);
+        assert_eq!(
+            (sent_row.received_ms, row_key(&sent_row, View::Sent).0),
+            (None, 2)
+        );
+        assert_eq!(Unmade::new("t", None, copies.to_vec(), true).at, 2);
+        // Only the account's own: by the newest.
+        assert_eq!(summary("t", &[(&sent, &reply)], false).received_ms, None);
     }
 
     #[test]
@@ -16828,7 +16889,7 @@ mod tests {
             &[(true, Some(900)), (true, Some(1000))],
         ];
         for edges in cases {
-            let kept = settled(rows(), edges);
+            let kept = settled(rows(), View::Inbox, edges);
             for (whole, edge) in edges.iter() {
                 if !whole {
                     let edge = edge.unwrap_or(i64::MAX);
@@ -16842,8 +16903,8 @@ mod tests {
                 .count();
             assert_eq!(kept.len(), expected, "{edges:?}");
         }
-        assert_eq!(settled(rows(), &[(false, Some(450))]).len(), 6);
-        assert_eq!(settled(rows(), &[(true, Some(450))]).len(), 10);
+        assert_eq!(settled(rows(), View::Inbox, &[(false, Some(450))]).len(), 6);
+        assert_eq!(settled(rows(), View::Inbox, &[(true, Some(450))]).len(), 10);
     }
 
     #[test]
@@ -16860,6 +16921,7 @@ mod tests {
         // Same time, either thread id: kept (one found later at that time is fed).
         let kept = settled(
             vec![row(500, "ffff"), row(500, "0000")],
+            View::Inbox,
             &[(false, Some(500))],
         );
         assert_eq!(kept.len(), 2);
@@ -17222,7 +17284,7 @@ mod tests {
             let done = Shown::new(View::Done, None, std::slice::from_ref(&all));
             let list = |shown: &Shown<'_>, messages| {
                 client
-                    .rows(&folders, false, messages, shown, None, 50)
+                    .rows(&folders, View::Inbox, messages, shown, None, 50)
                     .unwrap()
             };
             assert_eq!(list(&shown, false).len(), 2);
@@ -20201,7 +20263,7 @@ mod live {
                     role: Role::Inbox,
                     shared: None,
                 }],
-                false,
+                View::AllMail,
                 false,
                 &Shown::new(View::AllMail, None, &[]),
                 None,
@@ -20471,7 +20533,10 @@ mod live {
         assert_eq!(ids.len(), seen.len(), "a thread was listed twice");
         // 113 + 1 in Old, 150 sent, 3 received.
         assert_eq!(seen.len(), 267);
-        assert!(seen.windows(2).all(|w| row_key(&w[0]) > row_key(&w[1])));
+        assert!(
+            seen.windows(2)
+                .all(|w| row_key(&w[0], View::AllMail) > row_key(&w[1], View::AllMail))
+        );
         let row = seen.iter().find(|r| r.id == id).expect("listed");
         assert_eq!(row.message_count, 16);
 

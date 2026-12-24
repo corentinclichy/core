@@ -328,8 +328,13 @@ pub struct Row {
     /// The latest message's original HTML, shared by the row's copies (the list, each
     /// mailbox's cache, what is being saved) instead of copied for each.
     pub html: Option<Shared<str>>,
-    /// When the latest message arrived.
+    /// When it shows, and is listed by where it is (`place`): its latest message's, or
+    /// latest received message's (`mail::shown_ms`).
     pub timestamp_ms: i64,
+    /// Its latest message's time and its latest received message's
+    /// (`Summary::received_ms`), which `place` picks from. `None`: a row kept before.
+    pub newest_ms: Option<i64>,
+    pub received_ms: Option<i64>,
     /// Headers of the latest message (sender, recipients, date, attachments).
     pub header: Header,
     /// The provider's labels on the thread.
@@ -406,6 +411,8 @@ impl Row {
             subject: summary.subject,
             snippet: summary.snippet,
             timestamp_ms: summary.timestamp_ms,
+            newest_ms: Some(summary.timestamp_ms),
+            received_ms: summary.received_ms,
             thread: (summary.message_count > 1).then(|| summary.message_count.to_string()),
             unread: summary.unread,
             starred: summary.starred,
@@ -418,7 +425,7 @@ impl Row {
     }
 
     /// A row for a thread listed in `view`: in Trash or Spam it shows only its messages
-    /// there (`place`).
+    /// there, and outside Sent, Drafts and All Mail its latest received message's time (`place`).
     pub fn listed(summary: Summary, view: View) -> Self {
         let mut row = Row::from_summary(summary);
         row.place(view);
@@ -426,8 +433,12 @@ impl Row {
     }
 
     /// Lists it in `view`: in Trash or Spam it shows only the messages there, anywhere else
-    /// it sets those aside. Its count, labels and messages follow.
+    /// it sets those aside. Its count, labels and messages follow. Its time is the one
+    /// `view` shows (`mail::shown_ms`).
     pub fn place(&mut self, view: View) {
+        if let Some(newest) = self.newest_ms {
+            self.timestamp_ms = mail::shown_ms(view, newest, self.received_ms);
+        }
         let bin = mail::Bin::of_view(view);
         if bin == self.listed_in {
             return;
@@ -2450,6 +2461,7 @@ mod tests {
             subject: "s".into(),
             snippet: "s".into(),
             timestamp_ms: at,
+            received_ms: None,
             message_count: 1,
             unread: false,
             starred: false,

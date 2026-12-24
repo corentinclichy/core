@@ -158,6 +158,7 @@ impl Fake {
             subject: format!("Subject {id}"),
             snippet: format!("Snippet {id}"),
             timestamp_ms: at,
+            received_ms: None,
             message_count: 1,
             unread: labels.contains(&"UNREAD"),
             starred: labels.contains(&"STARRED"),
@@ -226,6 +227,11 @@ impl Fake {
         row.unread = row.labels.iter().any(|l| l == "UNREAD");
         row.starred = row.labels.iter().any(|l| l == "STARRED");
         row.senders = messages.iter().flat_map(|m| m.senders.clone()).collect();
+        row.received_ms = messages
+            .iter()
+            .filter(|m| crate::mail::came_in(&m.labels))
+            .map(|m| m.timestamp_ms)
+            .max();
         threads.push(row);
     }
 

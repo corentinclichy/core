@@ -1349,8 +1349,8 @@ fn forget_misnamed(connection: &mut Connection) -> Result<()> {
 /// Adds to a database made before them, once, the `threads` columns that came later:
 /// `attachments` and `invite` (`Summary::has_attachments`, `Summary::has_invite`: 1, 0, or
 /// NULL when not known), `message_id` (the latest message's Message-ID, from
-/// `Summary::message_ids`, for a link to the row), `people` (`Row::cast`, as JSON) and
-/// `decrypted` (`Decrypted`, as JSON).
+/// `Summary::message_ids`, for a link to the row), `people` (`Row::cast`, as JSON),
+/// `decrypted` (`Decrypted`, as JSON) and `received_ms` (`Summary::received_ms`).
 /// Columns older versions do not name, so the database still opens in them. Rows kept
 /// before them are NULL: the flags until an app asks for them (`attachment_flags`), as it
 /// does for any row shown that does not know; the Message-ID and people until the row is
@@ -1362,6 +1362,7 @@ fn keep_columns(connection: &mut Connection) -> Result<()> {
         ("message_id", "TEXT"),
         ("people", "TEXT"),
         ("decrypted", "TEXT"),
+        ("received_ms", "INTEGER"),
     ] {
         let has: bool = connection.query_row(
             "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1",
@@ -1908,7 +1909,7 @@ fn add_mailbox(
         if added.takes(&kept.summary) {
             tx.execute(
                 "INSERT OR IGNORE INTO members (mailbox, thread, timestamp_ms) VALUES (?1, ?2, ?3)",
-                params![name, kept.rowid, kept.summary.timestamp_ms],
+                params![name, kept.rowid, kept.summary.shown_ms(view)],
             )?;
         }
     }
@@ -2033,8 +2034,9 @@ fn adopt(
     // A thread gone since the reader looked is not listed.
     let mut listing = tx.prepare_cached(
         "INSERT OR IGNORE INTO members (mailbox, thread, timestamp_ms)
-         SELECT ?1, rowid, timestamp_ms FROM threads WHERE rowid = ?2",
+         SELECT ?1, rowid, coalesce(received_ms, timestamp_ms) FROM threads WHERE rowid = ?2",
     )?;
+    // Never Sent, Drafts or All Mail (`adoptable`): listed by the newest received message.
     for rowid in picked.members {
         listing.execute(params![name, rowid])?;
     }
@@ -2052,7 +2054,7 @@ fn place_in(tx: &Transaction, kept: &Mailbox, threads: &[Kept]) -> Result<()> {
             tx.execute(
                 "INSERT INTO members (mailbox, thread, timestamp_ms) VALUES (?1, ?2, ?3)
                  ON CONFLICT DO UPDATE SET timestamp_ms = excluded.timestamp_ms",
-                params![kept.name, thread.rowid, thread.summary.timestamp_ms],
+                params![kept.name, thread.rowid, thread.summary.shown_ms(kept.view)],
             )?;
         } else {
             tx.execute(
@@ -2281,7 +2283,8 @@ const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain
     t.starred, t.labels, t.message_labels, t.senders, t.history,
     c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments, t.invite,
     t.message_id, t.people, t.decrypted,
-    (SELECT json_group_array(m.message_id) FROM message_ids m WHERE m.thread = t.rowid)";
+    (SELECT json_group_array(m.message_id) FROM message_ids m WHERE m.thread = t.rowid),
+    t.received_ms";
 
 /// The newest rows the index finds (`MailStore::search`), with their contents: of `?1` (an
 /// FTS5 query), `?2` at most, none labelled `?3`. They are picked first and only those are
@@ -2347,6 +2350,7 @@ fn read_stored(row: &rusqlite::Row) -> rusqlite::Result<Kept> {
             subject: row.get(7)?,
             snippet: row.get(8)?,
             timestamp_ms: row.get(9)?,
+            received_ms: row.get(28)?,
             message_count: row.get::<_, i64>(10)?.max(0) as usize,
             unread: row.get(11)?,
             starred: row.get(12)?,
@@ -2458,9 +2462,9 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
         "INSERT INTO threads (id, sender, sender_address, brand_domain, recipient,
            recipient_address, subject, snippet, timestamp_ms, message_count, unread, starred,
            labels, message_labels, senders, fetched_ms, authenticity, attachments,
-           invite, message_id, people)
+           invite, message_id, people, received_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-           ?19, ?20, ?21)
+           ?19, ?20, ?21, ?22)
          ON CONFLICT (id) DO UPDATE SET
            sender = excluded.sender, sender_address = excluded.sender_address,
            brand_domain = excluded.brand_domain, authenticity = excluded.authenticity,
@@ -2481,6 +2485,9 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
              ELSE coalesce(excluded.invite, invite) END,
            message_id = coalesce(excluded.message_id, message_id),
            people = coalesce(excluded.people, people),
+           received_ms = CASE
+             WHEN excluded.recipient IS NULL THEN excluded.received_ms
+             ELSE coalesce(excluded.received_ms, received_ms) END,
            decrypted = CASE
              WHEN excluded.timestamp_ms <> timestamp_ms OR excluded.snippet <> snippet
                OR excluded.message_count <> message_count THEN NULL
@@ -2515,6 +2522,7 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
             Some(mail::Cast::of(&summary.people))
                 .filter(|cast| !cast.is_empty())
                 .map(|cast| to_json(&cast)),
+            summary.received_ms,
         ],
         |row| row.get(0),
     )?;
@@ -2527,8 +2535,22 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
             summary.snippet,
             summary.message_count as i64
         ])? > 0;
-    tx.prepare_cached("UPDATE members SET timestamp_ms = ?2 WHERE thread = ?1")?
-        .execute(params![rowid, summary.timestamp_ms])?;
+    // Each mailbox's by the time it shows there (`Summary::shown_ms`).
+    tx.prepare_cached(
+        "UPDATE members SET timestamp_ms = CASE
+           WHEN (SELECT view FROM mailboxes WHERE name = members.mailbox) IN (?4, ?5, ?6)
+             THEN ?2
+           ELSE ?3 END
+         WHERE thread = ?1",
+    )?
+    .execute(params![
+        rowid,
+        summary.timestamp_ms,
+        summary.shown_ms(View::Inbox),
+        View::Sent.number() as i64,
+        View::Drafts.number() as i64,
+        View::AllMail.number() as i64
+    ])?;
     put_message_ids(tx, rowid, summary.message_ids.iter().map(String::as_str))?;
     let unindexed = || -> Result<bool> {
         Ok(tx
@@ -2553,7 +2575,7 @@ fn place(tx: &Transaction, rowid: i64, summary: &Summary, all: &[Mailbox]) -> Re
         tx.prepare_cached("DELETE FROM members WHERE mailbox = ?1 AND thread = ?2")?;
     for kept in all {
         if kept.takes(summary) {
-            list.execute(params![kept.name, rowid, summary.timestamp_ms])?;
+            list.execute(params![kept.name, rowid, summary.shown_ms(kept.view)])?;
         } else {
             take_out.execute(params![kept.name, rowid])?;
         }

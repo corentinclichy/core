@@ -486,10 +486,10 @@ fn keep_listed(
         // The server lists it here, whatever the rules make of it.
         tx.execute(
             "INSERT OR IGNORE INTO members (mailbox, thread, timestamp_ms) VALUES (?1, ?2, ?3)",
-            params![name, rowid, summary.timestamp_ms],
+            params![name, rowid, summary.shown_ms(view)],
         )?;
         let at = Cursor {
-            timestamp_ms: summary.timestamp_ms,
+            timestamp_ms: summary.shown_ms(view),
             thread: rowid,
         };
         span.low = Some(span.low.map_or(at, |low| low.min(at)));

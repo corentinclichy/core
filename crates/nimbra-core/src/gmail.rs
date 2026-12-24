@@ -4554,6 +4554,7 @@ fn summary_of(thread: Thread, recipient: bool) -> Summary {
             .map(|m| decode_entities(&m.snippet))
             .unwrap_or_default(),
         timestamp_ms: last.map(|m| m.timestamp_ms()).unwrap_or(0),
+        received_ms: None,
         message_count: thread.messages.len(),
         unread: thread
             .messages
@@ -4593,6 +4594,7 @@ fn summary_of(thread: Thread, recipient: bool) -> Summary {
         people: thread.messages.iter().map(met).collect(),
         shapes: thread.messages.iter().map(shape_of).collect(),
     }
+    .with_received(recipient)
 }
 
 /// What a message's headers say it is (`sorting::shape`), when they were asked for
@@ -6430,6 +6432,7 @@ mod tests {
             subject: String::new(),
             snippet: String::new(),
             timestamp_ms: 0,
+            received_ms: None,
             message_count: messages.len(),
             unread: false,
             starred: false,
@@ -6565,6 +6568,7 @@ mod tests {
             subject: String::new(),
             snippet: String::new(),
             timestamp_ms: 0,
+            received_ms: None,
             message_count: messages.len(),
             unread: false,
             starred: false,
