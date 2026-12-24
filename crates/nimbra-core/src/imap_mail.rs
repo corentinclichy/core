@@ -42,7 +42,7 @@ use sha2::{Digest, Sha256};
 use crate::imap_compress::{Ask as CompressAsk, Wire};
 use crate::mail::{
     Change, Changes, Draft, DraftGone, Errors, HistoryExpired, Label, MayHaveArrived, Message, Met,
-    Offline, OtherMailbox, Outgoing, OutgoingFile, Person, Proton, Provider, RateLimited,
+    NoAnswer, Offline, OtherMailbox, Outgoing, OutgoingFile, Person, Proton, Provider, RateLimited,
     SavedDraft, SearchCount, SentCopy, Shared, SignedOut, Summary, View,
 };
 use crate::query::{Flag, Place, Query, Term, What};
@@ -2656,7 +2656,11 @@ impl Client {
                     // A BYE that comes back is the server's doing, not the network's. The
                     // imap crate reports a reply it cannot read as one too: that is ours.
                     let host = &self.servers.imap.host;
-                    return Err(if unreachable(&error) {
+                    return Err(if timed_out(&error) {
+                        error
+                            .context(Offline)
+                            .context(NoAnswer { host: host.clone() })
+                    } else if unreachable(&error) {
                         error.context(Offline)
                     } else if error.chain().any(|cause| {
                         cause
@@ -9295,6 +9299,20 @@ fn unreachable(error: &anyhow::Error) -> bool {
     })
 }
 
+/// A read or write that waited out its timeout (`tls::IO_TIMEOUT`): the server is slow to
+/// answer, which does not say the network is gone. A socket timeout is `WouldBlock` on Unix
+/// and `TimedOut` on Windows.
+fn timed_out(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    error.chain().any(|cause| {
+        let io = match cause.downcast_ref::<::imap::Error>() {
+            Some(::imap::Error::Io(io)) => Some(io),
+            _ => cause.downcast_ref::<std::io::Error>(),
+        };
+        io.is_some_and(|io| matches!(io.kind(), TimedOut | WouldBlock))
+    })
+}
+
 /// Gmail's X-GM-LABELS as the app knows them: `\Inbox`, `\Sent` and `\Draft` as INBOX, SENT
 /// and DRAFT, a label by its folder's id (Gmail names it as it names the folder). Its other
 /// system labels (`\Important`, `\Starred`, which the flags say) are left out. Gmail may
@@ -12508,6 +12526,34 @@ mod tests {
         ] {
             assert!(broken(&gone) && unreachable(&gone));
         }
+    }
+
+    #[test]
+    fn a_reply_that_times_out_is_no_answer_not_offline() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            assert!(timed_out(&anyhow::Error::new(::imap::Error::Io(
+                Error::from(kind)
+            ))));
+            assert!(timed_out(&anyhow::Error::new(Error::from(kind))));
+        }
+        for gone in [
+            anyhow::Error::new(::imap::Error::ConnectionLost),
+            anyhow::Error::new(Error::from(ErrorKind::ConnectionReset)),
+        ] {
+            assert!(!timed_out(&gone));
+        }
+        // As run_on gives it: NoAnswer is what is said; Offline stays, so it is tried again.
+        let slow = anyhow::Error::new(Error::from(ErrorKind::WouldBlock))
+            .context(Offline)
+            .context(NoAnswer {
+                host: "imap.example.com".into(),
+            });
+        assert_eq!(
+            slow.to_string(),
+            "imap.example.com took too long to answer. Try again in a moment."
+        );
+        assert!(slow.is::<Offline>());
     }
 
     #[test]

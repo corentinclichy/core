@@ -7,6 +7,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Changed
 - **New mail shows sooner at launch on IMAP and Microsoft accounts.** `Provider::labels` gives the folders again when they were listed in the last 10 seconds, where a launch asked the server for them up to three times; a folder made, renamed or deleted here still shows at once. `fresh_labels` always asks, for when the user reloads.
 - **Less work in the background with a large mailbox.** Counting the mail kept on the device no longer looks at every conversation. With 20,000 conversations kept, that takes about 0.02 s of processor time at launch instead of 0.35 s, and as much less in each step of downloading older mail.
+- **A mail server that takes too long to answer is no longer called offline.** On IMAP and Microsoft accounts the error now has `mail::NoAnswer`, with the server's `host`, over `Offline`, which stays under it, so what is retried does not change. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ### Fixed
 - **Mail that another mail program only marked as deleted is no longer erased.** On IMAP and Microsoft accounts, counting a folder's unread mail, looking for mail filed in it or trying to delete it could leave the folder with CLOSE, which makes the server remove every message marked `\Deleted` there for good. The engine now leaves a folder with UNSELECT or, where the server has none, opens it read-only before CLOSE, so nothing is removed.

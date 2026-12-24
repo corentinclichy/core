@@ -382,6 +382,26 @@ impl std::fmt::Display for Offline {
 
 impl std::error::Error for Offline {}
 
+/// The server took too long to answer (a read or write timed out): it was reached, so
+/// "offline" would be wrong. Put over `Offline`, which stays in the chain so that what was
+/// asked is still tried again later, as when offline.
+#[derive(Debug)]
+pub struct NoAnswer {
+    pub host: String,
+}
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} took too long to answer. Try again in a moment.",
+            self.host
+        )
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
 /// The connection failed once a request may already have reached Gmail, so it may have
 /// been carried out: a send like this is never made again by itself.
 #[derive(Debug)]
