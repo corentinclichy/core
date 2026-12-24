@@ -11,6 +11,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ### Fixed
 - **Mail that another mail program only marked as deleted is no longer erased.** On IMAP and Microsoft accounts, counting a folder's unread mail, looking for mail filed in it or trying to delete it could leave the folder with CLOSE, which makes the server remove every message marked `\Deleted` there for good. The engine now leaves a folder with UNSELECT or, where the server has none, opens it read-only before CLOSE, so nothing is removed.
+- **A draft saved on a slow connection is kept, once.** On IMAP and Microsoft accounts, a save whose answer never came failed as offline though the server had stored the draft, and saving again left two copies. The engine now looks for the draft before giving up, and the next save or send takes out a copy that turned up late. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.124] - 2026-12-24
 
