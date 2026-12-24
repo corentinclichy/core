@@ -24,7 +24,7 @@ pub struct LinkedMessage {
 fn lists_messages(view: View) -> bool {
     !matches!(
         view.base(),
-        View::Snoozed | View::Reminders | View::Scheduled
+        View::Snoozed | View::Reminders | View::Scheduled | View::Screener
     )
 }
 

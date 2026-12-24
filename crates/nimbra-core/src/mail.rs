@@ -113,6 +113,7 @@ impl View {
             View::Snoozed => 6,
             View::Reminders => 15,
             View::Scheduled => 16,
+            View::Screener => 19,
             View::Drafts => 7,
             View::Sent => 8,
             View::Done => 9,
@@ -146,6 +147,7 @@ impl View {
             16 => View::Scheduled,
             17 => View::Other,
             18 => View::Priority,
+            19 => View::Screener,
             100..10_000 => View::Label(number - 100),
             _ => View::Inbox,
         }
@@ -200,6 +202,7 @@ impl View {
             View::Snoozed
             | View::Reminders
             | View::Scheduled
+            | View::Screener
             | View::Done
             | View::Search
             | View::AllMail => {
@@ -2198,6 +2201,8 @@ pub enum View {
     Reminders,
     /// Messages waiting to be sent later (kept on this Mac, by the app that sends them).
     Scheduled,
+    /// Mail from senders the user does not know yet, waiting for a yes or a no (`screener`).
+    Screener,
     Drafts,
     Sent,
     Done,

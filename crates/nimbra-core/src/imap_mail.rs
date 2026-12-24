@@ -4504,7 +4504,11 @@ impl Client {
                     .collect::<Vec<_>>(),
             ),
             // Gmail's own, and the ones kept on this Mac: nothing here.
-            View::Important | View::Snoozed | View::Reminders | View::Scheduled => Vec::new(),
+            View::Important
+            | View::Snoozed
+            | View::Reminders
+            | View::Scheduled
+            | View::Screener => Vec::new(),
         })
     }
 

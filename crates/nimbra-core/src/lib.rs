@@ -89,6 +89,7 @@ pub mod remote_images;
 pub mod rich;
 pub mod scheduled;
 mod scoping;
+pub mod screener;
 pub mod secret_store;
 pub mod sending;
 pub mod servers;

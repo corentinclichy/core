@@ -1351,6 +1351,8 @@ pub fn refresh(
         ) {
             Ok(synced) => {
                 let mut rows = cached.clone();
+                screened_updates(client, store, view, &synced.updates);
+                let screen = crate::blocking::Screen::load(store);
                 apply_updates(&mut rows, synced.updates, view, label_id);
                 screen.drop_rows(view, &mut rows);
                 let rows = kept(&rows);
@@ -1409,6 +1411,10 @@ pub fn refresh(
             .map(|l| l.id.clone());
     }
     let mut threads = page.threads;
+    if inbox_like(view) {
+        crate::screener::judge(client, store, &threads);
+        screen.gate = crate::screener::load(store);
+    }
     screen.drop_threads(view, &mut threads);
     let fresh: Vec<Row> = threads
         .into_iter()
@@ -1440,6 +1446,29 @@ pub fn refresh(
     })
 }
 
+/// What the change feed brings into an inbox, told to the account's Screener before the list
+/// is screened. Blocking (network, while the Screener is on).
+pub fn screened_updates(
+    client: &mail::Client,
+    store: &crate::store::Store,
+    view: View,
+    updates: &[(String, Option<Summary>)],
+) {
+    if !inbox_like(view) {
+        return;
+    }
+    let threads: Vec<Summary> = updates.iter().filter_map(|(_, t)| t.clone()).collect();
+    crate::screener::judge(client, store, &threads);
+    let gone: Vec<&str> = updates
+        .iter()
+        .filter(|(_, thread)| thread.is_none())
+        .map(|(id, _)| id.as_str())
+        .collect();
+    if !gone.is_empty() {
+        crate::screener::gone(store, &gone);
+    }
+}
+
 /// The next page of a kept mailbox from `page`, put after what is kept (without threads
 /// already there) and kept with it. The rows of that page, and where the one after starts.
 /// An inbox's page comes without blocked threads (`blocking::Screen`): it may be short,
@@ -1452,6 +1481,9 @@ pub fn more(
     page: &str,
 ) -> Result<(Vec<Row>, Option<String>)> {
     let (mut threads, next) = client.threads_page(view, label_id, PAGE, Some(page))?;
+    if inbox_like(view) {
+        crate::screener::judge(client, store, &threads);
+    }
     crate::blocking::Screen::load(store).drop_threads(view, &mut threads);
     let mut rows = stored(store, view, label_id);
     let known: std::collections::HashSet<String> =

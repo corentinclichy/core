@@ -4,6 +4,14 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Added
+
+- **`screener` holds back the first mail from someone the user does not know**, until the user lets them in (`allow`) or blocks them. It is off until `set_on`, for each account. The mail is not moved: it stays in the inbox on the server, and only the inbox lists and the notifications leave it out. The macOS app calls it Gatekeeper.
+
+### Changed
+
+- **Breaking (Rust):** `mail::View` has `Screener`, and `blocking::Screen` has `gate` and no longer implements `Debug` and `PartialEq`. The Swift and Kotlin APIs are unchanged.
+
 ## [0.1.130] - 2026-12-25
 
 ### Added

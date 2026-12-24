@@ -1495,7 +1495,8 @@ impl Mailbox {
             mail::View::Every(_)
             | mail::View::Search
             | mail::View::Label(_)
-            | mail::View::Scheduled => return None,
+            | mail::View::Scheduled
+            | mail::View::Screener => return None,
         })
     }
 

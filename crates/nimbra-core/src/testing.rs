@@ -328,7 +328,7 @@ impl Fake {
             .iter()
             .filter(|t| match view {
                 View::Search => label_id.is_some_and(|q| t.subject.contains(q)),
-                View::Snoozed | View::Reminders | View::Scheduled => false,
+                View::Snoozed | View::Reminders | View::Scheduled | View::Screener => false,
                 view => view.takes_on(t, label_id, self.done_is_archive()),
             })
             .cloned()
