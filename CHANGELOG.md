@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.125] - 2026-12-24
+
 ### Breaking
 - **A reply sent no longer moves its conversation up the Inbox.** Every mailbox lists and dates a conversation by its newest received message, but Sent, Drafts and All Mail, which go by the newest message. `Summary` and `listing::Row` have the received one's time in `received_ms`, `Row` the newest one's in `newest_ms`, and `mail::shown_ms` gives the time a mailbox shows. A `Summary` built by hand needs the new field. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
