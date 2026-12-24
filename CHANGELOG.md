@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+- **A mailing list can be left without opening its page.** `mail::Message` and `listing::Header` have `one_click`, true when the list takes one-click unsubscribing (List-Unsubscribe-Post, RFC 8058), and `unsubscribe::leave(link)` asks it to, with a POST to a public https host only. Many of these addresses show an error when a browser opens them. A `Message` or `Header` built by hand needs the new field. The Swift API does not have it yet.
+
 ## [0.1.125] - 2026-12-24
 
 ### Breaking

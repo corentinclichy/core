@@ -344,6 +344,7 @@ impl Fake {
             reply_to: None,
             attachments: Vec::new(),
             unsubscribe: None,
+            one_click: false,
             address: from.address.clone(),
             message_id: format!("<{id}@example.com>"),
             references: Vec::new(),
