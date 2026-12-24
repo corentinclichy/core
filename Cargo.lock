@@ -647,6 +647,7 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
+ "serde",
  "wasm-bindgen",
  "windows-link 0.2.1",
 ]
@@ -2370,6 +2371,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.4",
  "html2text",
+ "iana-time-zone",
  "icu_normalizer",
  "icu_properties",
  "image",

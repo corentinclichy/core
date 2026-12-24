@@ -1,0 +1,607 @@
+//! Calendars, read and changed at the provider that keeps them: Google Calendar, Microsoft
+//! 365 and Outlook.com (Microsoft Graph), and Zoho Calendar. There is no server of ours in
+//! between, and nothing is asked of a provider the user did not connect.
+//!
+//! - `signin`: the sign-in in the browser, apart from the mail's own, and its tokens.
+//! - `google`, `microsoft`, `zoho`: each provider's calls, as a `Provider`.
+//! - `kept`: the copy in the encrypted store that opens at once and works offline.
+//! - `planning`: which events overlap, and when everyone asked about is free.
+//!
+//! Invitations go out from the provider: an event saved with guests is sent to them by it,
+//! as are a change, a cancellation and an answer. Everything that asks the network blocks,
+//! so the app calls it from a background thread.
+
+mod api;
+mod google;
+pub mod kept;
+mod microsoft;
+pub mod planning;
+pub mod signin;
+mod zoho;
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use chrono::{DateTime, Days, Local, NaiveDate, NaiveTime, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+
+pub use signin::{Account, Config, Service, SignIn, SignedIn, Tokens, ZohoRegion};
+
+/// When an event starts or ends: a moment, or a whole day wherever one is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum When {
+    At(DateTime<Utc>),
+    Day(NaiveDate),
+}
+
+impl When {
+    pub fn is_day(&self) -> bool {
+        matches!(self, When::Day(_))
+    }
+
+    /// The moment it is here: a day's is its first minute.
+    pub fn moment(&self) -> DateTime<Local> {
+        match self {
+            When::At(at) => at.with_timezone(&Local),
+            When::Day(day) => midnight(*day),
+        }
+    }
+}
+
+/// The first moment of `day` here, also where the clocks skip midnight that day.
+pub fn midnight(day: NaiveDate) -> DateTime<Local> {
+    let start = day.and_time(NaiveTime::MIN);
+    (0..=4)
+        .find_map(|quarters| {
+            Local
+                .from_local_datetime(&(start + chrono::Duration::minutes(quarters * 30)))
+                .earliest()
+        })
+        .unwrap_or_else(|| Utc.from_utc_datetime(&start).with_timezone(&Local))
+}
+
+/// What someone said to an invitation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Answer {
+    #[default]
+    Waiting,
+    Yes,
+    Maybe,
+    No,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guest {
+    pub email: String,
+    pub name: String,
+    pub answer: Answer,
+    pub optional: bool,
+}
+
+/// How often an event being made comes back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Repeat {
+    #[default]
+    Never,
+    Daily,
+    /// Monday to Friday.
+    Weekdays,
+    Weekly,
+    Monthly,
+    Yearly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Calendar {
+    /// The provider's id for it.
+    pub id: String,
+    /// The connected account it belongs to (`Account::id`).
+    pub account: String,
+    pub name: String,
+    /// `0xRRGGBB`, as the provider shows it.
+    pub color: Option<u32>,
+    /// Events can be added, moved and deleted.
+    pub writable: bool,
+    /// The account's own calendar: where new events and its invitations go.
+    pub primary: bool,
+    /// Shown at the provider, so shown here until the user says otherwise.
+    pub shown: bool,
+    /// The provider can make a video link for its events.
+    pub video: bool,
+    /// What is in it takes the user's own time, and an invitation there is theirs to answer:
+    /// it is not a colleague's calendar that they see, whether they may write in it or not.
+    pub own: bool,
+    /// An answer can be given from here. Where it cannot, it is given on the event's page.
+    pub answers: bool,
+}
+
+/// One event as it falls on the calendar: a repeating one is one `Event` per time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    /// The provider's id for this time of it.
+    pub id: String,
+    pub account: String,
+    pub calendar: String,
+    /// The id an invitation email carries (iCalendar's `UID`), the same in every calendar.
+    pub uid: String,
+    /// The provider's id for the whole series, for a repeating event.
+    pub series: Option<String>,
+    /// When the series has this time of it, moved since or not: an email about one time of a
+    /// repeating event names it so (iCalendar's `RECURRENCE-ID`).
+    pub original: Option<When>,
+    pub title: String,
+    pub start: When,
+    /// The first moment, or day, after it.
+    pub end: When,
+    pub place: String,
+    pub notes: String,
+    /// Where to join by video.
+    pub join: Option<String>,
+    /// Its page at the provider.
+    pub page: Option<String>,
+    pub organizer: Option<Guest>,
+    pub guests: Vec<Guest>,
+    /// The user made it, or their calendar did: deleting it cancels it for everyone.
+    pub mine: bool,
+    /// The user may change it: theirs, or its organizer lets the guests.
+    pub can_change: bool,
+    /// The user's own answer. `None` when nobody asked them.
+    pub answer: Option<Answer>,
+    /// Shown as free: it holds no time.
+    pub free: bool,
+    /// Its title is hidden from the user ("Busy").
+    pub private: bool,
+    /// Minutes before it starts.
+    pub reminder: Option<u32>,
+}
+
+impl Event {
+    /// The user can move or edit it themselves.
+    pub fn editable(&self, calendar: &Calendar) -> bool {
+        calendar.writable && self.can_change && !self.private
+    }
+
+    /// The same time of the same meeting, in whichever calendar its copies are.
+    pub fn is_copy_of(&self, other: &Event) -> bool {
+        let same_place = self.account == other.account && self.calendar == other.calendar;
+        (same_place && self.id == other.id)
+            || (!self.uid.is_empty() && self.uid == other.uid && self.start == other.start)
+    }
+
+    /// It takes the user's time: not shown as free, and not refused.
+    pub fn busy(&self) -> bool {
+        !self.free && self.answer != Some(Answer::No)
+    }
+
+    /// It has some of the time from `from` until `to`.
+    pub fn within(&self, from: DateTime<Local>, to: DateTime<Local>) -> bool {
+        self.start.moment() < to && (self.end.moment() > from || self.start.moment() >= from)
+    }
+}
+
+/// An event as the user wrote it, to make or to replace one with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Draft {
+    /// The name a new event is asked for by, one per event written (`Draft::new_key`): asked
+    /// for twice because the first answer got lost, it is made once.
+    pub key: String,
+    pub title: String,
+    pub start: When,
+    pub end: When,
+    pub place: String,
+    pub notes: String,
+    /// Everyone invited, the user left out. Those already invited keep their answer.
+    pub guests: Vec<Guest>,
+    /// Only for a new event: one that exists keeps how it repeats.
+    pub repeat: Repeat,
+    pub reminder: Option<u32>,
+    /// A new event asks the provider for a video link.
+    pub video: bool,
+}
+
+impl Draft {
+    /// Hex: what Google takes in an event's id, and Graph anywhere.
+    pub fn new_key() -> String {
+        crate::mail::random_hex(16).unwrap_or_default()
+    }
+
+    pub fn of(event: &Event) -> Self {
+        Draft {
+            key: String::new(),
+            title: event.title.clone(),
+            start: event.start,
+            end: event.end,
+            place: event.place.clone(),
+            notes: event.notes.clone(),
+            guests: event.guests.clone(),
+            repeat: Repeat::Never,
+            reminder: event.reminder,
+            video: false,
+        }
+    }
+}
+
+/// What the user changed in an event: that is asked for and nothing else, so the rest stays
+/// as its provider has it by then.
+#[derive(Debug, Default)]
+struct Changes<'a> {
+    title: Option<&'a str>,
+    times: Option<(When, When)>,
+    place: Option<&'a str>,
+    notes: Option<&'a str>,
+    reminder: Option<Option<u32>>,
+    /// New to it, or no longer optional, or optional from now on.
+    invited: Vec<&'a Guest>,
+    /// Their addresses.
+    uninvited: Vec<&'a str>,
+}
+
+impl<'a> Changes<'a> {
+    /// From `before`, the event as the user saw it, to `draft`, for the event as it is `now`.
+    /// `Changed` when something the user changed was changed elsewhere meanwhile.
+    fn between(before: &'a Event, draft: &'a Draft, now: &Event) -> Result<Self> {
+        fn changed<'a, T: PartialEq>(before: &T, draft: &'a T, now: &T) -> Result<Option<&'a T>> {
+            match (draft != before && draft != now, now == before) {
+                (false, _) => Ok(None),
+                (true, true) => Ok(Some(draft)),
+                (true, false) => Err(Changed.into()),
+            }
+        }
+        let start_and_end = (draft.start, draft.end);
+        let known = |guest: &Guest, among: &[Guest]| {
+            among
+                .iter()
+                .any(|other| same_address(&other.email, &guest.email))
+        };
+        let changes = Changes {
+            title: changed(&before.title, &draft.title, &now.title)?.map(String::as_str),
+            times: changed(
+                &(before.start, before.end),
+                &start_and_end,
+                &(now.start, now.end),
+            )?
+            .copied(),
+            place: changed(&before.place, &draft.place, &now.place)?.map(String::as_str),
+            notes: changed(&before.notes, &draft.notes, &now.notes)?.map(String::as_str),
+            reminder: changed(&before.reminder, &draft.reminder, &now.reminder)?.copied(),
+            invited: draft
+                .guests
+                .iter()
+                .filter(|guest| {
+                    !before.guests.iter().any(|other| {
+                        same_address(&other.email, &guest.email) && other.optional == guest.optional
+                    })
+                })
+                .collect(),
+            uninvited: before
+                .guests
+                .iter()
+                .filter(|guest| !known(guest, &draft.guests))
+                .map(|guest| guest.email.as_str())
+                .collect(),
+        };
+        if changes.concern_guests() {
+            knows_who_hears(before, &draft.guests, &now.guests)?;
+        }
+        Ok(changes)
+    }
+
+    fn is_none(&self) -> bool {
+        !self.concern_guests() && self.reminder.is_none()
+    }
+
+    /// A reminder is the user's own: nobody hears that it changed.
+    fn concern_guests(&self) -> bool {
+        self.title.is_some()
+            || self.times.is_some()
+            || self.place.is_some()
+            || self.notes.is_some()
+            || self.change_guests()
+    }
+
+    fn change_guests(&self) -> bool {
+        !self.invited.is_empty() || !self.uninvited.is_empty()
+    }
+
+    /// The provider's own list of who is invited, with those the user added or took out and
+    /// all the rest as it is: rooms, what everyone answered, what each is allowed.
+    fn invite(
+        &self,
+        list: &serde_json::Value,
+        address: impl Fn(&serde_json::Value) -> String,
+        set_optional: impl Fn(&mut serde_json::Value, bool),
+        new: impl Fn(&Guest) -> serde_json::Value,
+    ) -> Vec<serde_json::Value> {
+        let mut list = list.as_array().cloned().unwrap_or_default();
+        list.retain(|known| {
+            let email = address(known);
+            !self.uninvited.iter().any(|gone| same_address(gone, &email))
+        });
+        for guest in &self.invited {
+            match list
+                .iter_mut()
+                .find(|known| same_address(&address(known), &guest.email))
+            {
+                Some(known) => set_optional(known, guest.optional),
+                None => list.push(new(guest)),
+            }
+        }
+        list
+    }
+}
+
+/// Whether the user knows everyone who would hear of a change: those invited `now` were in
+/// `event` as they saw it, or are among those they invite themselves. `Changed` otherwise,
+/// and `NotAllowed` where there are more guests than are read.
+fn knows_who_hears(event: &Event, inviting: &[Guest], now: &[Guest]) -> Result<()> {
+    if now.len() >= MOST_GUESTS {
+        return Err(NotAllowed.into());
+    }
+    let is_known = |guest: &Guest| {
+        let mut seen = event.guests.iter().chain(&event.organizer).chain(inviting);
+        seen.any(|known| same_address(&known.email, &guest.email))
+    };
+    match now.iter().all(is_known) {
+        true => Ok(()),
+        false => Err(Changed.into()),
+    }
+}
+
+/// The same before deleting. A whole series tells everyone it has, who can be more than one
+/// of its times shows: only one that seemed to have nobody is refused.
+fn knows_who_loses(event: &Event, now: &[Guest], times: Times) -> Result<()> {
+    match times == Times::All && !event.guests.is_empty() {
+        true => Ok(()),
+        false => knows_who_hears(event, &[], now),
+    }
+}
+
+fn same_address(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// Which times of a repeating event are meant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Times {
+    This,
+    All,
+}
+
+impl Times {
+    /// The provider's id for what is meant: this time of `event`, or its whole series.
+    fn id_of(self, event: &Event) -> &str {
+        match (self, &event.series) {
+            (Times::All, Some(series)) => series,
+            _ => &event.id,
+        }
+    }
+}
+
+/// One account's calendars at its provider. Every call blocks on the network. `SignedOut`
+/// (naming the account) when the sign-in has ended.
+pub trait Provider: Send + Sync {
+    fn calendars(&self) -> Result<Vec<Calendar>>;
+
+    /// What is on `calendar` between `from` and `to`, each time of a repeating event on its
+    /// own. Cancelled ones are left out.
+    fn events(&self, calendar: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Event>>;
+
+    /// Makes an event. Its guests get their invitation from the provider.
+    fn create(&self, calendar: &str, draft: &Draft) -> Result<Event>;
+
+    /// Changes in `event` (this time of it) what `draft` has otherwise, in the event as it is
+    /// by then. Its guests are told. `Changed` when the same was changed elsewhere meanwhile,
+    /// or when someone else is invited since.
+    fn update(&self, event: &Event, draft: &Draft) -> Result<Event>;
+
+    /// Deletes `event`. Its guests are told it is cancelled: for `Times::All`, all those of
+    /// the series, who can be more than `event` names. One already gone is deleted. `Changed`
+    /// when someone else is invited since.
+    fn delete(&self, event: &Event, times: Times) -> Result<()>;
+
+    /// Answers an invitation, to this time of a repeating event or to the whole of it. The
+    /// organizer gets the answer from the provider. `NotAllowed` where that cannot be done
+    /// from here (`Calendar::answers`).
+    fn answer(&self, event: &Event, answer: Answer, times: Times) -> Result<()>;
+}
+
+/// Asks again when no answer came: only for what is done once however often it is asked.
+fn twice<T>(ask: impl Fn() -> Result<T>) -> Result<T> {
+    match ask() {
+        Err(error) if error.is::<Unsure>() => ask(),
+        answered => answered,
+    }
+}
+
+/// The event is not there anymore once deleted, by this or by someone else before it.
+fn deleted(answer: Result<serde_json::Value>) -> Result<()> {
+    match answer {
+        Err(error) if !error.is::<Gone>() => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// The provider that keeps `account`'s calendars, signed in with `tokens`.
+pub fn provider(account: &Account, tokens: Arc<Tokens>) -> Box<dyn Provider> {
+    let api = api::Api::new(account, tokens);
+    match account.service {
+        Service::Google => Box::new(google::Google(api)),
+        Service::Microsoft => Box::new(microsoft::Microsoft(api)),
+        Service::Zoho => Box::new(zoho::Zoho(api)),
+    }
+}
+
+/// The event is not there anymore: deleted, or moved to another calendar.
+#[derive(Debug)]
+pub struct Gone;
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This event is not in the calendar anymore.")
+    }
+}
+
+impl std::error::Error for Gone {}
+
+/// The event was changed elsewhere since it was read.
+#[derive(Debug)]
+pub struct Changed;
+
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This event was changed somewhere else meanwhile.")
+    }
+}
+
+impl std::error::Error for Changed {}
+
+/// The provider's answer to a change got lost: it may have been made, and its guests told.
+#[derive(Debug)]
+pub struct Unsure;
+
+impl std::fmt::Display for Unsure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("No answer came back, so this may have been done or not.")
+    }
+}
+
+impl std::error::Error for Unsure {}
+
+/// The provider refused: the calendar is read-only, or an organization does not allow it.
+#[derive(Debug)]
+pub struct NotAllowed;
+
+impl std::fmt::Display for NotAllowed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This calendar does not allow it.")
+    }
+}
+
+impl std::error::Error for NotAllowed {}
+
+/// The longest title or place, and notes, read of an event. They come from anyone who sends
+/// an invitation.
+const MOST_IN_A_LINE: usize = 1_000;
+const MOST_NOTES: usize = 20_000;
+/// The most guests read of an event.
+const MOST_GUESTS: usize = 500;
+
+/// Text of one line from an answer: a name, an address, a title.
+fn line(value: &serde_json::Value) -> String {
+    short(api::text(value), MOST_IN_A_LINE)
+}
+
+/// The start of `text`, up to `most` characters.
+fn short(text: String, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((end, _)) => text[..end].to_string(),
+        None => text,
+    }
+}
+
+/// An event's start and end that can be: both days or both moments, in that order.
+fn stretch(start: When, end: When) -> Option<(When, When)> {
+    match (start, end) {
+        (When::Day(first), When::Day(after)) => first < after,
+        (When::At(from), When::At(to)) => from <= to,
+        _ => false,
+    }
+    .then_some((start, end))
+}
+
+/// The name of the time zone here ("Europe/Paris"), which a repeating event needs to stay at
+/// its hour when the clocks change.
+pub(crate) fn zone() -> String {
+    iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into())
+}
+
+/// `#rrggbb` as `0xRRGGBB`.
+pub(crate) fn color(text: &str) -> Option<u32> {
+    let hex = text.trim().strip_prefix('#')?;
+    (hex.len() == 6)
+        .then(|| u32::from_str_radix(hex, 16).ok())
+        .flatten()
+}
+
+/// The last day an all-day event covers, from the first one after it.
+pub fn last_day(end: NaiveDate) -> NaiveDate {
+    end.checked_sub_days(Days::new(1)).unwrap_or(end)
+}
+
+/// An https link, for a page or a video call: nothing else is opened from an event.
+pub(crate) fn link(url: &str) -> Option<String> {
+    let url = url.trim();
+    let parsed = url::Url::parse(url).ok()?;
+    (parsed.scheme() == "https" && parsed.host_str().is_some()).then(|| url.to_string())
+}
+
+/// The video call written in an event's place or notes, when the provider names none.
+pub(crate) fn join_in(place: &str, notes: &str) -> Option<String> {
+    const CALLS: [&str; 9] = [
+        "zoom.us",
+        "meet.google.com",
+        "teams.microsoft.com",
+        "teams.live.com",
+        "webex.com",
+        "whereby.com",
+        "meet.jit.si",
+        "meeting.zoho.com",
+        "meeting.zoho.eu",
+    ];
+    [place, notes].into_iter().find_map(|text| {
+        text.split(|c: char| c.is_whitespace() || "<>\"'()".contains(c))
+            .filter(|word| word.starts_with("https://"))
+            .filter_map(|word| link(word.trim_end_matches(['.', ',', ';'])))
+            .find(|link| {
+                url::Url::parse(link)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+                    .is_some_and(|host| {
+                        CALLS
+                            .iter()
+                            .any(|call| host == *call || host.ends_with(&format!(".{call}")))
+                    })
+            })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_video_call_is_found_in_the_place_then_the_notes() {
+        assert_eq!(
+            join_in("", "Join: https://us02web.zoom.us/j/123?pwd=x. Bye").as_deref(),
+            Some("https://us02web.zoom.us/j/123?pwd=x")
+        );
+        assert_eq!(
+            join_in("https://meet.google.com/abc", "https://zoom.us/j/1").as_deref(),
+            Some("https://meet.google.com/abc")
+        );
+        for other in [
+            "http://zoom.us/j/1",
+            "https://zoom.us.evil.com/j/1",
+            "https://example.com/zoom.us",
+            "Room 4",
+        ] {
+            assert_eq!(join_in(other, ""), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn only_an_https_page_is_a_link() {
+        assert!(link("https://calendar.google.com/x").is_some());
+        for bad in ["javascript:alert(1)", "http://a.com", "file:///etc", ""] {
+            assert_eq!(link(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_color_is_six_hex_digits() {
+        assert_eq!(color("#0088aa"), Some(0x0088aa));
+        for bad in ["", "0088aa", "#08a", "#0088aag", "auto"] {
+            assert_eq!(color(bad), None, "{bad}");
+        }
+    }
+}

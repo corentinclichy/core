@@ -15,9 +15,12 @@ anyhow = "1.0.105"
 base64 = "0.23"
 # The store's ChaCha20-Poly1305 (`store`), from the aws-lc rustls already builds.
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
-chrono = "0.4.45"
+chrono = { version = "0.4.45", features = ["serde"] }
 futures = "0.3"
 getrandom = "0.4"
+# The name of this computer's time zone, for events that repeat (`calendar`). `chrono` builds
+# it already.
+iana-time-zone = "0.1"
 html2text = "0.17.4"
 # Accents taken off for matching names (`contacts::fold`). Both are built already, for `url`.
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
