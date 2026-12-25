@@ -572,11 +572,35 @@ impl RepliesSearched {
     }
 }
 
+/// Thread ids to look for in the whole index. The ids are hashes themselves (`thread_in`),
+/// so no mail can be made to fill one place of the set, and looking for one is quick.
+type ThreadIds<'a> = HashSet<&'a str, ByThread>;
+type ByThread = std::hash::BuildHasherDefault<ThreadHasher>;
+
+#[derive(Default)]
+struct ThreadHasher(u64);
+
+impl std::hash::Hasher for ThreadHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for part in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..part.len()].copy_from_slice(part);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        // The set goes by the low bits, which a product mixes least.
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
 /// The threads that messages just `found` join with a message not indexed before: those
 /// with messages among `indexed`, when the one found is not another copy of one of them
 /// (Gmail's All Mail beside the inbox, a message in two folders). Their rows count more.
 fn joined<'a>(found: &[(u32, Entry)], indexed: impl Iterator<Item = &'a Entry>) -> HashSet<String> {
-    let wanted: HashSet<&str> = found.iter().map(|(_, e)| e.thread.as_str()).collect();
+    let wanted: ThreadIds = found.iter().map(|(_, e)| e.thread.as_str()).collect();
     let mut known: HashMap<&str, HashSet<&str>> = HashMap::new();
     for entry in indexed {
         if wanted.contains(entry.thread.as_str()) {
@@ -3085,25 +3109,30 @@ impl Client {
             return counts;
         }
         let state = self.state.lock().unwrap();
-        for (id, key) in asked {
-            let mut all: HashSet<&str> = HashSet::new();
-            let mut unread: HashSet<&str> = HashSet::new();
-            for folder in tag_folders(folders) {
-                let Some(known) = state.folders.get(&folder.name) else {
-                    continue;
-                };
-                for entry in known
-                    .messages
-                    .values()
-                    .filter(|e| e.keywords.contains(&key))
-                {
+        // Each tag's threads, all and unread, from one look at the index.
+        let mut threads: HashMap<&str, (HashSet<&str>, HashSet<&str>)> = asked
+            .iter()
+            .map(|(_, key)| (key.as_str(), Default::default()))
+            .collect();
+        for folder in tag_folders(folders) {
+            let Some(known) = state.folders.get(&folder.name) else {
+                continue;
+            };
+            for entry in known.messages.values() {
+                for key in &entry.keywords {
+                    let Some((all, unread)) = threads.get_mut(key.as_str()) else {
+                        continue;
+                    };
                     all.insert(&entry.thread);
                     if !entry.seen && folder.role != Role::Sent {
                         unread.insert(&entry.thread);
                     }
                 }
             }
-            counts.insert(id.clone(), (unread.len() as u32, all.len() as u32));
+        }
+        for (id, key) in &asked {
+            let (all, unread) = &threads[key.as_str()];
+            counts.insert((*id).clone(), (unread.len() as u32, all.len() as u32));
         }
         counts
     }
@@ -4043,9 +4072,8 @@ impl Client {
             .lock()
             .unwrap()
             .folders
-            .get(&folder.name)
-            .cloned();
-        if known.is_none() {
+            .contains_key(&folder.name);
+        if !known {
             self.sync_folder(connection, folder)?;
             return Ok(true);
         }
@@ -4473,8 +4501,10 @@ impl Client {
             .iter()
             .filter_map(|folder| Some((folder, state.folders.get(&folder.name)?)))
             .collect();
-        let mut wanted: HashSet<&str> = HashSet::new();
-        for (folder, known) in &indexed {
+        let mut wanted = ThreadIds::default();
+        // Every thread there is, in All Mail: none to look for.
+        let whole = indexed.iter().all(|(folder, _)| takes.may_take_all(folder));
+        for (folder, known) in indexed.iter().filter(|_| !whole) {
             crate::quota::go_on()?;
             let every = takes.may_take_all(folder);
             wanted.extend(
@@ -4486,10 +4516,10 @@ impl Client {
             );
         }
         // Every copy of those threads' messages, by thread.
-        let mut threads: HashMap<&str, Vec<(&Folder, &Entry)>> = HashMap::new();
+        let mut threads: HashMap<&str, Vec<(&Folder, &Entry)>, ByThread> = HashMap::default();
         for (folder, known) in &indexed {
             for entry in known.messages.values() {
-                if wanted.contains(entry.thread.as_str()) {
+                if whole || wanted.contains(entry.thread.as_str()) {
                     threads
                         .entry(&entry.thread)
                         .or_default()
@@ -4803,7 +4833,7 @@ impl Client {
         folders: &[Folder],
         threads: impl IntoIterator<Item = &'a str>,
     ) -> HashMap<String, Vec<(Folder, u32, Entry)>> {
-        let wanted: HashSet<&str> = threads.into_iter().collect();
+        let wanted: ThreadIds = threads.into_iter().collect();
         let state = self.state.lock().unwrap();
         let mut copies: HashMap<String, Vec<(Folder, u32, Entry)>> = HashMap::new();
         for folder in folders {
@@ -4968,30 +4998,50 @@ impl Client {
                 })
                 .collect()
         };
+        let messages_now = || -> usize {
+            let state = self.state.lock().unwrap();
+            let known = shown.iter().filter_map(|f| state.folders.get(&f.name));
+            known.map(|known| known.messages.len()).sum()
+        };
         loop {
-            let edges = edges_now();
+            let mut edges = edges_now();
             let rows = self.rows(&all, view, messages, &takes, after, needed)?;
             // The time of the row the page needs last, were every folder indexed that far.
             let target = rows
                 .get(needed.saturating_sub(1))
                 .map(|row| row.shown_ms(view));
+            // Fewer rows than needed are indexed at all: each more takes a message more, so
+            // they are not made again before there are as many.
+            let enough = messages_now() + needed.saturating_sub(rows.len());
             let rows = settled(rows, view, &edges);
             if rows.len() >= needed || horizon(&edges).is_none() {
                 return Ok(rows);
             }
-            // The folders the list waits for, each once in a pass, then the rows again: each
-            // indexes further back, or is found to have no more (whole), so the horizon moves
-            // on. Nothing moved: every one is whole, and the rows are all there are.
-            let extend = to_extend(&edges, target);
-            // None is whole: each is indexed further back, or found to have no more.
-            *indexed |= !extend.is_empty();
-            let mut more = false;
-            for at in extend {
-                crate::quota::go_on()?;
-                more |= self.extend_folder(connection, &shown[at])?;
-            }
-            if !progressed(more, &edges, &edges_now()) {
-                return Ok(rows);
+            let mut moved = false;
+            loop {
+                // The folders the list waits for, each once in a pass, then the rows again: each
+                // indexes further back, or is found to have no more (whole), so the horizon moves
+                // on. Nothing moved: every one is whole, and the rows are all there are.
+                let extend = to_extend(&edges, target);
+                // None is whole: each is indexed further back, or found to have no more.
+                *indexed |= !extend.is_empty();
+                let mut more = false;
+                for at in extend {
+                    crate::quota::go_on()?;
+                    more |= self.extend_folder(connection, &shown[at])?;
+                }
+                let now = edges_now();
+                if !progressed(more, &edges, &now) {
+                    if moved {
+                        break;
+                    }
+                    return Ok(rows);
+                }
+                moved = true;
+                edges = now;
+                if messages_now() >= enough || horizon(&edges).is_none() {
+                    break;
+                }
             }
         }
     }
@@ -7510,25 +7560,31 @@ impl Provider for Client {
             latest: state.seq.to_string(),
             ..Default::default()
         };
+        let (mut noted, mut inbox, mut elsewhere) = (
+            ThreadIds::default(),
+            ThreadIds::default(),
+            ThreadIds::default(),
+        );
         for (seq, thread, arrival) in &state.log {
             if *seq <= start {
                 continue;
             }
-            if !changes.threads.contains(thread) {
+            if noted.insert(thread) {
                 changes.threads.push(thread.clone());
             }
-            let list = match arrival {
+            let (listed, list) = match arrival {
                 Arrival::No => continue,
-                Arrival::Inbox => &mut changes.new_unread_inbox,
-                Arrival::Elsewhere => &mut changes.new_unread_elsewhere,
+                Arrival::Inbox => (&mut inbox, &mut changes.new_unread_inbox),
+                Arrival::Elsewhere => (&mut elsewhere, &mut changes.new_unread_elsewhere),
             };
-            if !list.contains(thread) {
+            if listed.insert(thread) {
                 list.push(thread.clone());
             }
         }
         // Once: new in the inbox too, it is the inbox's.
-        let inbox = &changes.new_unread_inbox;
-        changes.new_unread_elsewhere.retain(|t| !inbox.contains(t));
+        changes
+            .new_unread_elsewhere
+            .retain(|t| !inbox.contains(t.as_str()));
         Ok(changes)
     }
 
@@ -7807,7 +7863,7 @@ impl Provider for Client {
     /// asks for every thread it names at once. No command, once the folders are known.
     fn summaries(&self, ids: &[String], recipient: bool) -> Result<Vec<Option<Summary>>> {
         let folders = self.known_folders()?;
-        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let wanted: ThreadIds = ids.iter().map(String::as_str).collect();
         let tags = self.keeps_tags();
         let state = self.state.lock().unwrap();
         let mut copies: HashMap<&str, Vec<(&Folder, &Entry)>> = HashMap::new();
@@ -7881,23 +7937,26 @@ impl Provider for Client {
         };
         let looked = self.with_free(|connection| {
             let folders = self.folders(connection)?;
-            let mut all = Vec::new();
-            for id in ids {
-                if !is_thread_id(id) {
-                    all.push(None);
-                    continue;
-                }
-                let place: Vec<Folder> = self
-                    .copies_in(&folders, id)
+            let known = || ids.iter().filter(|id| is_thread_id(id)).map(String::as_str);
+            // One look at the index for all of them: a large one takes a while.
+            let found = self.copies_of(&folders, known());
+            for id in known() {
+                let place: Vec<Folder> = found
+                    .get(id)
                     .into_iter()
+                    .flatten()
                     .map(|(folder, _, _)| folder)
                     .find(|folder| folder.shared.is_some())
+                    .cloned()
                     .into_iter()
                     .collect();
                 self.ensure_indexed(connection, &first_folders(&place, &folders))?;
-                all.push(Some(self.copies_in(&folders, id)));
             }
-            Ok(all)
+            let found = self.copies_of(&folders, known());
+            Ok(ids
+                .iter()
+                .map(|id| is_thread_id(id).then(|| found.get(id).cloned().unwrap_or_default()))
+                .collect::<Vec<_>>())
         });
         let copies = match looked {
             Ok(copies) => copies,
@@ -10557,6 +10616,9 @@ fn copy_labels(folder: &Folder, entry: &Entry) -> impl Iterator<Item = String> {
 /// Each message of these copies once, by Message-ID, in the order they came: its copy that
 /// ranks highest (`copy_rank`), the first of those when several do, as `one_copy_each`.
 fn shown_copies<'a>(copies: &[(&'a Folder, &'a Entry)]) -> Vec<&'a Entry> {
+    if let [(_, entry)] = copies {
+        return vec![entry];
+    }
     let mut at: HashMap<&'a str, usize> = HashMap::new();
     let mut chosen: Vec<(u8, &'a Entry)> = Vec::new();
     for &(folder, entry) in copies {
@@ -10970,6 +11032,9 @@ fn shown_at(copies: &[(&Folder, &Entry)]) -> i64 {
 /// Its newest received message's time (`summary`'s `received_ms`): of those with a copy
 /// that came in (`came_in`), each message's from the copy its thread shows.
 fn received_at(copies: &[(&Folder, &Entry)]) -> Option<i64> {
+    if let [(folder, entry)] = copies {
+        return came_in(folder, entry).then_some(entry.timestamp_ms);
+    }
     let came: HashSet<&str> = copies
         .iter()
         .filter(|(folder, entry)| came_in(folder, entry))
