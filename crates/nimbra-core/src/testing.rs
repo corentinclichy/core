@@ -73,6 +73,9 @@ pub struct Fake {
     /// Changes and sending fail as `Busy` (the server had no room for them) while the
     /// server answers the rest.
     pub busy: AtomicBool,
+    /// Done is the Archive folder alone, as on an IMAP server that keeps mail in folders
+    /// (`Provider::done_is_archive`).
+    pub done_is_archive: AtomicBool,
     /// `wait_for_change` says there was one.
     pub changed: AtomicBool,
     /// How many times `counts` was asked.
@@ -132,6 +135,7 @@ impl Fake {
             kept_copies: AtomicUsize::new(0),
             send_answer_lost: AtomicBool::new(false),
             busy: AtomicBool::new(false),
+            done_is_archive: AtomicBool::new(false),
             changed: AtomicBool::new(false),
             counts_asked: AtomicU64::new(0),
             keeps_tags: AtomicBool::new(false),
@@ -262,6 +266,14 @@ impl Fake {
         Ok(())
     }
 
+    /// Refused before anything is sent, as sealing it is (`protection::seal`).
+    fn sealed(&self, outgoing: &Outgoing) -> Result<()> {
+        match outgoing.hidden_apart()? {
+            Some(_) => Err(crate::protection::ShowsBcc.into()),
+            None => Ok(()),
+        }
+    }
+
     fn online(&self) -> Result<()> {
         if self.offline.load(Ordering::SeqCst) {
             return Err(Offline.into());
@@ -305,6 +317,7 @@ impl Fake {
 
     /// `threads_page`'s choice and paging, of these rows.
     fn listed(
+        &self,
         rows: &[Summary],
         view: View,
         label_id: Option<&str>,
@@ -316,7 +329,7 @@ impl Fake {
             .filter(|t| match view {
                 View::Search => label_id.is_some_and(|q| t.subject.contains(q)),
                 View::Snoozed | View::Reminders | View::Scheduled => false,
-                view => view.takes(t, label_id),
+                view => view.takes_on(t, label_id, self.done_is_archive()),
             })
             .cloned()
             .collect();
@@ -344,6 +357,7 @@ impl Fake {
             reply_to: None,
             attachments: Vec::new(),
             unsubscribe: None,
+            one_click: false,
             address: from.address.clone(),
             message_id: format!("<{id}@example.com>"),
             references: Vec::new(),
@@ -379,6 +393,9 @@ fn relabelled(row: &mut Summary, add: &[&str], remove: &[&str]) {
 }
 
 impl Provider for Fake {
+    fn done_is_archive(&self) -> bool {
+        self.done_is_archive.load(Ordering::SeqCst)
+    }
     fn profile(&self) -> Result<(String, String)> {
         self.online()?;
         Ok((self.email.clone(), locked(&self.latest).clone()))
@@ -467,7 +484,7 @@ impl Provider for Fake {
     ) -> Result<(Vec<Summary>, Option<String>)> {
         self.online()?;
         let threads = locked(&self.threads).clone();
-        Ok(Fake::listed(&threads, view, label_id, limit, page))
+        Ok(self.listed(&threads, view, label_id, limit, page))
     }
     /// Once a message was added (`add_message`).
     fn lists_messages(&self) -> bool {
@@ -488,7 +505,7 @@ impl Provider for Fake {
     ) -> Result<(Vec<Summary>, Option<String>)> {
         self.online()?;
         let messages = locked(&self.messages).clone();
-        Ok(Fake::listed(&messages, view, label_id, limit, page))
+        Ok(self.listed(&messages, view, label_id, limit, page))
     }
     fn message_rows(
         &self,
@@ -666,6 +683,7 @@ impl Provider for Fake {
         if !locked(&self.drafts).contains_key(id) {
             return Err(crate::mail::DraftGone.into());
         }
+        self.sealed(outgoing)?;
         locked(&self.drafts).remove(id);
         locked(&self.draft_threads).remove(id);
         locked(&self.sent).push(outgoing.clone());
@@ -676,6 +694,9 @@ impl Provider for Fake {
     }
     fn send_saved_draft(&self, id: &str) -> Result<()> {
         self.online()?;
+        if let Some(draft) = locked(&self.drafts).get(id) {
+            self.sealed(draft)?;
+        }
         locked(&self.draft_threads).remove(id);
         let draft = locked(&self.drafts)
             .remove(id)
@@ -712,6 +733,7 @@ impl Provider for Fake {
         if self.sending_unreachable.load(Ordering::SeqCst) {
             return Err(anyhow!(Offline).context("the mail server closed the connection"));
         }
+        self.sealed(outgoing)?;
         locked(&self.sent).push(outgoing.clone());
         self.answered()
     }
@@ -727,16 +749,26 @@ impl Provider for Fake {
         self.kept_copies.store(0, Ordering::SeqCst);
         Some(crate::mail::SentCopy::Confirmed)
     }
-    /// A message row's id deletes that message alone.
+    /// A message row's id deletes that message alone. Of a thread partly in Trash (or
+    /// Spam), what is there; one with nothing there goes whole, standing for another device.
     fn delete_thread(&self, id: &str) -> Result<()> {
         self.online()?;
         let thread = crate::mail::thread_of_row(id).to_string();
+        let one = crate::mail::message_row(id).is_some();
+        let of = self.messages_of(&thread);
+        let bin = ["TRASH", "SPAM"]
+            .into_iter()
+            .find(|bin| of.iter().any(|m| m.labels.iter().any(|l| l == bin)));
+        let partly = bin.filter(|bin| !of.iter().all(|m| m.labels.iter().any(|l| l == bin)));
         locked(&self.messages).retain(|m| {
-            m.id != id
-                && (crate::mail::message_row(id).is_some()
-                    || crate::mail::thread_of_row(&m.id) != id)
+            let asked = match partly {
+                _ if one => m.id == id,
+                Some(bin) => m.labels.iter().any(|l| l == bin),
+                None => true,
+            };
+            crate::mail::thread_of_row(&m.id) != thread || !asked
         });
-        if crate::mail::message_row(id).is_some() {
+        if one || partly.is_some() {
             self.regroup(&thread);
         } else {
             locked(&self.threads).retain(|t| t.id != id);

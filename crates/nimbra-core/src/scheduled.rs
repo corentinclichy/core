@@ -3,8 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::mail;
 use crate::store::Store;
+use crate::{mail, outbox};
 
 const LIST: &str = "scheduled";
 
@@ -35,6 +35,9 @@ pub enum SendReport {
     Unknown,
     /// Not sent, as what is needed to send it only once could not be saved: tried again.
     NotSaved,
+    /// The server said no, and why: still on the list and tried again, for the app to tell
+    /// the user.
+    Refused(String),
     /// Its draft is gone: sent already, or deleted.
     Gone,
 }
@@ -73,7 +76,41 @@ pub fn remove(store: &Store, draft_id: &str) -> anyhow::Result<()> {
         },
         true,
     )?;
+    let sent = apart_name(draft_id);
+    if store.has_record(&sent).unwrap_or(true) {
+        store.remove(&sent);
+    }
     Ok(())
+}
+
+/// Sends a saved draft. When S/MIME would show who is in its Bcc, each of them is sent a
+/// message of their own first (`sending::apart`), and who was is kept, so that trying the
+/// rest again on a later check never sends them another. Blocking (network).
+fn submit_saved(
+    store: &Store,
+    client: &mail::Client,
+    draft_id: &str,
+) -> anyhow::Result<mail::SentCopy> {
+    match client.send_saved_with_copy(draft_id) {
+        Err(error) if error.is::<crate::protection::ShowsBcc>() => {}
+        result => return result,
+    }
+    let mut rest = mail::Outgoing::from(&client.draft(draft_id).map_err(mail::before_sending)?);
+    let name = apart_name(draft_id);
+    let mut sent: Vec<String> = store.load(&name).unwrap_or_default();
+    let mut bcc = mail::addresses(&rest.bcc)?;
+    bcc.retain(|address| !sent.iter().any(|done| done.eq_ignore_ascii_case(address)));
+    rest.bcc = bcc.join(", ");
+    let whole = rest.clone();
+    let filed = crate::sending::apart(client, &whole, |address, left| {
+        sent.push(address.to_string());
+        if store.checkpoint(&name, &sent).is_err() {
+            eprintln!("nimbra: could not save who a scheduled message went to");
+        }
+        rest = left.clone();
+    })?;
+    let copy = client.send_with_copy(Some(draft_id), &rest)?;
+    Ok(crate::sending::least_filed(filed, copy))
 }
 
 /// Sends one, unless someone else is on it or has sent it. `None`: nothing came of it.
@@ -82,7 +119,7 @@ pub fn remove(store: &Store, draft_id: &str) -> anyhow::Result<()> {
 /// check, as `None`.
 pub fn send(store: &Store, client: &mail::Client, draft_id: &str) -> Option<Outcome> {
     send_once(store, draft_id, false, || {
-        client.send_saved_with_copy(draft_id)
+        submit_saved(store, client, draft_id)
     })
     .and_then(SendReport::completed)
 }
@@ -93,7 +130,7 @@ impl SendReport {
         match self {
             Self::Sent(_) => Some(Outcome::Sent),
             Self::Gone => Some(Outcome::Gone),
-            Self::Unknown | Self::NotSaved => None,
+            Self::Unknown | Self::NotSaved | Self::Refused(_) => None,
         }
     }
 }
@@ -107,7 +144,7 @@ pub fn send_with_report(
     draft_id: &str,
 ) -> Option<SendReport> {
     send_once(store, draft_id, true, || {
-        client.send_saved_with_copy(draft_id)
+        submit_saved(store, client, draft_id)
     })
 }
 
@@ -142,9 +179,12 @@ fn send_once(
                 Ok(copy) => SendReport::Sent(copy),
                 Err(error) if once && error.is::<mail::MayHaveArrived>() => SendReport::Unknown,
                 Err(error) if mail::is_gone(&error) => SendReport::Gone,
-                Err(_) => {
+                Err(error) => {
                     store.remove(&name);
-                    return None;
+                    let waits = outbox::failed(&error) == outbox::Failed::Offline
+                        || error.is::<mail::RateLimited>()
+                        || error.is::<mail::SignedOut>();
+                    return (once && !waits).then(|| SendReport::Refused(format!("{error:#}")));
                 }
             }
         }
@@ -212,10 +252,19 @@ pub fn next_due(store: &Store) -> Option<i64> {
 }
 
 fn claim_name(draft_id: &str) -> String {
+    record_name("due", draft_id)
+}
+
+/// The Bcc recipients of a scheduled message already sent theirs (`submit_saved`).
+fn apart_name(draft_id: &str) -> String {
+    record_name("apart", draft_id)
+}
+
+fn record_name(kind: &str, draft_id: &str) -> String {
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(draft_id.as_bytes());
     let id: String = hash[..16].iter().map(|b| format!("{b:02x}")).collect();
-    format!("due-{id}")
+    format!("{kind}-{id}")
 }
 
 #[cfg(test)]
@@ -284,6 +333,50 @@ mod tests {
     }
 
     #[test]
+    fn a_scheduled_smime_message_sends_each_bcc_recipient_theirs_once() {
+        use crate::mail::Provider;
+        for name in ["ana", "carl", "dan"] {
+            crate::smime::tests::correspondent(&format!("{name}-later@example.com"));
+        }
+        let fake = crate::testing::Fake::new("me@example.org");
+        let outgoing = mail::Outgoing {
+            to: "ana-later@example.com".into(),
+            bcc: "carl-later@example.com, dan-later@example.com".into(),
+            protection: crate::protection::Protection {
+                encrypt: true,
+                ..Default::default()
+            },
+            ..mail::Outgoing::default()
+        };
+        let draft = fake.save_draft(None, &outgoing).unwrap().id;
+        let store = Store::temp();
+        let item = Scheduled {
+            draft_id: draft.clone(),
+            at_ms: 10,
+            subject: String::new(),
+            account: None,
+        };
+        add(&store, item).unwrap();
+        // Carl was sent his on an earlier check, which then failed.
+        store
+            .checkpoint(&apart_name(&draft), &["carl-later@example.com"])
+            .unwrap();
+        assert_eq!(
+            send_with_report(&store, &*fake, &draft),
+            Some(SendReport::Sent(mail::SentCopy::ProviderManaged))
+        );
+        let sent = fake.sent.lock().unwrap();
+        let to: Vec<_> = sent.iter().map(|m| [&*m.to, &*m.bcc]).collect();
+        assert_eq!(
+            to,
+            [["", "dan-later@example.com"], ["ana-later@example.com", ""]]
+        );
+        assert!(list(&store).is_empty());
+        assert!(!store.has_record(&apart_name(&draft)).unwrap());
+        assert!(fake.drafts.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn lost_smtp_reply_is_never_retried_even_if_the_connection_went_offline() {
         let store = queued();
         let outcome = send_once(&store, "draft", true, || {
@@ -294,6 +387,19 @@ mod tests {
             send_once(&store, "draft", true, || panic!("duplicate")),
             None
         );
+    }
+
+    #[test]
+    fn a_refused_message_stays_on_the_list_and_says_why() {
+        let store = queued();
+        let refused = || Err(anyhow::anyhow!("550 no such mailbox"));
+        let said = SendReport::Refused("550 no such mailbox".into());
+        assert_eq!(send_once(&store, "draft", true, refused), Some(said));
+        // Offline is no refusal, and `send` says nothing of one, as before.
+        let offline = || Err(anyhow::anyhow!(mail::Offline));
+        assert_eq!(send_once(&store, "draft", true, offline), None);
+        assert_eq!(send_once(&store, "draft", false, refused), None);
+        assert_eq!(list(&store).len(), 1);
     }
 
     #[test]

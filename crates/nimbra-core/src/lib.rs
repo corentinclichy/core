@@ -111,4 +111,5 @@ pub mod system_contacts;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 pub mod tls;
+pub mod unsubscribe;
 pub mod watching;

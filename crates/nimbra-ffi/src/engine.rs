@@ -1324,7 +1324,8 @@ impl Engine {
         Self::keep_labels(&open, |kept| kept.retain(|l| l.id != label_id))
     }
 
-    /// Deletes a thread for good (Gmail may need `NeedsFullAccess` first). Network.
+    /// Deletes for good what a thread has in Trash, or with nothing there in Spam (Gmail may
+    /// need `NeedsFullAccess` first): the rest of it stays. Network.
     pub fn delete_thread(&self, account_id: String, thread_id: String) -> Result<()> {
         let open = self.connect(&account_id)?;
         open.client.delete_thread(&thread_id)?;
@@ -1916,14 +1917,14 @@ impl Engine {
 
     /// Clears the mail kept on this device for every account, as the Mac's Settings ›
     /// Privacy does for its account (`accounts::clear_kept_mail`): the lists, threads and
-    /// everything else each account's store holds, also the snoozes and reminders kept on
-    /// the device, changes and messages waiting for the connection, the blocked senders,
-    /// the addresses learnt for suggestions and the profile photo; and Apple Contacts as
-    /// handed over (`set_system_contacts`: hand them over again if they are still on). The
-    /// mail on the server,
-    /// the sign-ins, the settings and the brand logos stay; mailboxes are downloaded again
-    /// as they are opened. An account whose store cannot be opened (signed out) is left
-    /// out. Disk (and the Keychain for a store not opened yet).
+    /// everything else each account's store holds, also the blocked senders, the addresses
+    /// learnt for suggestions and the profile photo; and Apple Contacts as handed over
+    /// (`set_system_contacts`: hand them over again if they are still on). The mail on the
+    /// server, the snoozes and reminders kept on the device, changes and messages waiting
+    /// for the connection, messages to send later, the sign-ins, the settings and the brand
+    /// logos stay; mailboxes are downloaded again as they are opened. An account whose store
+    /// cannot be opened (signed out) is left out. Disk (and the Keychain for a store not
+    /// opened yet).
     pub fn clear_kept_mail(&self) {
         for account in self.accounts() {
             // Those turned off too: what they keep is mail on this device as well.
@@ -1962,9 +1963,9 @@ impl Engine {
     }
 
     /// `clear_kept_mail` for one account: its lists, threads and everything else its store
-    /// holds, also its snoozes and reminders kept on this device, changes and messages
-    /// waiting for the connection, its blocked senders, the addresses it learnt and its
-    /// profile photo (a picture the user chose stays). The mail on the server, the sign-in
+    /// holds, also its blocked senders, the addresses it learnt and its profile photo (a
+    /// picture the user chose stays). The mail on the server, its snoozes and reminders,
+    /// changes and messages waiting for the connection, messages to send later, the sign-in
     /// and the settings stay; its mailboxes are downloaded again as they are opened. Ask
     /// `storage` again after for the space freed. A signed-out account fails with
     /// `SignedOut`. Disk.

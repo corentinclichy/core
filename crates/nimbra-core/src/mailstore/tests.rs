@@ -663,6 +663,24 @@ fn a_kept_conversation_shows_in_each_mailbox_what_that_mailbox_shows() {
 }
 
 #[test]
+fn what_is_deleted_for_good_leaves_the_store_unless_some_of_it_stays() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX", "TRASH"], 1_000), ("b", &["TRASH"], 900)]);
+    fake.threads.lock().unwrap()[0].message_labels =
+        vec![vec!["TRASH".into()], vec!["INBOX".into()]];
+    page(&*fake, &db, View::Trash, None, None, 10).unwrap();
+    // A reply of the first is in the inbox: deleting leaves it.
+    assert!(!db.forget_deleted("a").unwrap());
+    assert!(db.forget_deleted("b").unwrap());
+    let left = db.page(View::Trash, None, None, 10).unwrap().rows;
+    assert!(left.iter().any(|row| row.id.as_deref() == Some("a")));
+    assert!(left.iter().all(|row| row.id.as_deref() != Some("b")));
+    // None of it kept: nothing to check again.
+    assert!(db.forget_deleted("b").unwrap());
+    remove_db(&db);
+}
+
+#[test]
 fn a_conversation_whose_reply_is_trashed_too_is_read_again() {
     let db = MailStore::temp();
     let fake = fake_with(&[("a", &["INBOX", "TRASH"], 1_000)]);
@@ -999,7 +1017,9 @@ fn search_finds_words_in_the_subject_people_and_text() {
         ("invoice is:starred", true),
         ("invoice in:inbox before:2020-01-01", true),
         ("invoice in:trash", false),
-        ("invoice has:attachment", false),
+        ("invoice has:attachment", true),
+        ("has:attachment", true),
+        ("invoice filename:pdf", false),
         ("invoice OR is:unread", false),
     ] {
         assert_eq!(
@@ -1481,6 +1501,69 @@ fn the_fill_keeps_every_threads_messages_newest_first_after_the_rows() {
     assert!(!db.thread("t23").unwrap().unwrap().loaded);
     // Search finds the words in every message kept.
     assert_eq!(db.typed("Body", 30).unwrap().len(), 23);
+    remove_db(&db);
+}
+
+#[test]
+fn what_the_fill_read_is_kept_together_but_not_for_a_row_that_changed() {
+    let db = MailStore::temp();
+    let now = now_ms();
+    let fake = Fake::new("me@example.com");
+    for n in 0..4 {
+        fake.add(Fake::thread(&format!("t{n}"), &["INBOX"], now - n * 60_000));
+    }
+    assert_eq!(backfill_step(&*fake, &db).unwrap(), Step::More);
+    let read = |id: &str| {
+        let listed = db.thread(id).unwrap().unwrap();
+        let mut row = listed.clone();
+        row.fill(fake.thread(id).unwrap());
+        Read::of(id.into(), &listed, row).unwrap()
+    };
+    let all = vec![read("t0"), read("t1"), read("t2"), read("t3")];
+    // While the fill had them on their way: one changed, one went, one was opened.
+    db.write(|tx| {
+        tx.execute("UPDATE threads SET snippet = 'Newer' WHERE id = 't1'", [])?;
+        delete_thread(tx, "t2")
+    })
+    .unwrap();
+    let mut opened = db.thread("t3").unwrap().unwrap();
+    opened.fill(fake.thread("t3").unwrap());
+    assert!(db.keep_content(&opened).unwrap());
+    db.keep_read(all).unwrap();
+    let loaded = |id: &str| db.thread(id).unwrap().map(|row| row.loaded);
+    assert_eq!(loaded("t0"), Some(true));
+    assert_eq!(loaded("t1"), Some(false), "read again in a later step");
+    assert_eq!(loaded("t2"), None);
+    assert_eq!(loaded("t3"), Some(true));
+    while backfill_step(&*fake, &db).unwrap() == Step::More {}
+    assert_eq!(loaded("t1"), Some(true));
+    remove_db(&db);
+}
+
+#[test]
+fn a_thread_that_cannot_be_kept_does_not_take_those_before_it_along() {
+    let db = MailStore::temp();
+    let now = now_ms();
+    let fake = Fake::new("me@example.com");
+    for n in 0..3 {
+        fake.add(Fake::thread(&format!("t{n}"), &["INBOX"], now - n * 60_000));
+    }
+    assert_eq!(backfill_step(&*fake, &db).unwrap(), Step::More);
+    db.write(|tx| {
+        Ok(tx.execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON contents
+             WHEN NEW.thread = (SELECT rowid FROM threads WHERE id = 't1')
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )?)
+    })
+    .unwrap();
+    assert!(backfill_step(&*fake, &db).is_err());
+    assert!(db.thread("t0").unwrap().unwrap().loaded);
+    assert!(!db.thread("t1").unwrap().unwrap().loaded);
+    db.write(|tx| Ok(tx.execute_batch("DROP TRIGGER refuse")?))
+        .unwrap();
+    while backfill_step(&*fake, &db).unwrap() == Step::More {}
+    assert_eq!(db.counts().unwrap(), (3, 3));
     remove_db(&db);
 }
 
@@ -2750,6 +2833,24 @@ fn a_search_of_messages_finds_the_kept_message_rows_alone() {
 }
 
 #[test]
+fn a_search_given_up_on_stops() {
+    let db = MailStore::temp();
+    db.write(|tx| {
+        put_thread(tx, &Fake::thread("t0", &["INBOX"], now_ms()), None)?;
+        Ok(())
+    })
+    .unwrap();
+    let query = crate::query::Query::parse("t0").unwrap();
+    let search = || db.search(&query, 10, |_| None);
+    let stop = Arc::new(AtomicBool::new(false));
+    assert!(crate::quota::unless(&stop, search).is_ok());
+    stop.store(true, Ordering::SeqCst);
+    let error = crate::quota::unless(&stop, search).err().unwrap();
+    assert!(error.is::<crate::quota::Held>(), "{error:#}");
+    remove_db(&db);
+}
+
+#[test]
 fn a_search_reads_only_the_newest_rows_it_answers() {
     let db = MailStore::temp();
     // Conversations and message rows, every other one with its contents, some at the same
@@ -2775,44 +2876,38 @@ fn a_search_reads_only_the_newest_rows_it_answers() {
         Ok(())
     })
     .unwrap();
-    let steps = |c: &Connection, sql: &str| -> Result<Vec<String>> {
-        Ok(c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
-            .query_map(params!["Subject*", 5, mail::SHARED], |r| r.get(3))?
-            .collect::<rusqlite::Result<_>>()?)
-    };
     for messages in [false, true] {
-        let sql = search_sql(messages);
-        // The same rows in the same order as every row found, read and sorted.
+        // The same rows in the same order as every row found, read and sorted: a common word,
+        // and one in a few rows (`LOOK_UP`).
         let every = format!(
-            "SELECT {COLUMNS} FROM search s JOIN threads t ON t.rowid = s.rowid
-             LEFT JOIN contents c ON c.thread = t.rowid
+            "SELECT t.rowid FROM search s JOIN threads t ON t.rowid = s.rowid
              WHERE search MATCH ?1 AND {}
                AND NOT EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?3)
+               AND (t.timestamp_ms, t.rowid) < (?4, ?5)
              ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2",
             rows_of(messages)
         );
         db.read(|c| {
-            let found = |sql: &str, count: i64| -> Result<Vec<(String, Option<Vec<u8>>)>> {
-                Ok(c.prepare(sql)?
-                    .query_map(params!["Subject*", count, mail::SHARED], |r| {
-                        Ok((r.get(1)?, r.get(19)?))
-                    })?
-                    .collect::<rusqlite::Result<_>>()?)
-            };
-            for count in [0, 1, 5, 38, 39, 100] {
-                let rows = found(&sql, count)?;
-                assert_eq!(rows.len() as i64, count.min(39));
-                assert_eq!(rows, found(&every, count)?);
+            for (word, kept) in [("Subject*", 39), ("t3*", 10), ("nothing", 0)] {
+                for count in [0, 1, 5, 38, 39, 100] {
+                    let sorted = c
+                        .prepare(&every)?
+                        .query_map(
+                            params![word, count, mail::SHARED, i64::MAX, i64::MAX],
+                            |r| r.get(0),
+                        )?
+                        .collect::<rusqlite::Result<Vec<i64>>>()?;
+                    let found = newest_found(
+                        c,
+                        &Found::Words(word.into()),
+                        messages,
+                        count as usize,
+                        (i64::MAX, i64::MAX),
+                    )?;
+                    assert_eq!(found, sorted, "{word} {count}");
+                    assert_eq!(found.len(), kept.min(count as usize), "{word}");
+                }
             }
-            // The contents are looked up once the rows are sorted and cut.
-            let plan = steps(c, &sql)?;
-            let at = |start: &str| plan.iter().position(|step| step.starts_with(start));
-            let (sorted, read) = (at("USE TEMP B-TREE FOR ORDER BY"), at("SEARCH c "));
-            assert!(sorted.is_some() && sorted < read, "{plan:?}");
-            assert!(
-                plan.iter().all(|step| !step.starts_with("SCAN t")),
-                "{plan:?}"
-            );
             Ok(())
         })
         .unwrap();
@@ -3191,10 +3286,6 @@ fn rows_of_one_kind_are_found_through_the_index_on_their_ids() {
     let (threads, messages) = (rows_of(false), rows_of(true));
     for sql in [
         format!("SELECT count(*) FROM threads WHERE {threads} AND ?1 <> ?2"),
-        format!(
-            "SELECT count(*), sum(message_count), min(timestamp_ms) FROM threads
-             WHERE {threads} AND ?1 <> ?2"
-        ),
         format!("SELECT id FROM threads WHERE {messages} AND ?1 <> ?2"),
         "SELECT thread FROM members WHERE mailbox >= ?1 AND mailbox < ?2".into(),
     ] {
@@ -3643,5 +3734,241 @@ fn a_tag_put_on_here_lists_the_thread_in_its_mailbox_and_leaves_it_where_it_is()
     db.relabel("a", &[], &[tag]).unwrap();
     assert!(list(View::Label(0), Some(tag)).is_empty());
     assert_eq!(list(View::Inbox, None), ["a", "b"]);
+    remove_db(&db);
+}
+
+#[test]
+fn a_search_narrowed_past_its_words_finds_older_matches_too() {
+    let db = MailStore::temp();
+    let fake = Fake::new("me@example.com");
+    let now = now_ms();
+    for n in 0..200 {
+        let labels: &[&str] = if n >= 197 {
+            &["INBOX", "STARRED"]
+        } else {
+            &["INBOX"]
+        };
+        fake.add(Fake::thread(
+            &format!("t{n}"),
+            labels,
+            now - n as i64 * 60_000,
+        ));
+    }
+    page(&*fake, &db, View::Inbox, None, None, 200).unwrap();
+    let query = Query::parse("snippet is:starred").unwrap();
+    assert!(answers_whole(&query));
+    let found = db.search(&query, 30, |_| None).unwrap();
+    assert_eq!(ids(&found), ["t197", "t198", "t199"]);
+    // Read a few at a time, and no more of them than asked for.
+    for (count, expected) in [(0, 0), (1, 1), (2, 2), (3, 3), (4, 3)] {
+        let found = db.search(&query, count, |_| None).unwrap();
+        assert_eq!(ids(&found), ["t197", "t198", "t199"][..expected]);
+    }
+    remove_db(&db);
+}
+
+#[test]
+fn a_long_search_answer_pages_from_the_kept_mail() {
+    let db = MailStore::temp();
+    let fake = Fake::new("me@example.com");
+    let now = now_ms();
+    for n in 0..75 {
+        let labels: &[&str] = if n % 3 == 0 { &["TRASH"] } else { &["INBOX"] };
+        fake.add(Fake::thread(
+            &format!("t{n}"),
+            labels,
+            now - n as i64 * 60_000,
+        ));
+    }
+    page(&*fake, &db, View::Inbox, None, None, 100).unwrap();
+    page(&*fake, &db, View::Trash, None, None, 100).unwrap();
+    let query = Query::parse("snippet -in:trash").unwrap();
+    let mut seen = ids(&db.search(&query, 20, |_| None).unwrap());
+    assert_eq!(seen.len(), 20);
+    loop {
+        let last = seen.last().unwrap().clone();
+        let next = ids(&db.search_after(&query, 20, |_| None, &last).unwrap());
+        if next.is_empty() {
+            break;
+        }
+        seen.extend(next);
+    }
+    let every: Vec<String> = (0..75)
+        .filter(|n| n % 3 != 0)
+        .map(|n| format!("t{n}"))
+        .collect();
+    assert_eq!(seen, every);
+    remove_db(&db);
+}
+
+/// What is asked of every row kept is answered from the small index, not from the rows.
+#[test]
+fn questions_of_every_row_read_the_small_index() {
+    let db = MailStore::temp();
+    db.read(|c| {
+        for sql in [
+            newest_first_sql(rows_of(false)),
+            kept_sql(),
+            "SELECT max(fetched_ms) FROM threads".into(),
+        ] {
+            let plan: Vec<String> = c
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map([], |r| r.get(3))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert!(
+                plan[0].contains("COVERING INDEX threads_brief"),
+                "{sql}: {plan:?}"
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+    remove_db(&db);
+}
+
+#[test]
+fn mail_filed_in_a_folder_never_joins_a_done_that_is_the_archive_folder() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("arch", &["ARCHIVE"], 3_000),
+        ("filed", &["Label_1"], 2_000),
+        ("moved", &["ARCHIVE"], 1_000),
+    ]);
+    fake.done_is_archive.store(true, Ordering::SeqCst);
+    let done = |db: &MailStore| ids(&db.page(View::Done, None, None, 10).unwrap().rows);
+    page(&*fake, &db, View::Done, None, None, 10).unwrap();
+    assert_eq!(done(&db), ["arch", "moved"]);
+    // Elsewhere: the filed one is read, and one archived is filed in the folder.
+    fake.relabel("moved", &["Label_1"], &["ARCHIVE"]).unwrap();
+    changed(&fake, &["filed", "moved"]);
+    sync(&*fake, &db, &[]).unwrap();
+    assert_eq!(done(&db), ["arch"]);
+    remove_db(&db);
+}
+
+#[test]
+fn a_done_kept_with_filed_mail_lets_it_go_once_done_is_the_archive_folder() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("arch", &["ARCHIVE"], 3_000),
+        ("filed", &["Label_1"], 2_000),
+    ]);
+    page(&*fake, &db, View::Done, None, None, 10).unwrap();
+    assert_eq!(
+        ids(&db.page(View::Done, None, None, 10).unwrap().rows),
+        ["arch", "filed"]
+    );
+    // A version that took filed mail into Done kept it there.
+    fake.done_is_archive.store(true, Ordering::SeqCst);
+    sync(&*fake, &db, &[]).unwrap();
+    assert_eq!(
+        ids(&db.page(View::Done, None, None, 10).unwrap().rows),
+        ["arch"]
+    );
+    remove_db(&db);
+}
+
+#[test]
+fn a_done_that_is_the_archive_folder_opens_from_the_fill_without_filed_mail() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("inbox", &["INBOX"], 3_000),
+        ("arch", &["ARCHIVE"], 2_000),
+        ("filed", &["Label_1"], 1_000),
+    ]);
+    fake.done_is_archive.store(true, Ordering::SeqCst);
+    while backfill_step(&*fake, &db).unwrap() == Step::More {}
+    fake.offline.store(true, Ordering::SeqCst);
+    let done = page(&*fake, &db, View::Done, None, None, 10).unwrap();
+    assert!(!done.fetched);
+    assert_eq!(ids(&done.rows), ["arch"]);
+    remove_db(&db);
+}
+
+#[test]
+fn has_attachment_is_answered_by_the_messages_kept() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("file", &["INBOX"], 1_000),
+        ("logo", &["INBOX"], 2_000),
+        ("invite", &["INBOX"], 3_000),
+        ("plain", &["INBOX"], 4_000),
+        ("unkept", &["INBOX"], 5_000),
+    ]);
+    // What the server guessed: the logo's message has files; the rest not known (Gmail).
+    fake.threads.lock().unwrap()[1].has_attachments = Some(true);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let keep = |id: &str, file: Option<(&str, &str)>| {
+        let mut messages = fake.thread(id).unwrap();
+        for m in &mut messages {
+            m.attachments = file
+                .map(|(name, mime)| crate::mail::Attachment {
+                    message_id: m.key.clone(),
+                    attachment_id: "2".into(),
+                    name: name.into(),
+                    mime: mime.into(),
+                    size: 300,
+                    rfc_message_id: None,
+                })
+                .into_iter()
+                .collect();
+        }
+        assert!(db.keep_thread(id, messages).unwrap());
+    };
+    keep("file", Some(("plan.pdf", "application/pdf")));
+    // The reader lists no file: its picture is shown in the text.
+    keep("logo", None);
+    keep("invite", Some(("invite.ics", "text/calendar")));
+    keep("plain", None);
+    let query = Query::parse("has:attachment").unwrap();
+    assert!(can_search(&query) && answers_whole(&query));
+    let found = |text: &str| {
+        ids(&db
+            .search(&Query::parse(text).unwrap(), 10, |_| None)
+            .unwrap())
+    };
+    assert_eq!(found("has:attachment"), ["invite", "file"]);
+    assert_eq!(found("has:attachment -in:trash"), ["invite", "file"]);
+    assert_eq!(found("subject has:attachment"), ["invite", "file"]);
+    assert_eq!(found("-has:attachment"), ["plain", "logo"]);
+    assert!(can_search(&Query::parse("-has:attachment").unwrap()));
+    for (text, count) in [
+        ("has:attachment", 2),
+        ("has:attachment is:starred", 0),
+        ("subject", 5),
+        ("subject has:attachment", 2),
+        ("filename:plan", 0),
+    ] {
+        let query = Query::parse(text).unwrap();
+        assert_eq!(db.search_count(&query, |_| None).unwrap(), count, "{text}");
+    }
+    // A page at a time.
+    let first = db.search(&query, 1, |_| None).unwrap();
+    assert_eq!(ids(&first), ["invite"]);
+    let next = db.search_after(&query, 1, |_| None, "invite").unwrap();
+    assert_eq!(ids(&next), ["file"]);
+    // Listed again with the server's guess: the messages kept still say.
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let flags = attachment_flags(
+        &*fake,
+        Some(&db),
+        View::Inbox,
+        None,
+        &["logo".into()],
+        now_ms(),
+    );
+    assert!(flags.is_ok());
+    assert_eq!(found("has:attachment"), ["invite", "file"]);
+    // Kept before the messages settled it: settled from them, a few at a time.
+    db.write(|tx| {
+        tx.execute("UPDATE threads SET attachments = NULL, invite = NULL", [])?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(found("has:attachment").is_empty());
+    assert_eq!(db.settle_attachments(3).unwrap(), 3);
+    assert_eq!(db.settle_attachments(3).unwrap(), 1);
+    assert_eq!(db.settle_attachments(3).unwrap(), 0);
+    assert_eq!(found("has:attachment"), ["invite", "file"]);
     remove_db(&db);
 }

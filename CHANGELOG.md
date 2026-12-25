@@ -5,11 +5,111 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ## [Unreleased]
 
 ### Breaking
+
 - `microsoft::SignedIn` has a new public field, `subject`: the account's lasting name at Microsoft. One built by hand needs it.
 - `signin_page::Outcome` has a new case, `Failed`: the page of a sign-in that did not work out. An exhaustive `match` needs it.
 
 ### Added
+
 - `calendar`: read and change Google Calendar, Microsoft 365 and Outlook.com, and Zoho Calendar, each straight from this computer. `calendar::SignIn` signs in through the browser, apart from the mail (the token is kept in the keychain), `calendar::Provider` lists calendars and events and makes, changes, deletes and answers them (the provider sends the invitations), `calendar::kept` keeps a copy in the encrypted store for opening at once and offline, and `calendar::planning` finds overlaps and free times. A change asks for what changed and nothing else, and is refused when the same was changed elsewhere meanwhile. An invitation in a Zoho calendar is answered at Zoho (`Calendar::answers`). `sending::Job::was_sent` says whether a message really left. Only the Rust crate has the calendars for now. Thanks, [corentinclichy](https://github.com/corentinclichy).
+
+## [0.1.130] - 2026-12-25
+
+### Added
+
+- `MailStore::search_count` says how many conversations of the kept mail a search finds. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `sending::Job::call_back` stops a message that waits to be sent, and `save_draft` puts it in Drafts, saying why when it can't. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Changed
+
+- **A JMAP check that brings nothing new writes nothing to disk.** It wrote the account's whole index each time. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **The people learnt from mail received are saved every 10 seconds at most**, not two or three times for each message. Someone the user writes to is still saved at once. In a full book, a new stranger no longer has the inbox's mail sorted again. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Opening a label for the first time is faster with a lot of kept mail**, and so is the count of the mail kept. Both read a small index instead of every conversation's row: with 58,823 conversations, 0.15 s instead of 2.5 s for the label. The index is made the first time the store opens. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **The first download of a mailbox writes less to disk.** The messages of a step are kept together, up to about 1 MB at a time, instead of in a write for each conversation: 20 MB instead of 73 MB in 12 seconds of a large mailbox's download. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Listing and downloading a large IMAP mailbox takes less processor time.** The copies of a page's conversations are found in one pass over the index, not one pass for each. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A check of a large IMAP mailbox no longer writes its whole index again.** What changed since the last whole write is kept in a record of its own, `imap-index-changes`. With 100,000 messages, one change took 182 ms to save, and now takes 2.5 ms. An older version still opens the index. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Searching a common word in the kept mail is faster.** Matches are taken newest first until the page is full, instead of all of them being sorted: with 58,823 conversations, 17 ms instead of 87 ms for "the". A search given up on (`quota::unless`) stops. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Fixed
+
+- **On IMAP servers other than Gmail, Done shows only what is in the Archive folder.** Mail filed in another folder joined it once it was read or answered, and stayed there. What joined it before is taken out at the next check. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On IMAP accounts, searching for `has:attachment` finds the messages with files, not with pictures.** A signature's logo counted as a file, and a file sent from Apple Mail could be missed. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A search for `has:attachment` is answered from the mail kept on the device**, by the files each message really has. It always asked the server, whose guess counted a signature's logo. Mail kept before is looked through once. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A draft opened again keeps its files.** From its second save on, a file attached before could be lost, and the message sent without it. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On IMAP accounts, a draft no longer shows twice** after the connection dropped while it was saved or discarded. The copy left behind is taken out at the next save. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On JMAP accounts, a draft is not lost when the server refuses to save it**, as when the mailbox is full. The saved one was deleted all the same. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On JMAP accounts, a draft already sent or discarded on another device is not sent again.** Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On Gmail and JMAP accounts, a draft is no longer kept twice** when the server's answer to a save was lost. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+## [0.1.129] - 2026-12-25
+
+### Breaking
+
+- `scheduled::SendReport` has a new case, `Refused(why)`, so code that matches it must take it in. See Changed. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `outbox::CaughtUp` has a new field, `not_made`, so code that builds one must take it in. See Changed. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Added
+
+- `Store::clear_mail_soon` clears an account's kept mail and leaves what no server has. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `MailStore::forget_deleted` takes a conversation just deleted for good out of the kept mail, and says when some of it stays on the server and is to be checked again. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Changed
+
+- A scheduled message the server refuses says why (`SendReport::Refused`), where it was tried again in silence. It stays on the schedule. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `outbox::CaughtUp::not_made` names the conversations whose waiting changes the server never took, so an app can show them where they still are. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Fixed
+
+- Clearing the mail kept on the device leaves messages waiting to be sent, messages to send later, changes waiting for the connection, snoozes and reminders. They were deleted with it. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- A record that the disk would not give is no longer replaced by an empty one with the newest change alone (the offline queue, the send-later list). Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On Gmail and JMAP accounts, Delete forever deletes only what is in Trash.** Deleting a trashed conversation for good also erased its messages outside Trash. Now what is in Trash goes (with nothing there, what is in Spam), and the rest stays. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On JMAP accounts, deleting a label or emptying Trash never takes a message that is somewhere else too**, and a refusal in the middle of a change is told rather than passed over. A sent message is kept when the account has no Sent mailbox. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- Changes that waited for the connection are kept while a Gmail server has trouble (5xx), instead of being set aside, and emptying Trash is never made again by itself after a crash, when it could take what was trashed since. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On IMAP and Microsoft accounts, Delete forever deletes only what is in Trash.** Deleting a trashed conversation for good also erased its messages outside Trash: a reply that came since, or the user's own message in Sent. Now what is in Trash goes (with nothing there, what is in Spam), and the rest stays. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On IMAP and Microsoft accounts, a move or a delete never lands on another message.** After a folder was numbered anew on the server (moved to another server, or made again), Archive or Delete could take whichever message had the old number. The engine now looks again first. It also makes sure that a message is still in its other folder before it deletes an extra copy, which another mail program could have moved there meanwhile, and it no longer takes such a move for a server that keeps each message in one folder. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Deleting on an IMAP server without UIDPLUS leaves alone what another mail program only marked as deleted.** Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Different messages with the same Message-ID are all listed and kept.** Some scanners and scripts give every message the same one. Only one of them showed, and Archive or Delete erased the others. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Restore works again after a dropped connection.** A second try put the messages in the Inbox instead of the folder they came from, or left them there twice. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A message deleted from a conversation stays deleted** when the rest of it is moved, labelled or taken back from Done. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+## [0.1.128] - 2026-12-25
+
+### Added
+
+- `MailStore::search_after`: the next page of a search of the kept mail, after the last thread of the page before. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `Query::with_me`: `me` in `from:`, `to:`, `cc:` and `bcc:` as the account's own addresses. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Fixed
+
+- **A narrowed search of the kept mail finds older matches too.** `MailStore::search` settled `is:`, `from:`, `in:` or a date on the newest few matches of its words only, so "invoice is:starred" could find nothing. It now goes on until the page is full or the mail ends. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A search of an IMAP folder goes past its newest 200 matches.** Each page after the first now takes the next 200 the index does not have, so a long answer lists all of them (#360). Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **`from:me` and `to:me` find your own mail on IMAP and JMAP.** "me" was searched for as text, so it found anyone whose name or address has it, and missed the account's own address. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Each Bcc recipient of S/MIME encrypted mail is sent a message of their own.** `sending::Job` and Send later send theirs first, then the message to everyone else. If one can't be sent, only those not yet sent to are left to try again. `Provider::send_message` and the other direct calls refuse to send such mail together. OpenPGP mail is sent as before.
+
+## [0.1.127] - 2026-12-25
+
+### Changed
+
+- **A brand's logo comes from its main domain only.** `bimi::logo` looked up the subdomain a message was sent from first, so a sender using one subdomain per recipient could tell who had received their mail, and when. It now asks only for the organisational domain, once for all of its subdomains, and needs a DMARC policy enforced for those too. The few brands with a logo on a subdomain alone, such as Target, show none.
+
+### Fixed
+
+- **Gmail's requests keep to the limit Google has set since May 2026.** The engine still counted by the old one (250 units a second, 10 for a conversation), so it could ask for far more than the 6,000 units a minute an account now has, and Gmail answered `rateLimitExceeded`. A conversation now counts 40 units, 120 with its messages, and each account stays under 5,700 a minute, with room for a burst of 2,400: opening a mailbox is as quick as before, and the first download of a large one is paced to what Google allows, instead of being refused and paused.
+- **An OpenPGP key is trusted only for the addresses it was verified for.** An address a kept key comes to later (a new User ID, or an `Autocrypt` header) starts as a first use: it is not `Trusted` in a signature, and does not replace the key already used for that address, until the user verifies or imports the key again. `openpgp::list` shows such a key as `Unverified`. Books already saved keep working. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **The work a message's OpenPGP signatures can ask for is bounded.** One message's signatures are tried on 32 keys at most, and an encrypted message with more than 16 signatures is refused before it is read. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A small OpenPGP message can't unpack into signatures that fill the memory.** The signatures in a compressed message are now counted before they are kept, and one with more than 16, or with one over 1 MB, is refused.
+- **A removed Microsoft account's sign-in is not saved again.** A renewal that ended after the account was removed put its new refresh token back in the keychain. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Folder names and the mail host stay out of the log** when an IMAP message can't be read. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A search no longer lists every email on servers that ignore its words.** QQ Mail's IMAP server appears to answer any search with the whole folder, which buried the right results. The engine now checks a doubtful answer once with a word no email has. Where that finds mail too, it searches what it has indexed instead (people, subjects and previews), and `search_count` answers `None`. A server that only trips over `CHARSET UTF-8` is searched without it.
+- **A slow IMAP server no longer gets slower with every check.** A check the app had given up on (`quota::unless`) still signed in and asked the server when its turn on the connection came, for up to two timeouts, so checks piled up for many minutes and held up new mail and waiting changes. It now ends without asking anything.
+
+## [0.1.126] - 2026-12-25
+
+### Breaking
+- `mail::Message` and `listing::Header` have a new public field, `one_click`, so code that builds one with a struct literal must add it. See Added.
+
+### Added
+- **A mailing list can be left in one click, without opening its page.** `one_click` says the list takes it (List-Unsubscribe-Post, RFC 8058), and `unsubscribe::leave(link)` asks the list with a POST, to a public https host only. Many of these addresses show an error when a browser opens them. The Swift and Kotlin API does not have it yet. Thanks, [corentinclichy](https://github.com/corentinclichy).
 
 ## [0.1.125] - 2026-12-24
 

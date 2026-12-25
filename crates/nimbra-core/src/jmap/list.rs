@@ -583,6 +583,7 @@ impl Client {
                 return false;
             }
             index.sorted = crate::sorting::VERSION;
+            index.saved = None;
             self.split.load(std::sync::atomic::Ordering::Relaxed)
         };
         self.save_index();

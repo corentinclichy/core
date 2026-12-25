@@ -216,10 +216,20 @@ impl View {
     }
 
     /// Whether a changed thread is in this mailbox. A shared mailbox's (`SHARED`) is in its
-    /// own folders' alone.
+    /// own folders' alone. Done is Gmail's: see `takes_on` for an account whose Done is
+    /// its Archive folder.
     pub fn takes(&self, thread: &Summary, label_id: Option<&str>) -> bool {
+        self.takes_on(thread, label_id, false)
+    }
+
+    /// `takes`, on an account whose Done is its Archive folder alone when `archive_done`
+    /// (`Provider::done_is_archive`): mail filed in another folder is not in it.
+    pub fn takes_on(&self, thread: &Summary, label_id: Option<&str>, archive_done: bool) -> bool {
         if !matches!(self, View::Label(_)) && thread.labels.iter().any(|l| l == SHARED) {
             return false;
+        }
+        if archive_done && *self == View::Done {
+            return thread.labels.iter().any(|l| l == "ARCHIVE");
         }
         // Gmail searches message by message: one that qualifies brings its thread.
         let none_of = |out: &[&str]| {
@@ -724,6 +734,54 @@ impl From<&Draft> for Outgoing {
     }
 }
 
+/// The files a draft already had (`Outgoing::kept`), downloaded to be attached again.
+/// Each names the message it was read from, and every save of a draft is a new message
+/// with the old one taken out: from a draft's second save on, a file kept since it was
+/// opened is no longer there. It is then read from the draft saved over (`over`), which
+/// has it, as the same name, type and size: of several alike, each once, in their order.
+/// Only a file that is in neither is gone: a draft that could not be read now (offline) is
+/// that error, or the app would let go of files that are still there.
+pub(crate) fn kept_files(
+    outgoing: &Outgoing,
+    over: Option<&str>,
+    download: impl Fn(&Attachment) -> Result<Vec<u8>>,
+    draft: impl Fn(&str) -> Result<Draft>,
+) -> Result<Vec<OutgoingFile>> {
+    let mut now: Option<Vec<Attachment>> = None;
+    let mut files = Vec::new();
+    for file in &outgoing.kept {
+        let bytes = match (download(file), over) {
+            (Err(error), Some(over)) if is_gone(&error) => {
+                let now = match &mut now {
+                    Some(now) => now,
+                    None => now.insert(match draft(over) {
+                        Ok(draft) => draft.attachments,
+                        Err(error) if is_gone(&error) => Vec::new(),
+                        Err(error) => return Err(error),
+                    }),
+                };
+                let same = now.iter().position(|a| {
+                    a.message_id != file.message_id
+                        && a.name == file.name
+                        && a.mime == file.mime
+                        && a.size == file.size
+                });
+                match same {
+                    Some(at) => download(&now.remove(at))?,
+                    None => return Err(error),
+                }
+            }
+            (bytes, _) => bytes?,
+        };
+        files.push(OutgoingFile {
+            name: file.name.clone(),
+            mime: file.mime.clone(),
+            bytes,
+        });
+    }
+    Ok(files)
+}
+
 /// Splits a draft's text into what the user wrote and the quoted earlier message.
 pub(crate) fn split_quote(text: &str) -> (String, Option<String>) {
     let lines: Vec<&str> = text.lines().collect();
@@ -1199,6 +1257,41 @@ impl Outgoing {
             bail!("Add at least one recipient.");
         }
         Ok((to, cc, bcc))
+    }
+
+    /// The next Bcc recipient's own message, and this one without them, while S/MIME would
+    /// show them to the others: encrypted mail names each certificate it can be read with,
+    /// so whoever is hidden gets a message of their own (`protection::hidden_from`). `None`
+    /// once this can go to everyone left on it. (OpenPGP hides them itself.)
+    pub(crate) fn hidden_apart(&self) -> Result<Option<(Outgoing, Outgoing)>> {
+        if !self.protection.encrypt || self.protection.scheme != crate::protection::Scheme::Smime {
+            return Ok(None);
+        }
+        let (to, cc, bcc) = self.recipients()?;
+        let shown = [to, cc].concat();
+        let sender = self.from.as_ref().map_or("", |from| from.address.as_str());
+        let hidden = crate::protection::hidden_from(&shown, &bcc, sender);
+        let Some(next) = hidden.first() else {
+            return Ok(None);
+        };
+        let rest: Vec<String> = bcc
+            .into_iter()
+            .filter(|address| !address.eq_ignore_ascii_case(next))
+            .collect();
+        if shown.is_empty() && rest.is_empty() {
+            return Ok(None);
+        }
+        let own = Outgoing {
+            to: String::new(),
+            cc: String::new(),
+            bcc: next.clone(),
+            ..self.clone()
+        };
+        let rest = Outgoing {
+            bcc: rest.join(", "),
+            ..self.clone()
+        };
+        Ok(Some((own, rest)))
     }
 
     /// Total decoded size of inline `data:image/...` pictures embedded in `html`.
@@ -2549,6 +2642,9 @@ pub struct Message {
     pub attachments: Vec<Attachment>,
     /// Where to unsubscribe (`https:` or `mailto:`), from the List-Unsubscribe header.
     pub unsubscribe: Option<String>,
+    /// Whether `unsubscribe::leave` can use that link: the list takes the user off without
+    /// a page to confirm on (List-Unsubscribe-Post, RFC 8058).
+    pub one_click: bool,
     /// The sender's bare email address, for replying.
     pub address: String,
     /// The RFC 5322 Message-ID header, for threading a reply.
@@ -2928,7 +3024,7 @@ pub trait Provider: Send + Sync {
     /// Whether `messages_page` lists messages with no request for each one (IMAP reads its
     /// index, JMAP has a page in one request), so listing every message of a mailbox costs
     /// about what its conversations do. False where each message is a request of its own
-    /// (Gmail: its metadata, 5 quota units): the mail store then lists messages only as a
+    /// (Gmail: its metadata, 20 quota units): the mail store then lists messages only as a
     /// list of them is opened, never all of All Mail's in the background. Not blocking.
     fn lists_messages_cheaply(&self) -> bool {
         true
@@ -2945,7 +3041,7 @@ pub trait Provider: Send + Sync {
     /// `message_count` of 1, the message's own labels). The default, where the provider
     /// lists only threads (`lists_messages` false), lists threads.
     /// - Gmail: `messages.list` (5 quota units) and each message's metadata in batch
-    ///   requests (5 units each).
+    ///   requests (20 units each).
     /// - IMAP: from the index, as `threads_page`, a row for each Message-ID.
     /// - JMAP: one `Email/query` (not collapsed into threads) and its messages.
     fn messages_page(
@@ -2984,7 +3080,7 @@ pub trait Provider: Send + Sync {
     /// (network):
     /// the label's newest `limit` threads, those also in the inbox (Gmail: one list
     /// request, 10 quota units, and the rows of those that changed since they were last
-    /// listed, 10 units each). A provider that can ask for both labels at once may do so.
+    /// listed, 40 units each). A provider that can ask for both labels at once may do so.
     fn inbox_threads_with(&self, label_id: &str, limit: usize) -> Result<Vec<Summary>> {
         let (threads, _) = self.threads_page(View::Label(0), Some(label_id), limit, None)?;
         Ok(threads
@@ -3034,7 +3130,8 @@ pub trait Provider: Send + Sync {
     /// rows, so a page never waits for it.
     /// - Gmail: one `has:attachment` list of the same mailbox (`gmail::Client::
     ///   attachment_flags`), then a `filename:ics` one when any has files, at most two
-    ///   pages each, and the parts of each thread on both (network, 10 quota units each).
+    ///   pages each, and the parts of each thread on both (network, 10 quota units a list,
+    ///   120 a thread).
     /// - Others: their rows already say (IMAP reads each message's parts with it).
     fn attachment_flags(
         &self,
@@ -3147,8 +3244,10 @@ pub trait Provider: Send + Sync {
         }
         Ok(SentCopy::ProviderManaged)
     }
-    /// Deletes a thread for good; given a message row's id (`message_row_id`), only that
-    /// message.
+    /// Deletes a thread's messages in Trash for good, or with none there those in Spam;
+    /// given a message row's id (`message_row_id`), only that message. The rest of the
+    /// conversation stays (a reply that came since, the user's own in Sent). `is_gone` with
+    /// none of it in either.
     fn delete_thread(&self, id: &str) -> Result<()>;
     /// Empties Trash or Spam: deletes everything in it for good, every page of it, not
     /// only what a list has shown. How many it deleted: messages where the provider deletes
@@ -3200,6 +3299,13 @@ pub trait Provider: Send + Sync {
     /// not one it is added to, so the app offers Move to rather than labels. Not blocking:
     /// what is known so far.
     fn folders_only(&self) -> bool {
+        false
+    }
+    /// Whether Done is the account's Archive folder alone (an IMAP server that keeps mail in
+    /// folders), rather than all mail outside Inbox, Sent, Drafts, Spam and Trash (Gmail,
+    /// JMAP): mail filed in another folder is then not in Done (`View::takes_on`). Not
+    /// blocking.
+    fn done_is_archive(&self) -> bool {
         false
     }
     /// The folder doing each job that Settings can give another one (`settings::Mailboxes`),
@@ -3573,6 +3679,82 @@ mod references_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_file_whose_message_is_gone_is_read_from_the_draft_saved_over() {
+        let file = |message: &str, part: &str, name: &str| Attachment {
+            message_id: message.into(),
+            attachment_id: part.into(),
+            name: name.into(),
+            mime: "text/plain".into(),
+            size: 8,
+            rfc_message_id: None,
+        };
+        let outgoing = Outgoing {
+            kept: vec![file("old", "2", "plan.txt")],
+            ..Default::default()
+        };
+        let download = |a: &Attachment| match a.message_id.as_str() {
+            "now" => Ok(format!("{}:{}", a.attachment_id, a.name).into_bytes()),
+            _ => Err(anyhow!(Answered::gone(
+                "That message is not here any more."
+            ))),
+        };
+        // The draft as saved last: another file first, then this one under another part.
+        let draft = |id: &str| {
+            assert_eq!(id, "draft");
+            Ok(Draft {
+                id: id.into(),
+                thread_id: String::new(),
+                from: None,
+                to: String::new(),
+                cc: String::new(),
+                bcc: String::new(),
+                attachments: vec![file("now", "2", "notes.txt"), file("now", "3", "plan.txt")],
+                subject: String::new(),
+                body: String::new(),
+                quoted: None,
+                html: None,
+                reply: None,
+                protection: Default::default(),
+            })
+        };
+        let files = kept_files(&outgoing, Some("draft"), download, draft).unwrap();
+        assert_eq!(files[0].bytes, b"3:plan.txt");
+        // Not saved over a draft (a forward's file), or not in it: still gone.
+        let new = kept_files(&outgoing, None, download, draft);
+        assert!(new.is_err_and(|e| is_gone(&e)));
+        let other = Outgoing {
+            kept: vec![file("old", "2", "budget.txt")],
+            ..Default::default()
+        };
+        let missing = kept_files(&other, Some("draft"), download, draft);
+        assert!(missing.is_err_and(|e| is_gone(&e)));
+        // Two alike (pictures pasted, all named the same): each its own, not the first twice.
+        let twins = Outgoing {
+            kept: vec![file("old", "2", "image.png"), file("old", "3", "image.png")],
+            ..Default::default()
+        };
+        let with_twins = |id: &str| {
+            Ok(Draft {
+                attachments: vec![file("now", "4", "image.png"), file("now", "5", "image.png")],
+                ..draft(id)?
+            })
+        };
+        let files = kept_files(&twins, Some("draft"), download, with_twins).unwrap();
+        let bytes: Vec<&[u8]> = files.iter().map(|f| f.bytes.as_slice()).collect();
+        assert_eq!(bytes, [b"4:image.png", b"5:image.png"]);
+        // The draft could not be read now: that, never that the file is gone.
+        let offline = kept_files(&outgoing, Some("draft"), download, |_| Err(Offline.into()));
+        assert!(offline.is_err_and(|e| e.is::<Offline>() && !is_gone(&e)));
+        let sent = kept_files(
+            &outgoing,
+            Some("draft"),
+            download,
+            |_| Err(DraftGone.into()),
+        );
+        assert!(sent.is_err_and(|e| is_gone(&e)));
+    }
 
     /// The Inbox (and every mailbox but Sent, Drafts and All Mail) lists by the newest
     /// message that came in, those three by the newest; a row knows both (`place`).

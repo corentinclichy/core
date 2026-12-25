@@ -1511,9 +1511,9 @@ public protocol EngineProtocol: AnyObject, Sendable {
     
     /**
      * `clear_kept_mail` for one account: its lists, threads and everything else its store
-     * holds, also its snoozes and reminders kept on this device, changes and messages
-     * waiting for the connection, its blocked senders, the addresses it learnt and its
-     * profile photo (a picture the user chose stays). The mail on the server, the sign-in
+     * holds, also its blocked senders, the addresses it learnt and its profile photo (a
+     * picture the user chose stays). The mail on the server, its snoozes and reminders,
+     * changes and messages waiting for the connection, messages to send later, the sign-in
      * and the settings stay; its mailboxes are downloaded again as they are opened. Ask
      * `storage` again after for the space freed. A signed-out account fails with
      * `SignedOut`. Disk.
@@ -1536,14 +1536,14 @@ public protocol EngineProtocol: AnyObject, Sendable {
     /**
      * Clears the mail kept on this device for every account, as the Mac's Settings ›
      * Privacy does for its account (`accounts::clear_kept_mail`): the lists, threads and
-     * everything else each account's store holds, also the snoozes and reminders kept on
-     * the device, changes and messages waiting for the connection, the blocked senders,
-     * the addresses learnt for suggestions and the profile photo; and Apple Contacts as
-     * handed over (`set_system_contacts`: hand them over again if they are still on). The
-     * mail on the server,
-     * the sign-ins, the settings and the brand logos stay; mailboxes are downloaded again
-     * as they are opened. An account whose store cannot be opened (signed out) is left
-     * out. Disk (and the Keychain for a store not opened yet).
+     * everything else each account's store holds, also the blocked senders, the addresses
+     * learnt for suggestions and the profile photo; and Apple Contacts as handed over
+     * (`set_system_contacts`: hand them over again if they are still on). The mail on the
+     * server, the snoozes and reminders kept on the device, changes and messages waiting
+     * for the connection, messages to send later, the sign-ins, the settings and the brand
+     * logos stay; mailboxes are downloaded again as they are opened. An account whose store
+     * cannot be opened (signed out) is left out. Disk (and the Keychain for a store not
+     * opened yet).
      */
     func clearKeptMail() 
     
@@ -1604,7 +1604,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func deleteSignature(signatureId: String) throws 
     
     /**
-     * Deletes a thread for good (Gmail may need `NeedsFullAccess` first). Network.
+     * Deletes for good what a thread has in Trash, or with nothing there in Spam (Gmail may
+     * need `NeedsFullAccess` first): the rest of it stays. Network.
      */
     func deleteThread(accountId: String, threadId: String) throws 
     
@@ -3496,9 +3497,9 @@ open func chosenAccountPicture(accountId: String)throws  -> Data?  {
     
     /**
      * `clear_kept_mail` for one account: its lists, threads and everything else its store
-     * holds, also its snoozes and reminders kept on this device, changes and messages
-     * waiting for the connection, its blocked senders, the addresses it learnt and its
-     * profile photo (a picture the user chose stays). The mail on the server, the sign-in
+     * holds, also its blocked senders, the addresses it learnt and its profile photo (a
+     * picture the user chose stays). The mail on the server, its snoozes and reminders,
+     * changes and messages waiting for the connection, messages to send later, the sign-in
      * and the settings stay; its mailboxes are downloaded again as they are opened. Ask
      * `storage` again after for the space freed. A signed-out account fails with
      * `SignedOut`. Disk.
@@ -3541,14 +3542,14 @@ open func clearAvatarCache()throws   {try rustCallWithError(FfiConverterTypeNimb
     /**
      * Clears the mail kept on this device for every account, as the Mac's Settings ›
      * Privacy does for its account (`accounts::clear_kept_mail`): the lists, threads and
-     * everything else each account's store holds, also the snoozes and reminders kept on
-     * the device, changes and messages waiting for the connection, the blocked senders,
-     * the addresses learnt for suggestions and the profile photo; and Apple Contacts as
-     * handed over (`set_system_contacts`: hand them over again if they are still on). The
-     * mail on the server,
-     * the sign-ins, the settings and the brand logos stay; mailboxes are downloaded again
-     * as they are opened. An account whose store cannot be opened (signed out) is left
-     * out. Disk (and the Keychain for a store not opened yet).
+     * everything else each account's store holds, also the blocked senders, the addresses
+     * learnt for suggestions and the profile photo; and Apple Contacts as handed over
+     * (`set_system_contacts`: hand them over again if they are still on). The mail on the
+     * server, the snoozes and reminders kept on the device, changes and messages waiting
+     * for the connection, messages to send later, the sign-ins, the settings and the brand
+     * logos stay; mailboxes are downloaded again as they are opened. An account whose store
+     * cannot be opened (signed out) is left out. Disk (and the Keychain for a store not
+     * opened yet).
      */
 open func clearKeptMail()  {try! rustCall() {
         uniffiCallStatus in
@@ -3673,7 +3674,8 @@ open func deleteSignature(signatureId: String)throws   {try rustCallWithError(Ff
 }
     
     /**
-     * Deletes a thread for good (Gmail may need `NeedsFullAccess` first). Network.
+     * Deletes for good what a thread has in Trash, or with nothing there in Spam (Gmail may
+     * need `NeedsFullAccess` first): the rest of it stays. Network.
      */
 open func deleteThread(accountId: String, threadId: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
         uniffiCallStatus in
@@ -21371,7 +21373,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_chosen_account_picture() != 17557) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_clear_account_mail() != 26318) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_clear_account_mail() != 61814) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_clear_account_picture() != 11674) {
@@ -21380,7 +21382,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_clear_avatar_cache() != 2087) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_clear_kept_mail() != 24597) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_clear_kept_mail() != 16697) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_count_unread_elsewhere() != 43971) {
@@ -21404,7 +21406,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_delete_signature() != 58118) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_delete_thread() != 47410) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_delete_thread() != 16871) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_discover_jmap() != 15548) {

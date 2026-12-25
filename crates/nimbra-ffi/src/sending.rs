@@ -384,7 +384,7 @@ impl Engine {
                     Some(SendReport::Unknown) => ScheduledOutcome::Unknown,
                     Some(SendReport::Gone) => ScheduledOutcome::Gone,
                     // Still on the list: tried again later.
-                    Some(SendReport::NotSaved) | None => continue,
+                    Some(SendReport::NotSaved | SendReport::Refused(_)) | None => continue,
                 };
             reports.push(ScheduledReport {
                 draft_id: item.draft_id,
