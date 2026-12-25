@@ -144,18 +144,14 @@ impl Client {
     }
 
     /// The files a draft already had, downloaded to be attached again.
-    fn kept_files(&self, outgoing: &Outgoing) -> Result<Vec<OutgoingFile>> {
-        outgoing
-            .kept
-            .iter()
-            .map(|att| {
-                Ok(OutgoingFile {
-                    name: att.name.clone(),
-                    mime: att.mime.clone(),
-                    bytes: Provider::download(self, &att.message_id, &att.attachment_id)?,
-                })
-            })
-            .collect()
+    fn kept_files(&self, over: Option<&str>, outgoing: &Outgoing) -> Result<Vec<OutgoingFile>> {
+        crate::mail::kept_files(
+            outgoing,
+            over,
+            |att| Provider::download(self, &att.message_id, &att.attachment_id),
+            // One in a shared account too (`routed`).
+            |id| Provider::draft(self, id),
+        )
     }
 
     /// The account's Drafts and Sent mailboxes.
@@ -172,7 +168,7 @@ impl Client {
     /// draft and read, and the draft it replaces (`id`) deleted in the same request, when
     /// it is still one. Blocking (network: the old draft, the upload, one request).
     pub(super) fn keep_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
-        let extra = self.kept_files(outgoing)?;
+        let extra = self.kept_files(id, outgoing)?;
         let from = self.sender(outgoing)?;
         let message_id = crate::mail::new_message_id(&from.address)?;
         let raw = outgoing.to_rfc822_from(&from, &message_id, true, &extra, &self.keys())?;
@@ -237,9 +233,9 @@ impl Client {
 
     /// Sends a message (`Provider::send_message`). Blocking (network: the upload, then
     /// one request).
-    pub(super) fn send_outgoing(&self, outgoing: &Outgoing) -> Result<()> {
+    pub(super) fn send_outgoing(&self, over: Option<&str>, outgoing: &Outgoing) -> Result<()> {
         let (to, cc, bcc) = outgoing.recipients().map_err(before_sending)?;
-        let extra = self.kept_files(outgoing).map_err(before_sending)?;
+        let extra = self.kept_files(over, outgoing).map_err(before_sending)?;
         let from = self.sender(outgoing).map_err(before_sending)?;
         let message_id = crate::mail::new_message_id(&from.address)?;
         let raw = outgoing
@@ -268,7 +264,7 @@ impl Client {
         // A draft asking for S/MIME was saved for its writer alone (`smime::seal`): it is
         // sealed for its recipients now.
         if draft.protection.any() {
-            self.send_outgoing(&Outgoing::from(&draft))?;
+            self.send_outgoing(Some(id), &Outgoing::from(&draft))?;
             if let Err(error) = self.destroy_draft(id)
                 && !crate::mail::is_gone(&error)
             {

@@ -24,6 +24,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **On IMAP servers other than Gmail, Done shows only what is in the Archive folder.** Mail filed in another folder joined it once it was read or answered, and stayed there. What joined it before is taken out at the next check. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **On IMAP accounts, searching for `has:attachment` finds the messages with files, not with pictures.** A signature's logo counted as a file, and a file sent from Apple Mail could be missed. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **A search for `has:attachment` is answered from the mail kept on the device**, by the files each message really has. It always asked the server, whose guess counted a signature's logo. Mail kept before is looked through once. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A draft opened again keeps its files.** From its second save on, a file attached before could be lost, and the message sent without it. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.129] - 2026-12-25
 

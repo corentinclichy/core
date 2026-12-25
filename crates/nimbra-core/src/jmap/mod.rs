@@ -1587,7 +1587,7 @@ impl Provider for Client {
 
     /// From the account's own, a draft kept in a shared account too, then deleted there.
     fn send_draft(&self, id: &str, outgoing: &Outgoing) -> Result<()> {
-        self.send_message(outgoing)?;
+        self.send_outgoing(Some(id), outgoing)?;
         if let Err(error) = self.delete_draft(id)
             && !crate::mail::is_gone(&error)
         {
@@ -1609,7 +1609,7 @@ impl Provider for Client {
     }
 
     fn send_message(&self, outgoing: &Outgoing) -> Result<()> {
-        self.send_outgoing(outgoing)
+        self.send_outgoing(None, outgoing)
     }
 
     fn delete_thread(&self, id: &str) -> Result<()> {

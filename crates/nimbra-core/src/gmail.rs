@@ -2795,7 +2795,7 @@ impl Client {
     }
 
     fn save_draft_as_asked(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
-        let extra = self.kept_files(outgoing)?;
+        let extra = self.kept_files(id, outgoing)?;
         let raw = outgoing.to_rfc822(true, &extra, &self.keys())?;
         let thread_id = thread_of(outgoing)?;
         let id = match id {
@@ -2828,18 +2828,13 @@ impl Client {
     }
 
     /// Downloads the attachments a draft already had, to put them back when it is saved.
-    fn kept_files(&self, outgoing: &Outgoing) -> Result<Vec<OutgoingFile>> {
-        outgoing
-            .kept
-            .iter()
-            .map(|att| {
-                Ok(OutgoingFile {
-                    name: att.name.clone(),
-                    mime: att.mime.clone(),
-                    bytes: self.download(&att.message_id, &att.attachment_id)?,
-                })
-            })
-            .collect()
+    fn kept_files(&self, over: Option<&str>, outgoing: &Outgoing) -> Result<Vec<OutgoingFile>> {
+        crate::mail::kept_files(
+            outgoing,
+            over,
+            |att| self.download(&att.message_id, &att.attachment_id),
+            |id| self.draft(id, ""),
+        )
     }
 
     /// Sends an edited draft: saves the edits over it, then asks Gmail to send that draft,
@@ -2947,7 +2942,7 @@ impl Client {
 
     /// Sends a message. Runs only when the user presses Send (or its undo window ends).
     pub fn send_message(&self, outgoing: &Outgoing) -> Result<()> {
-        let extra = self.kept_files(outgoing).map_err(before_sending)?;
+        let extra = self.kept_files(None, outgoing).map_err(before_sending)?;
         let raw = outgoing.to_rfc822(false, &extra, &self.keys())?;
         let thread_id = thread_of(outgoing)?;
         if raw.len() > 1_000_000 {

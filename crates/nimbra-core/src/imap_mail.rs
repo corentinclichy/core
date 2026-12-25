@@ -7152,21 +7152,17 @@ impl Client {
     }
 
     /// The files a draft already had, downloaded to be attached again.
-    fn kept_files(&self, outgoing: &Outgoing) -> Result<Vec<OutgoingFile>> {
-        outgoing
-            .kept
-            .iter()
-            .map(|att| {
-                Ok(OutgoingFile {
-                    name: att.name.clone(),
-                    mime: att.mime.clone(),
-                    bytes: self
-                        .kept_raw(att)
-                        .and_then(|raw| self.part(&raw, &att.attachment_id))
-                        .map_err(forwarded_gone)?,
-                })
-            })
-            .collect()
+    fn kept_files(&self, over: Option<&str>, outgoing: &Outgoing) -> Result<Vec<OutgoingFile>> {
+        crate::mail::kept_files(
+            outgoing,
+            over,
+            |att| {
+                self.kept_raw(att)
+                    .and_then(|raw| self.part(&raw, &att.attachment_id))
+            },
+            |id| self.draft(id),
+        )
+        .map_err(forwarded_gone)
     }
 
     /// Puts a message in a folder; its key there (when the server says, or it is found).
@@ -8302,7 +8298,7 @@ impl Provider for Client {
     }
 
     fn save_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
-        let extra = self.kept_files(outgoing)?;
+        let extra = self.kept_files(id, outgoing)?;
         let from = self.sender(outgoing);
         let message_id = crate::mail::new_message_id(&from.address)?;
         let raw = outgoing.to_rfc822_from(&from, &message_id, true, &extra, &self.keys())?;
@@ -8397,7 +8393,7 @@ impl Provider for Client {
     fn send_with_copy(&self, draft: Option<&str>, outgoing: &Outgoing) -> Result<SentCopy> {
         let (to, cc, bcc) = outgoing.recipients().map_err(crate::mail::before_sending)?;
         let extra = self
-            .kept_files(outgoing)
+            .kept_files(draft, outgoing)
             .map_err(crate::mail::before_sending)?;
         let from = self.sender(outgoing);
         let message_id = crate::mail::new_message_id(&from.address)?;
@@ -20674,10 +20670,10 @@ mod live {
             kept: vec![original],
             ..Default::default()
         };
-        let files = c.kept_files(&draft).unwrap();
+        let files = c.kept_files(None, &draft).unwrap();
         assert!(String::from_utf8_lossy(&files[0].bytes).contains("See attached."));
         // Known now: read where it is, nothing searched again.
-        assert!(c.kept_files(&draft).is_ok());
+        assert!(c.kept_files(None, &draft).is_ok());
 
         // One that is gone for good is still `ForwardedGone`.
         let mut gone = crate::mail::Attachment::original(&key, "Plan");
@@ -20686,7 +20682,7 @@ mod live {
             kept: vec![gone],
             ..draft
         };
-        let gone = c.kept_files(&draft);
+        let gone = c.kept_files(None, &draft);
         assert!(gone.is_err_and(|error| error.is::<crate::mail::ForwardedGone>()));
     }
 
@@ -21110,6 +21106,53 @@ mod live {
         // Gone already: nothing to do.
         c.delete_draft(&second.id).unwrap();
         assert_eq!(subjects(), ["Other"]);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_a_reopened_drafts_files_stay_through_every_save() {
+        let user = format!("keptfiles{}@example.org", std::process::id());
+        let c = client(&user);
+        let first = Outgoing {
+            to: "ana@example.com".into(),
+            subject: "Plan".into(),
+            body: "Hello".into(),
+            files: vec![OutgoingFile {
+                name: "plan.txt".into(),
+                mime: "text/plain".into(),
+                bytes: b"the plan".to_vec(),
+            }],
+            ..Default::default()
+        };
+        let saved = c.save_draft(None, &first).unwrap();
+        // Opened: its file is kept as it is in that save, which the next save takes out.
+        let opened = c.draft(&saved.id).unwrap();
+        let edit = |body: &str| Outgoing {
+            to: "ana@example.com".into(),
+            subject: "Plan".into(),
+            body: body.into(),
+            kept: opened.attachments.clone(),
+            ..Default::default()
+        };
+        let files = |id: &str| {
+            let draft = c.draft(id).unwrap();
+            let file = &draft.attachments[..];
+            assert_eq!(file.len(), 1, "the file was lost");
+            c.download(&file[0].message_id, &file[0].attachment_id)
+                .unwrap()
+        };
+        let mut id = saved.id;
+        for body in ["Hello again", "Hello a third time"] {
+            // Not read since, as after reading other mail for a while.
+            c.raw.lock().unwrap().clear();
+            id = c.save_draft(Some(&id), &edit(body)).unwrap().id;
+            c.raw.lock().unwrap().clear();
+            assert_eq!(files(&id), b"the plan");
+        }
+        // And sent with it.
+        c.raw.lock().unwrap().clear();
+        let sent = c.kept_files(Some(&id), &edit("Sent")).unwrap();
+        assert_eq!(sent[0].bytes, b"the plan");
     }
 
     /// The same mail twice in the inbox (imported again, or delivered twice), on a server
