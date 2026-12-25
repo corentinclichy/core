@@ -1586,7 +1586,15 @@ impl Provider for Client {
     }
 
     /// From the account's own, a draft kept in a shared account too, then deleted there.
+    /// Fails with `DraftGone`, sending nothing, when it is no longer a draft (sent or
+    /// discarded elsewhere): sent as a new message, it could go twice (as Gmail's).
     fn send_draft(&self, id: &str, outgoing: &Outgoing) -> Result<()> {
+        if !self
+            .routed(id, Client::still_draft)
+            .map_err(crate::mail::before_sending)?
+        {
+            return Err(crate::mail::before_sending(crate::mail::DraftGone.into()));
+        }
         self.send_outgoing(Some(id), outgoing)?;
         if let Err(error) = self.delete_draft(id)
             && !crate::mail::is_gone(&error)

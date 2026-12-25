@@ -1825,6 +1825,39 @@ fn a_saved_draft_is_sent_as_saved_without_its_bcc() {
 }
 
 #[test]
+fn a_draft_sent_or_discarded_elsewhere_is_draft_gone_and_never_sent() {
+    let fake = Fake::start();
+    let client = fake.client();
+    let message = outgoing("ana@x.test", "Once");
+    let sent_elsewhere = client.save_draft(None, &message).unwrap();
+    let discarded = client.save_draft(None, &message).unwrap();
+    {
+        // Sent from another device: the same message, filed in Sent, no longer a draft.
+        let mut model = fake.model();
+        let (drafts, sent) = (model.role("drafts"), model.role("sent"));
+        let mail = model.emails.get_mut(&sent_elsewhere.id).unwrap();
+        mail.mailboxes.remove(&drafts);
+        mail.mailboxes.insert(sent);
+        mail.keywords.remove("$draft");
+        model.emails.remove(&discarded.id);
+    }
+    for id in [&sent_elsewhere.id, &discarded.id] {
+        let error = client.send_draft(id, &message).unwrap_err();
+        assert!(error.is::<DraftGone>(), "{error:#}");
+        assert_eq!(
+            crate::outbox::failed(&error),
+            crate::outbox::Failed::Refused
+        );
+        let error = client.send_saved_draft(id).unwrap_err();
+        assert!(crate::mail::is_gone(&error), "{error:#}");
+        assert!(!error.is::<MayHaveArrived>());
+    }
+    assert!(fake.model().submissions.is_empty());
+    // The message sent elsewhere is left where it is.
+    assert!(fake.model().emails.contains_key(&sent_elsewhere.id));
+}
+
+#[test]
 fn a_saved_draft_asking_for_smime_is_sealed_for_its_recipients_when_sent() {
     use crate::smime::{Encryption, Protection, Verdict};
     crate::smime::tests::imported("a1", super::fake::ME);

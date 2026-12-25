@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use super::write::refusal;
 use super::{Batch, Client, Email, back, checked, emails_in, gone};
 use crate::mail::{
-    MayHaveArrived, Outgoing, OutgoingFile, Person, Provider, SavedDraft, before_sending,
+    DraftGone, MayHaveArrived, Outgoing, OutgoingFile, Person, Provider, SavedDraft, before_sending,
 };
 use crate::settings::{Alias, AliasSource};
 
@@ -258,8 +258,9 @@ impl Client {
             .map_err(before_sending)?
             .pop()
             .ok_or_else(|| before_sending(gone("draft")))?;
+        // No longer a draft: sent elsewhere (filed in Sent), so never sent again.
         if !self.is_draft(&email).map_err(before_sending)? {
-            return Err(before_sending(anyhow!("unexpected draft id")));
+            return Err(before_sending(DraftGone.into()));
         }
         let raw = self.raw(&email.id).map_err(before_sending)?;
         let draft = crate::mime::draft(&raw, id, id, "", &self.keys())
