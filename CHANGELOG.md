@@ -26,6 +26,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **A search for `has:attachment` is answered from the mail kept on the device**, by the files each message really has. It always asked the server, whose guess counted a signature's logo. Mail kept before is looked through once. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **A draft opened again keeps its files.** From its second save on, a file attached before could be lost, and the message sent without it. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **On IMAP accounts, a draft no longer shows twice** after the connection dropped while it was saved or discarded. The copy left behind is taken out at the next save. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On JMAP accounts, a draft is not lost when the server refuses to save it**, as when the mailbox is full. The saved one was deleted all the same. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.129] - 2026-12-25
 

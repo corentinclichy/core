@@ -85,6 +85,9 @@ pub(crate) struct Model {
     pub(crate) max_set: u64,
     /// Messages whose updates `Email/set` refuses, with the refusal's type.
     pub(crate) refuse_update: BTreeMap<String, String>,
+    /// The next `Email/import` refuses its emails with this type, as a server over its
+    /// quota does (`overQuota`).
+    pub(crate) refuse_import: Option<&'static str>,
     pub(crate) max_mailboxes: Option<u64>,
     /// Every API request's method calls.
     pub(crate) requests: Vec<Value>,
@@ -1384,7 +1387,12 @@ fn method(
         }
         "Email/import" => {
             let mut out = json!({ "accountId": account, "created": {}, "notCreated": {} });
+            let refused = model.refuse_import.take();
             for (creation, spec) in args["emails"].as_object().cloned().unwrap_or_default() {
+                if let Some(kind) = refused {
+                    out["notCreated"][&creation] = json!({ "type": kind });
+                    continue;
+                }
                 let blob = spec["blobId"].as_str().unwrap_or_default().to_string();
                 if !model.blobs.contains_key(&blob) {
                     out["notCreated"][&creation] = json!({ "type": "blobNotFound" });

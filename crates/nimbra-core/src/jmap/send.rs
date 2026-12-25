@@ -165,8 +165,8 @@ impl Client {
     }
 
     /// Saves a draft (`Provider::save_draft`): the message uploaded and put in Drafts, as a
-    /// draft and read, and the draft it replaces (`id`) deleted in the same request, when
-    /// it is still one. Blocking (network: the old draft, the upload, one request).
+    /// draft and read, then the draft it replaces (`id`) deleted, when it is still one.
+    /// Blocking (network: the old draft, the upload, one request, one more to delete).
     pub(super) fn keep_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
         let extra = self.kept_files(id, outgoing)?;
         let from = self.sender(outgoing)?;
@@ -191,12 +191,6 @@ impl Client {
                 "blobId": blob, "mailboxIds": { drafts: true },
                 "keywords": { "$draft": true, "$seen": true } } } }),
         );
-        if let Some(old) = &old {
-            batch.add(
-                "Email/set",
-                json!({ "accountId": account, "destroy": [old] }),
-            );
-        }
         self.wrote();
         let answers = self.call(&batch)?;
         let answer = answers.of(&imported, "Email/import")?;
@@ -220,6 +214,16 @@ impl Client {
                 .to_string(),
             ..Email::default()
         };
+        // Deleted only once the new one is saved: in the same request, a save the server
+        // refused (over its quota, say) took the draft's only copy with it. A deletion that
+        // fails leaves it in Drafts beside the new one, which is saved all the same (as
+        // IMAP's `save_draft`).
+        if let Some(old) = old
+            && let Err(error) = self.destroy(&[old])
+            && !crate::mail::is_gone(&error)
+        {
+            eprintln!("nimbra: a saved-over draft was left in Drafts");
+        }
         // The old draft stays in the index until the feed names it gone, so its thread
         // (a thread of its own: every save has a Message-ID of its own) is said to change.
         self.learn(std::slice::from_ref(&email));

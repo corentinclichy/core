@@ -1621,10 +1621,14 @@ fn a_draft_is_saved_in_drafts_and_a_new_save_replaces_it() {
         .unwrap();
     assert_eq!(model_drafts().len(), 1);
     assert_eq!(model_drafts()[0].0, second.id);
-    // The new one imported and the old one gone in the same request.
-    let last = fake.requests().pop().unwrap();
-    assert_eq!(names(&last), ["Email/import", "Email/set"]);
-    assert_eq!(last[1][1]["destroy"], json!([first.id]));
+    // The new one imported, then the old one gone.
+    let requests = fake.requests();
+    let [.., import, destroy] = requests.as_slice() else {
+        panic!("{requests:?}");
+    };
+    assert_eq!(names(import), ["Email/import"]);
+    assert_eq!(names(destroy), ["Email/set"]);
+    assert_eq!(destroy[0][1]["destroy"], json!([first.id]));
     let draft = client.draft(&second.id).unwrap();
     assert_eq!(draft.subject, "Plan B");
     assert_eq!(draft.to, "ana@x.test");
@@ -1635,6 +1639,46 @@ fn a_draft_is_saved_in_drafts_and_a_new_save_replaces_it() {
     assert!(client.draft(&first.id).err().unwrap().is::<DraftGone>());
     client.delete_draft(&second.id).unwrap();
     assert!(model_drafts().is_empty());
+}
+
+#[test]
+fn a_save_the_server_refuses_keeps_the_draft_it_was_over() {
+    let fake = Fake::start();
+    let client = fake.client();
+    let first = client
+        .save_draft(None, &outgoing("ana@x.test", "Plan"))
+        .unwrap();
+    fake.model().refuse_import = Some("overQuota");
+    assert!(
+        client
+            .save_draft(Some(&first.id), &outgoing("ana@x.test", "Plan B"))
+            .is_err()
+    );
+    // Not saved: the draft it was over is still the server's only copy.
+    assert_eq!(client.draft(&first.id).unwrap().subject, "Plan");
+    let second = client
+        .save_draft(Some(&first.id), &outgoing("ana@x.test", "Plan C"))
+        .unwrap();
+    assert_eq!(client.draft(&second.id).unwrap().subject, "Plan C");
+    assert!(client.draft(&first.id).err().unwrap().is::<DraftGone>());
+}
+
+#[test]
+fn a_save_whose_old_draft_could_not_be_deleted_is_still_saved() {
+    let fake = Fake::start();
+    let client = fake.client();
+    let first = client
+        .save_draft(None, &outgoing("ana@x.test", "Plan"))
+        .unwrap();
+    // The old draft read, the new one imported, then the server fails the deletion.
+    fake.model().after_request = Some(|model| {
+        model.after_request = Some(|model| model.trouble = Some(Trouble::Status(503)));
+    });
+    let second = client
+        .save_draft(Some(&first.id), &outgoing("ana@x.test", "Plan B"))
+        .unwrap();
+    assert_eq!(client.draft(&second.id).unwrap().subject, "Plan B");
+    assert_eq!(client.draft(&first.id).unwrap().subject, "Plan");
 }
 
 #[test]
