@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.128] - 2026-12-25
+
 ### Added
 
 - `MailStore::search_after`: the next page of a search of the kept mail, after the last thread of the page before. Thanks, [kwinchester531](https://github.com/kwinchester531).
