@@ -394,7 +394,7 @@ impl Zoho {
         let mut data = Self::named(event, times)?;
         let mut rule = None;
         if times == Times::All {
-            data["recurrence_edittype"] = json!("all");
+            // Named in no way, it is all of them: Zoho documents `all` for that, and refuses it.
             if let Some(shift) = &shift {
                 (wanted.start, wanted.end) = shift.times(whole.start)?;
                 let was = Rule::parse(&text(&item["rrule"]))?;
