@@ -567,10 +567,7 @@ impl Microsoft {
         let mut wanted = series::for_whole(event, draft, &whole.event);
         if is_all {
             let changes = Changes::between(&whole.event, &wanted, &whole.event)?;
-            // The notes of an online meeting hold what makes it one.
-            if changes.notes.is_some() && whole.item["isOnlineMeeting"] == true {
-                return Err(NotAllowed.into());
-            }
+            self.can_write(&changes, &whole.item, &whole.event)?;
             let mut body = changed(&changes, &whole.item);
             if let Some(shift) = &shift {
                 let to = shift.times(whole.event.start)?;
@@ -669,6 +666,7 @@ impl Microsoft {
             }
         }
         let changes = Changes::between(&whole.event, wanted, &whole.event)?;
+        self.can_write(&changes, &whole.item, &whole.event)?;
         if changes.place.is_some()
             && let Some(body) = body.as_object_mut()
         {
@@ -1335,10 +1333,7 @@ impl Provider for Microsoft {
             if changes.concern_guests() {
                 names_guests(&now)?;
             }
-            // The notes of an online meeting hold what makes it one.
-            if changes.notes.is_some() && now["isOnlineMeeting"] == true {
-                return Err(NotAllowed.into());
-            }
+            self.can_write(&changes, &now, &known)?;
             let mut headers = READ.to_vec();
             headers.extend(version(&now));
             let answer = self.0.ask(
@@ -1431,6 +1426,16 @@ impl Provider for Microsoft {
             }
             told => told.map(drop),
         }
+    }
+
+    fn notes_are_text(&self, event: &Event) -> Result<bool> {
+        let id = Times::This.id_of(event)?;
+        let now = self.ask_for(id)?;
+        let known = self.there(&event.calendar, &now)?;
+        Ok(known.notes.trim() == event.notes.trim()
+            && now["isOnlineMeeting"] != true
+            && known.notes.chars().count() < MOST_NOTES
+            && self.is_text(&path(id), &known.notes)?)
     }
 
     fn ways(&self, event: &Event) -> Result<super::moving::Ways> {
@@ -1892,6 +1897,53 @@ mod tests {
             assert_eq!(sent.len(), asked);
             let version = Some("W/\"7\"");
             assert!(sent.iter().all(|asked| asked.header("if-match") == version));
+        }
+    }
+
+    #[test]
+    fn notes_of_plain_lines_are_written_over_and_formatted_ones_are_not() {
+        for (html, is_text) in [
+            (
+                "<html><body><div>Numbers<br>first</div></body></html>",
+                true,
+            ),
+            (
+                "<html><head><!-- converted from text --></head><body><font size=\"2\"><span \
+                 style=\"font-size:11pt\"><div>Numbers<br>first</div></span></font></body></html>",
+                true,
+            ),
+            (
+                "<html><head><!-- converted from text --></head><body><b>Numbers</b><br>first\
+                 </body></html>",
+                false,
+            ),
+            (
+                "<html><body><ul><li>Numbers</li></ul>first</body></html>",
+                false,
+            ),
+        ] {
+            let server = Server::start(&["graph.microsoft.com"]);
+            server.handle(move |asked| {
+                let mut prefer = asked.header("prefer").into_iter();
+                let mut item = invited();
+                if prefer.any(|prefer| prefer.contains("\"html\"")) {
+                    item["body"] = json!({"contentType": "html", "content": html});
+                }
+                Some(Reply::json(200, &item))
+            });
+            let event = microsoft().read("cal", &invited()).unwrap();
+            let is = microsoft().notes_are_text(&event).unwrap();
+            assert_eq!(is, is_text, "{html}");
+            let mut draft = Draft::of(&event);
+            draft.notes = "Mine\nin lines".into();
+            let written = microsoft().update(&event, &draft, Times::This);
+            assert_eq!(written.is_ok(), is_text, "{html}");
+            let sent = sent(&server);
+            assert_eq!(sent.len(), usize::from(is_text), "{html}");
+            if is_text {
+                let body = json!({"contentType": "text", "content": "Mine\nin lines"});
+                assert_eq!(sent[0].json()["body"], body);
+            }
         }
     }
 

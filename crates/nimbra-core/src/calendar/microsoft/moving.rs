@@ -29,20 +29,37 @@ impl Microsoft {
         if let Some(lost) = lost(&now, &known) {
             return Ok(Ways::none(lost));
         }
-        // Read as text, its notes do not say what else is in them.
-        let html = [("Prefer", "outlook.body-content-type=\"html\"")];
-        let whole = self
-            .0
-            .ask("GET", &path, &[("$select", "body")], &html, None)?;
-        let body = &whole["body"];
-        let is_text = body["contentType"] == "text"
-            || body["content"]
-                .as_str()
-                .is_some_and(|html| is_only_text(html, !known.notes.is_empty()));
+        let is_text = self.is_text(&path, &known.notes)?;
         Ok(Ways {
             moved: Some(Stays::Details),
             copied: (!is_text).then_some(Stays::Notes),
         })
+    }
+
+    /// Whether the notes of the event at `path` are no more than `read`: asked for as text,
+    /// they do not say what else is in them.
+    pub(super) fn is_text(&self, path: &str, read: &str) -> Result<bool> {
+        let html = [("Prefer", "outlook.body-content-type=\"html\"")];
+        let whole = self
+            .0
+            .ask("GET", path, &[("$select", "body")], &html, None)?;
+        let body = &whole["body"];
+        Ok(body["contentType"] == "text"
+            || body["content"]
+                .as_str()
+                .is_some_and(|html| is_only_text(html, !read.is_empty())))
+    }
+
+    /// `NotAllowed` when notes would be written over that are more than their text, or that
+    /// hold what makes `item` an online meeting.
+    pub(super) fn can_write(&self, changes: &Changes, item: &Value, known: &Event) -> Result<()> {
+        let is_met = item["isOnlineMeeting"] == true;
+        match changes.notes.is_none()
+            || (!is_met && self.is_text(&path(&known.id), &known.notes)?)
+        {
+            true => Ok(()),
+            false => Err(NotAllowed.into()),
+        }
     }
 
     pub(super) fn copied(&self, event: &Event, calendar: &str, draft: &Draft) -> Result<Event> {

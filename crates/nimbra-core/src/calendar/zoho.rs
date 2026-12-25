@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 
 use super::api::{Api, is_no, segment, text};
 use super::busy::{Seen, Span};
-use super::google::plain;
+use super::google::{is_plain, plain};
+use super::moving::is_only_text;
 use super::remind::Way;
 use super::repeat::from_its_first;
 use super::search::{Asked, Found, Scanned};
@@ -370,6 +371,15 @@ fn is_deleted(item: &Value) -> bool {
     item["estatus"] == "deleted" || item["estatus"] == "CANCELLED"
 }
 
+/// Whether the notes of an event asked for alone are no more than the text read of them.
+fn has_plain_notes(item: &Value) -> bool {
+    let notes = text(&item["description"]);
+    is_plain(&notes)
+        && item["richtext_description"]
+            .as_str()
+            .is_none_or(|html| is_only_text(html, !plain(&notes).is_empty()))
+}
+
 /// Those of the groups invited, `{"<group>": [guests]}`.
 fn in_groups(item: &Value) -> impl Iterator<Item = &Value> {
     item["group_attendees"]
@@ -530,6 +540,9 @@ impl Zoho {
             return Err(NotAllowed.into());
         }
         let item = self.series(event)?;
+        if changes.notes.is_some() && !(has_plain_notes(&now) && has_plain_notes(&item)) {
+            return Err(NotAllowed.into());
+        }
         let unreadable = || anyhow!("Zoho's answer was not readable");
         let whole = self.read(&event.calendar, &item).ok_or_else(unreadable)?;
         series::same_guests(&known, &whole)?;
@@ -1142,6 +1155,9 @@ impl Provider for Zoho {
                 true => self.alone(event, event.original)?,
                 false => Value::Null,
             };
+            if changes.notes.is_some() && !(has_plain_notes(&now) && has_plain_notes(&alone)) {
+                return Err(NotAllowed.into());
+            }
             let (everyone, others) = match changes.concern_guests() {
                 true => self.everyone(event, &known, draft, &changes, &alone)?,
                 false => Default::default(),
@@ -1201,6 +1217,14 @@ impl Provider for Zoho {
 
     fn answer(&self, _: &Event, _: Answer, _: Times) -> Result<()> {
         Err(NotAllowed.into())
+    }
+
+    fn notes_are_text(&self, event: &Event) -> Result<bool> {
+        let (known, now) = self.now(event, None)?;
+        let alone = self.alone(event, event.original)?;
+        Ok(known.notes.trim() == event.notes.trim()
+            && has_plain_notes(&now)
+            && has_plain_notes(&alone))
     }
 
     fn ways(&self, event: &Event) -> Result<super::moving::Ways> {
@@ -1873,6 +1897,38 @@ mod tests {
         let changed = zoho().update(&event, &draft, Times::This).unwrap();
         assert_eq!(changed.start, draft.start);
         assert_eq!(sent(&server).len(), 1, "the guests hear of it once");
+    }
+
+    #[test]
+    fn notes_of_plain_lines_are_written_over_and_formatted_ones_are_not() {
+        for (kept, rich, is_text) in [
+            ("One\nTwo", Value::Null, true),
+            ("One\nTwo", json!("<div>One<br>Two</div>"), true),
+            (
+                "One\nTwo",
+                json!("<ul><li>One</li><li>Two</li></ul>"),
+                false,
+            ),
+            ("<b>One</b>", Value::Null, false),
+        ] {
+            let server = Server::start(&["calendar.zoho.com"]);
+            let mut item = repeating();
+            item["description"] = json!(kept);
+            let event = zoho().read("c", &item).unwrap();
+            item["richtext_description"] = rich;
+            let asked = item.clone();
+            server.handle(move |_| Some(Reply::json(200, &json!({"events": [asked]}))));
+            assert_eq!(zoho().notes_are_text(&event).unwrap(), is_text, "{item}");
+            let mut draft = Draft::of(&event);
+            draft.notes = "Mine\nin lines".into();
+            let written = zoho().update(&event, &draft, Times::This);
+            assert_eq!(written.is_ok(), is_text, "{item}");
+            let sent = sent(&server);
+            assert_eq!(sent.len(), usize::from(is_text), "{item}");
+            if is_text {
+                assert_eq!(sent[0].1["description"], "Mine\nin lines");
+            }
+        }
     }
 
     #[test]

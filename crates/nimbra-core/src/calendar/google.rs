@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::api::{Api, MAX_PAGES, segment, text};
 use super::busy::{Seen, by_groups};
+use super::moving::is_only_text;
 use super::remind::Way;
 use super::repeat::from_its_first;
 use super::search::{Asked, Found, MOST_SERIES};
@@ -162,6 +163,9 @@ impl Google {
             body["location"] = json!(place);
         }
         if let Some(notes) = changes.notes {
+            if !is_plain(&text(&now["description"])) {
+                return Err(NotAllowed.into());
+            }
             body["description"] = json!(notes);
         }
         if let Some(reminder) = changes.reminder {
@@ -1103,6 +1107,13 @@ impl Provider for Google {
         }
     }
 
+    fn notes_are_text(&self, event: &Event) -> Result<bool> {
+        let id = Times::This.id_of(event)?;
+        let now = self.0.get(&Self::event_path(&event.calendar, id), &[])?;
+        let known = self.again(event, &now)?;
+        Ok(known.notes.trim() == event.notes.trim() && is_plain(&text(&now["description"])))
+    }
+
     fn ways(&self, event: &Event) -> Result<super::moving::Ways> {
         self.ways_of(event)
     }
@@ -1298,6 +1309,30 @@ pub(super) fn plain(notes: &str) -> String {
         text.push('\n');
     }
     text.trim().to_string()
+}
+
+/// Whether notes that may be HTML are no more than what `plain` reads of them, and would be
+/// read as text again once written so.
+pub(super) fn is_plain(notes: &str) -> bool {
+    let read = plain(notes);
+    if read.chars().count() >= MOST_NOTES {
+        return false;
+    }
+    if !is_html(notes) {
+        return true;
+    }
+    // A line that ends inside the text, and not between two tags, is not read as one.
+    let mut before = "";
+    let mut lines = notes.split('\n').map(str::trim).filter(|l| !l.is_empty());
+    let has_lost_line = lines.any(|line| {
+        let is_lost = !before.is_empty() && !before.ends_with('>') && !line.starts_with('<');
+        before = line;
+        is_lost
+    });
+    notes.len() <= MOST_HTML
+        && !has_lost_line
+        && !is_html(&read)
+        && is_only_text(notes, !read.is_empty())
 }
 
 /// Ends a link in `text`: its address goes after it, unless it is what the link says.
@@ -1861,6 +1896,47 @@ mod tests {
             assert!(google().update(&event, &moved, Times::This).is_err());
             assert!(google().delete(&event, Times::This).is_err());
             assert_eq!(sent(&server).len(), before);
+        }
+    }
+
+    #[test]
+    fn notes_of_plain_lines_are_written_over_and_formatted_ones_are_not() {
+        for (kept, is_text) in [
+            ("One\nTwo\n", true),
+            ("5 < 6 & more", true),
+            ("One<br>Two<br><br>Three &amp; four", true),
+            ("<p>One</p>\n<p>Two</p>", true),
+            ("", true),
+            ("<p>Bring <b>notes</b></p>", false),
+            ("<ul><li>One</li></ul>", false),
+            (
+                "One<br><a href=\"https://example.com/a\">the agenda</a>",
+                false,
+            ),
+            ("One\nTwo<br>Three", false),
+            // Written as text, it would become a tag.
+            ("One<br>&lt;b&gt;Two&lt;/b&gt;", false),
+        ] {
+            let server = Server::start(&["www.googleapis.com"]);
+            let mut item = invited();
+            item["description"] = json!(kept);
+            let event = google().read("ana@example.com", &item).unwrap();
+            server.handle(move |_| Some(Reply::json(200, &item)));
+            assert_eq!(google().notes_are_text(&event).unwrap(), is_text, "{kept}");
+            let mut draft = Draft::of(&event);
+            draft.title = "Another title".into();
+            google().update(&event, &draft, Times::This).unwrap();
+            assert!(sent(&server)[0].json()["description"].is_null(), "{kept}");
+            draft.notes = "Mine\n\nin lines".into();
+            let written = google().update(&event, &draft, Times::This);
+            assert_eq!(written.is_ok(), is_text, "{kept}");
+            let sent = sent(&server);
+            assert_eq!(sent.len(), 1 + usize::from(is_text), "{kept}");
+            if is_text {
+                assert_eq!(sent[1].json()["description"], "Mine\n\nin lines");
+            } else {
+                assert!(written.unwrap_err().is::<NotAllowed>(), "{kept}");
+            }
         }
     }
 
