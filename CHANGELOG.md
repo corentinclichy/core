@@ -18,6 +18,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - `calendar::moving` puts an event on another calendar: `Provider::move_to` where Google or Zoho moves it, else `Provider::copy`, then a delete once the copy is certain. `Provider::ways` says what stands in the way, such as guests or attachments, and `moving::Halfway` what was only done in part. Thanks, [corentinclichy](https://github.com/corentinclichy).
 - `calendar::Provider` makes a calendar in an account and deletes one that is the user's (`create_calendar`, `delete_calendar`), never the account's own; `Calendar::deletable` says which. A new sign-in asks Google and Zoho for it, and one from before goes on working: `SignInAgain` says when it does not cover this. Thanks, [corentinclichy](https://github.com/corentinclichy).
 - `calendar::Event::color` is the colour an event has of its own, and `Draft::color` gives it one or takes it away: for one time of a repeating event or for all of them, and nobody is told. Only Google keeps it (`calendar::colors::kept_by`), as one of its eleven (`calendar::colors::COLORS`). Thanks, [corentinclichy](https://github.com/corentinclichy).
+- `calendar::clocks`: the time zones of the world's big places by their city, and what their clocks say at a moment, for a second column of hours. Thanks, [corentinclichy](https://github.com/corentinclichy).
 
 ## [0.1.130] - 2026-12-25
 

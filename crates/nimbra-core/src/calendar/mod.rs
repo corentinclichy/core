@@ -9,6 +9,7 @@
 //! - `series`: changing a repeating event as a whole, or from one of its times on.
 //! - `moving`: an event put on another calendar.
 //! - `planning`: which events overlap, and when everyone asked about is free.
+//! - `clocks`: the time zones a second column of hours can follow.
 //! - `repeat`: how a new event comes back, and on which days.
 //!
 //! Invitations go out from the provider: an event saved with guests is sent to them by it,
@@ -16,6 +17,7 @@
 //! so the app calls it from a background thread.
 
 mod api;
+pub mod clocks;
 pub mod colors;
 mod google;
 pub mod kept;
