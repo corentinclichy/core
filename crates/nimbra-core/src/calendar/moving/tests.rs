@@ -30,6 +30,9 @@ fn event() -> Event {
         answer: None,
         free: false,
         private: false,
+        marked_private: false,
+        can_set_free: true,
+        can_set_private: true,
         reminder: Some(10),
         color: None,
     }
@@ -193,7 +196,7 @@ fn nothing_is_deleted_without_a_copy_that_is_certain() {
 
 #[test]
 fn a_copy_that_lacks_something_leaves_the_event_where_it_was() {
-    let cuts: [fn(&mut Event) -> Result<()>; 5] = [
+    let cuts: [fn(&mut Event) -> Result<()>; 6] = [
         |copy| {
             copy.notes.truncate(5);
             Ok(())
@@ -208,6 +211,10 @@ fn a_copy_that_lacks_something_leaves_the_event_where_it_was() {
         },
         |copy| {
             copy.free = true;
+            Ok(())
+        },
+        |copy| {
+            copy.marked_private = true;
             Ok(())
         },
         |copy| {
@@ -368,6 +375,7 @@ fn each_provider_moves_what_it_documents_and_the_rest_is_copied() {
         reminds: Default::default(),
         own_reminders: false,
         deletable: false,
+        keeps_private: true,
     };
     let (mine, shared, other) = (
         calendar("a", true),
@@ -394,6 +402,31 @@ fn each_provider_moves_what_it_documents_and_the_rest_is_copied() {
     assert_eq!(stays(Zoho, &meeting), Some(Stays::Repeats));
     meeting.guests.push(Default::default());
     assert_eq!(stays(Google, &meeting), Some(Stays::Guests));
+}
+
+#[test]
+fn a_private_event_only_goes_where_it_stays_private() {
+    let to = |keeps_private| Calendar {
+        id: "c".into(),
+        account: "a".into(),
+        name: String::new(),
+        color: None,
+        writable: true,
+        primary: false,
+        shown: true,
+        video: false,
+        own: false,
+        answers: false,
+        reminds: Default::default(),
+        own_reminders: false,
+        deletable: false,
+        keeps_private,
+    };
+    let mut event = event();
+    assert_eq!(left_out(&event, &to(false)), None);
+    event.marked_private = true;
+    assert_eq!(left_out(&event, &to(true)), None);
+    assert_eq!(left_out(&event, &to(false)), Some(Stays::Details));
 }
 
 #[test]

@@ -430,6 +430,49 @@ fn a_color_for_all_of_a_series_at_google_tells_nobody() {
     assert_eq!(asked[0].json(), json!({"colorId": "2"}));
 }
 
+/// `event` without its guest, available and private.
+fn free_and_private(event: &Event) -> Draft {
+    Draft {
+        free: true,
+        marked_private: true,
+        agreed: usize::MAX,
+        ..Draft::of(event)
+    }
+}
+
+#[test]
+fn a_whole_series_is_made_available_and_private_without_telling_anyone() {
+    let there = AtGoogle::new("FREQ=WEEKLY;BYDAY=TU");
+    let server = there.serve();
+    let event = there.event();
+    let draft = free_and_private(&event);
+    let made = google().update(&event, &draft, Times::All).unwrap();
+    assert!(made.free && made.marked_private);
+    let asked = asked_to_change(&server);
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].path.starts_with(&format!("{EVENTS}/s1?")));
+    assert!(asked[0].path.contains("sendUpdates=none"));
+    let body = json!({"transparency": "transparent", "visibility": "private"});
+    assert_eq!(asked[0].json(), body);
+
+    let (server, event) = at_microsoft(no_end(), &[]);
+    let draft = free_and_private(&event);
+    let made = microsoft().update(&event, &draft, Times::All).unwrap();
+    assert!(made.free && made.marked_private);
+    let asked = asked_to_change(&server);
+    assert!(asked.len() == 1 && asked[0].path.ends_with("/events/s1"));
+    let body = json!({"showAs": "free", "sensitivity": "private"});
+    assert_eq!(asked[0].json(), body);
+
+    let (server, event) = at_zoho(&[]);
+    let draft = free_and_private(&event);
+    let made = zoho().update(&event, &draft, Times::All).unwrap();
+    assert!(made.free && made.marked_private);
+    let body = json!({"uid": "s1@zoho.com", "etag": 7, "notify_attendee": 0,
+        "transparency": 1, "isprivate": true});
+    assert_eq!(eventdata(&asked_to_change(&server)[0]), body);
+}
+
 #[test]
 fn all_of_a_series_at_google_moves_from_its_first_time_with_its_rule() {
     let there = AtGoogle::new("FREQ=WEEKLY;BYDAY=TU");
@@ -1021,6 +1064,27 @@ fn only_what_a_provider_can_do_is_offered() {
     for service in [Service::Microsoft, Service::Zoho] {
         assert_eq!(choices(service, &alone, Some(&color)), [This, All]);
     }
+    // Whether it leaves the user available is theirs too, and any provider keeps it.
+    let of = |event: &Event, free: bool, marked_private: bool| Draft {
+        free,
+        marked_private,
+        ..Draft::of(event)
+    };
+    for service in [Service::Google, Service::Microsoft, Service::Zoho] {
+        let free = of(&alone, true, false);
+        assert_eq!(choices(service, &alone, Some(&free)), every);
+        let free = of(&event, true, false);
+        assert_eq!(choices(service, &event, Some(&free)), [This, All]);
+    }
+    // Google makes a series private whole.
+    let (own, met) = (of(&alone, false, true), of(&event, false, true));
+    assert_eq!(
+        choices(Service::Google, &alone, Some(&own)),
+        [Following, All]
+    );
+    assert_eq!(choices(Service::Google, &event, Some(&met)), [All]);
+    assert_eq!(choices(Service::Microsoft, &alone, Some(&own)), every);
+    assert_eq!(choices(Service::Zoho, &event, Some(&met)), [This, All]);
     let mut once = event;
     once.series = None;
     assert_eq!(choices(Service::Google, &once, None), [This]);

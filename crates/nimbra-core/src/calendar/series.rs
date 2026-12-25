@@ -87,6 +87,8 @@ pub fn choices(service: Service, event: &Event, draft: Option<&Draft>) -> &'stat
     const EVERY: &[Times] = &[Times::This, Times::Following, Times::All];
     const NOT_FOLLOWING: &[Times] = &[Times::This, Times::All];
     const ONE: &[Times] = &[Times::This];
+    const NOT_THIS: &[Times] = &[Times::Following, Times::All];
+    const ALL: &[Times] = &[Times::All];
     if event.series.is_none() {
         return ONE;
     }
@@ -106,24 +108,30 @@ pub fn choices(service: Service, event: &Event, draft: Option<&Draft>) -> &'stat
         ["teams.microsoft.com", "teams.live.com"].contains(&host)
     });
     let is_other_day = event.start.moment().date_naive() != draft.start.moment().date_naive();
-    let is_all_but = |reminder, color| {
-        Draft {
-            reminder,
-            color,
-            ..draft.clone()
-        } == (Draft {
+    let is_unchanged = |rest: Draft| {
+        rest == Draft {
             key: draft.key.clone(),
             repeat: draft.repeat.clone(),
             video: draft.video,
             agreed: draft.agreed,
             ..Draft::of(event)
-        })
+        }
     };
+    let is_all_theirs = is_unchanged(Draft {
+        reminder: event.reminder,
+        color: event.color,
+        free: event.free,
+        marked_private: event.marked_private,
+        ..draft.clone()
+    });
+    let is_all_but_color = is_unchanged(Draft {
+        color: event.color,
+        ..draft.clone()
+    });
     // It would write to everyone of what only the user sees, or cut the series in two for a
     // colour its provider does not even keep.
-    let is_own_change = is_all_but(event.reminder, event.color)
-        && (!event.guests.is_empty()
-            || !colors::kept_by(service) && is_all_but(draft.reminder, event.color));
+    let is_own_change = is_all_theirs
+        && (!event.guests.is_empty() || !colors::kept_by(service) && is_all_but_color);
     let can_follow = event.original.is_some()
         && !is_own_change
         && match service {
@@ -132,7 +140,14 @@ pub fn choices(service: Service, event: &Event, draft: Option<&Draft>) -> &'stat
             // It does the split itself, and does not say what becomes of the rule's day.
             Service::Zoho => !is_other_day,
         };
-    if can_follow { EVERY } else { NOT_FOLLOWING }
+    // Google makes every time of a series private with one of them, and none public again.
+    let is_whole = service == Service::Google && draft.marked_private != event.marked_private;
+    match (can_follow, is_whole) {
+        (true, false) => EVERY,
+        (false, false) => NOT_FOLLOWING,
+        (true, true) => NOT_THIS,
+        (false, true) => ALL,
+    }
 }
 
 /// How many of the times changed `alone` go back to what the series has when `draft` is given
@@ -571,6 +586,12 @@ pub(super) fn for_whole(event: &Event, draft: &Draft, whole: &Event) -> Draft {
         notes: pick(&event.notes, &draft.notes, &whole.notes),
         reminder: pick(&event.reminder, &draft.reminder, &whole.reminder),
         color: pick(&event.color, &draft.color, &whole.color),
+        free: pick(&event.free, &draft.free, &whole.free),
+        marked_private: pick(
+            &event.marked_private,
+            &draft.marked_private,
+            &whole.marked_private,
+        ),
         guests,
         ..Draft::of(whole)
     }

@@ -65,7 +65,11 @@ impl Google {
         let mine = item["organizer"]["self"] == true;
         // The whole of a repeating event, and none of its times.
         let whole = item["recurrence"].is_array().then(|| item["id"].as_str());
-        let private = item["summary"].is_null() && item["visibility"] == "private";
+        // One of the user's own can have no title and be marked private.
+        let private = item["summary"].is_null() && item["visibility"] == "private" && !mine;
+        let kind = item["eventType"].as_str().unwrap_or("default");
+        // Google applies it to every time of a series, which is its organizer's to change.
+        let is_theirs = item["recurringEventId"].is_string() && !mine;
         let place = line(&item["location"]);
         let notes = short(plain(&text(&item["description"])), MOST_NOTES);
         let video = item["conferenceData"]["entryPoints"]
@@ -104,6 +108,14 @@ impl Google {
                 .map(|own| answer(&own["responseStatus"])),
             free: item["transparency"] == "transparent",
             private,
+            marked_private: !private
+                && matches!(
+                    item["visibility"].as_str(),
+                    Some("private" | "confidential")
+                ),
+            // Time away is always busy, and a birthday never is.
+            can_set_free: matches!(kind, "default" | "fromGmail"),
+            can_set_private: kind != "birthday" && !is_theirs,
             reminder: REMINDERS.shown(&item["reminders"]["overrides"]),
             color: item["colorId"].as_str().and_then(colors::of_id),
         })
@@ -132,6 +144,12 @@ impl Google {
         }
         if let Some(id) = draft.color.and_then(colors::id_of) {
             body["colorId"] = json!(id);
+        }
+        if draft.free {
+            body["transparency"] = json!(transparency(true));
+        }
+        if draft.marked_private {
+            body["visibility"] = json!(visibility(true));
         }
         if draft.video {
             body["conferenceData"] = json!({"createRequest": {
@@ -170,6 +188,12 @@ impl Google {
         if let Some(color) = changes.color {
             // Without one, it has its calendar's.
             body["colorId"] = json!(color.and_then(colors::id_of));
+        }
+        if let Some(free) = changes.free {
+            body["transparency"] = json!(transparency(free));
+        }
+        if let Some(marked) = changes.marked_private {
+            body["visibility"] = json!(visibility(marked));
         }
         if changes.change_guests() {
             let mut guests = changes.invite(
@@ -401,6 +425,8 @@ impl Google {
             guests: draft.guests.clone(),
             reminder: draft.reminder,
             color: draft.color,
+            free: draft.free,
+            marked_private: draft.marked_private,
             ..known
         })
     }
@@ -649,6 +675,8 @@ impl Provider for Google {
                         .unwrap_or_default(),
                     color: item["backgroundColor"].as_str().and_then(color),
                     writable: role == "owner" || role.starts_with("writer"),
+                    // `writerWithoutPrivateAccess` would not see it anymore.
+                    keeps_private: role == "owner" || role == "writer",
                     primary,
                     shown: item["selected"] == true,
                     video: item["conferenceProperties"]["allowedConferenceSolutionTypes"]
@@ -800,6 +828,10 @@ impl Provider for Google {
             if changes.is_none() {
                 return Ok(known);
             }
+            // Google would make every time of the series private, or change nothing at all.
+            if changes.marked_private.is_some() && event.series.is_some() {
+                return Err(NotAllowed.into());
+            }
             if changes.concern_guests() {
                 names_every_guest(&now)?;
             }
@@ -904,8 +936,8 @@ impl Provider for Google {
         self.moved(event, calendar)
     }
 
-    fn copy(&self, event: &Event, calendar: &str, draft: &Draft) -> Result<Event> {
-        self.copied(event, calendar, draft)
+    fn copy(&self, _: &Event, calendar: &str, draft: &Draft) -> Result<Event> {
+        self.copied(calendar, draft)
     }
 }
 
@@ -949,6 +981,14 @@ fn names_every_guest(now: &Value) -> Result<()> {
 fn own(item: &Value) -> Option<&Value> {
     let guests = item["attendees"].as_array()?;
     guests.iter().find(|guest| guest["self"] == true)
+}
+
+fn transparency(free: bool) -> &'static str {
+    if free { "transparent" } else { "opaque" }
+}
+
+fn visibility(marked_private: bool) -> &'static str {
+    if marked_private { "private" } else { "default" }
 }
 
 fn reminders(all: Vec<Value>) -> Value {
@@ -1261,6 +1301,8 @@ mod tests {
             repeat: Some(Repeat::new(1, On::Weeks([1].into()))),
             reminder: Some(10),
             color: None,
+            free: false,
+            marked_private: false,
             video: true,
             agreed: 0,
         }
@@ -1447,6 +1489,134 @@ mod tests {
         // One Google adds later is no colour known here, and is left as it is.
         item["colorId"] = json!("24");
         assert_eq!(google().read("c", &item).unwrap().color, None);
+    }
+
+    #[test]
+    fn available_and_private_are_written_alone_without_telling_a_guest() {
+        let server = Server::start(&["www.googleapis.com"]);
+        for (transparency, visibility, free, marked) in [
+            (Value::Null, Value::Null, false, false),
+            (json!("opaque"), json!("public"), false, false),
+            (json!("transparent"), json!("private"), true, true),
+            (json!("transparent"), json!("confidential"), true, true),
+        ] {
+            let mut item = alone_with_guests();
+            item["transparency"] = transparency;
+            item["visibility"] = visibility;
+            let now = item.clone();
+            server.handle(move |_| Some(Reply::json(200, &now)));
+            let event = google().read("ana@example.com", &item).unwrap();
+            assert_eq!((event.free, event.marked_private), (free, marked));
+            assert!(event.can_set_free && event.can_set_private && !event.private);
+            let last = |draft: &Draft| {
+                google().update(&event, draft, Times::This).unwrap();
+                sent(&server).pop().unwrap()
+            };
+            let renamed = last(&Draft {
+                title: "Later".into(),
+                ..Draft::of(&event)
+            });
+            assert_eq!(renamed.json(), json!({"summary": "Later"}));
+            let asked = last(&Draft {
+                free: !free,
+                ..Draft::of(&event)
+            });
+            let word = if free { "opaque" } else { "transparent" };
+            assert_eq!(asked.json(), json!({"transparency": word}));
+            assert!(asked.path.ends_with("sendUpdates=none"));
+            let asked = last(&Draft {
+                marked_private: !marked,
+                ..Draft::of(&event)
+            });
+            let word = if marked { "default" } else { "private" };
+            assert_eq!(asked.json(), json!({"visibility": word}));
+            assert!(asked.path.ends_with("sendUpdates=none"));
+        }
+    }
+
+    #[test]
+    fn a_new_event_names_available_and_private_only_when_it_is() {
+        let new = google().made("ana@example.com", &draft());
+        assert!(new.get("transparency").is_none() && new.get("visibility").is_none());
+        let new = google().made(
+            "ana@example.com",
+            &Draft {
+                free: true,
+                marked_private: true,
+                ..draft()
+            },
+        );
+        assert_eq!(new["transparency"], "transparent");
+        assert_eq!(new["visibility"], "private");
+    }
+
+    #[test]
+    fn one_time_of_a_series_is_not_made_private_alone() {
+        let server = Server::start(&["www.googleapis.com"]);
+        let mut item = invited();
+        item["organizer"] = json!({"email": "ana@example.com", "self": true});
+        let now = item.clone();
+        server.handle(move |_| Some(Reply::json(200, &now)));
+        let event = google().read("ana@example.com", &item).unwrap();
+        let draft = Draft {
+            marked_private: true,
+            ..Draft::of(&event)
+        };
+        let refused = google().update(&event, &draft, Times::This).unwrap_err();
+        assert!(refused.is::<NotAllowed>() && sent(&server).is_empty());
+        // Of someone else's series, it is not theirs to say.
+        let theirs = google().read("ana@example.com", &invited()).unwrap();
+        assert!(theirs.can_set_free && !theirs.can_set_private);
+    }
+
+    #[test]
+    fn a_private_event_is_the_users_own_or_hidden_from_them() {
+        let mut item = alone_with_guests();
+        item["visibility"] = json!("private");
+        item["summary"] = Value::Null;
+        let own = google().read("ana@example.com", &item).unwrap();
+        assert!(own.marked_private && !own.private && own.can_change);
+        item["organizer"] = Value::Null;
+        let hidden = google().read("leo@example.com", &item).unwrap();
+        assert!(hidden.private && !hidden.marked_private);
+    }
+
+    #[test]
+    fn a_kind_of_event_that_has_no_choice_offers_none() {
+        for (kind, free, private) in [
+            ("default", true, true),
+            ("fromGmail", true, true),
+            ("outOfOffice", false, true),
+            ("focusTime", false, true),
+            ("birthday", false, false),
+        ] {
+            let mut item = alone_with_guests();
+            item["eventType"] = json!(kind);
+            let event = google().read("ana@example.com", &item).unwrap();
+            let can = (event.can_set_free, event.can_set_private);
+            assert_eq!(can, (free, private), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_calendar_where_the_user_would_not_see_it_keeps_nothing_private() {
+        let server = Server::start(&["www.googleapis.com"]);
+        let roles = ["owner", "writer", "writerWithoutPrivateAccess"];
+        let items = roles.map(|role| json!({"id": role, "accessRole": role}));
+        server.handle(move |_| Some(Reply::json(200, &json!({"items": items}))));
+        let calendars = google().calendars().unwrap();
+        assert!(calendars.iter().all(|one| one.writable));
+        let keeps: Vec<bool> = calendars.iter().map(|one| one.keeps_private).collect();
+        assert_eq!(keeps, [true, true, false]);
+    }
+
+    /// A meeting of the user's that is there once.
+    fn alone_with_guests() -> Value {
+        let mut item = invited();
+        item["organizer"] = json!({"email": "ana@example.com", "self": true});
+        item["recurringEventId"] = Value::Null;
+        item["originalStartTime"] = Value::Null;
+        item
     }
 
     #[test]

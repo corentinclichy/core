@@ -88,6 +88,12 @@ pub fn stays(service: Service, event: &Event) -> Option<Stays> {
     }
 }
 
+/// What keeps `event` out of the calendar `to` alone: marked private, it would show there, or
+/// the user would not see it anymore.
+pub fn left_out(event: &Event, to: &Calendar) -> Option<Stays> {
+    (event.marked_private && !to.keeps_private).then_some(Stays::Details)
+}
+
 /// An event that is not where it was, nor all the way where it was to go.
 #[derive(Debug)]
 pub enum Halfway {
@@ -150,7 +156,7 @@ pub fn relocate(
     };
     let copy = to.copy(event, calendar, &draft)?;
     let both = |copy: &Event| Err(Halfway::Both(copy.clone().into()).into());
-    if !has_all(&copy, &draft, event.free) {
+    if !has_all(&copy, &draft) {
         return both(&copy);
     }
     // What was done to it while it was copied would go with it.
@@ -172,14 +178,15 @@ pub fn relocate(
 
 /// The copy reads as it was written: a provider that cut the notes, or found something else
 /// by the same name, does not have the event.
-fn has_all(copy: &Event, draft: &Draft, free: bool) -> bool {
+fn has_all(copy: &Event, draft: &Draft) -> bool {
     let words = |text: &str| -> Vec<String> { text.split_whitespace().map(String::from).collect() };
     copy.title == one_line(&draft.title)
         && (copy.start, copy.end) == (draft.start, draft.end)
         && copy.place == one_line(&draft.place)
         && words(&copy.notes) == words(&draft.notes)
         && copy.reminder == draft.reminder
-        && copy.free == free
+        && copy.free == draft.free
+        && copy.marked_private == draft.marked_private
 }
 
 /// `Changed` when the event is not `now` what the user saw.
@@ -189,7 +196,7 @@ pub(super) fn is_as_seen(event: &Event, now: &Event) -> Result<()> {
         color: now.color,
         ..Draft::of(event)
     };
-    match seen == Draft::of(now) && event.free == now.free {
+    match seen == Draft::of(now) {
         true => Ok(()),
         false => Err(Changed.into()),
     }

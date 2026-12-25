@@ -128,6 +128,10 @@ pub struct Calendar {
     /// is its owner's to delete.
     #[serde(default)]
     pub deletable: bool,
+    /// The user can mark an event there as private (`Event::marked_private`), and still sees
+    /// it once it is.
+    #[serde(default)]
+    pub keeps_private: bool,
 }
 
 /// The reminder a calendar gives its events, as its provider says it.
@@ -175,8 +179,18 @@ pub struct Event {
     pub answer: Option<Answer>,
     /// Shown as free: it holds no time.
     pub free: bool,
-    /// Its title is hidden from the user ("Busy").
+    /// Its title is hidden from the user ("Busy"): it is someone else's.
     pub private: bool,
+    /// Marked private: others who see the calendar do not see what it is. The user does,
+    /// unlike what is `private`.
+    #[serde(default)]
+    pub marked_private: bool,
+    /// Its provider says whether it is `free`, and lets that be changed.
+    #[serde(default)]
+    pub can_set_free: bool,
+    /// The same of `marked_private`.
+    #[serde(default)]
+    pub can_set_private: bool,
     /// Minutes before it starts, or before the first minute of its first day: the last of its
     /// reminders, for one that has several. `None` when it has none, and nothing is to tell
     /// of it.
@@ -244,6 +258,11 @@ pub struct Draft {
     pub reminder: Option<u32>,
     /// One of `colors::COLORS`, or `None` for its calendar's.
     pub color: Option<u32>,
+    /// It leaves the user available (`Event::free`). A new one that does not is as its
+    /// provider makes them.
+    pub free: bool,
+    /// `Event::marked_private`.
+    pub marked_private: bool,
     /// A new event asks the provider for a video link.
     pub video: bool,
     /// How many times of a series, changed or cancelled one by one, the user agreed to have
@@ -269,6 +288,8 @@ impl Draft {
             repeat: None,
             reminder: event.reminder,
             color: event.color,
+            free: event.free,
+            marked_private: event.marked_private,
             video: false,
             agreed: 0,
         }
@@ -285,6 +306,8 @@ struct Changes<'a> {
     notes: Option<&'a str>,
     reminder: Option<Option<u32>>,
     color: Option<Option<u32>>,
+    free: Option<bool>,
+    marked_private: Option<bool>,
     /// New to it, or no longer optional, or optional from now on.
     invited: Vec<&'a Guest>,
     /// Their addresses.
@@ -339,6 +362,13 @@ impl<'a> Changes<'a> {
             notes: text_changed(&before.notes, &draft.notes, &now.notes, lines)?,
             reminder: changed(&before.reminder, &draft.reminder, &now.reminder)?.copied(),
             color: changed(&before.color, &draft.color, &now.color)?.copied(),
+            free: changed(&before.free, &draft.free, &now.free)?.copied(),
+            marked_private: changed(
+                &before.marked_private,
+                &draft.marked_private,
+                &now.marked_private,
+            )?
+            .copied(),
             // Those who are there by now were invited: by the user, whose change was made
             // and its answer lost, or by someone else. Neither is told again.
             invited: draft
@@ -364,10 +394,15 @@ impl<'a> Changes<'a> {
     }
 
     fn is_none(&self) -> bool {
-        !self.concern_guests() && self.reminder.is_none() && self.color.is_none()
+        !self.concern_guests()
+            && self.reminder.is_none()
+            && self.color.is_none()
+            && self.free.is_none()
+            && self.marked_private.is_none()
     }
 
-    /// A reminder is the user's own, and so is a colour: nobody hears that it changed.
+    /// A reminder is the user's own, and so are a colour, whether they stay available and
+    /// what others see of it: nobody hears that it changed.
     fn concern_guests(&self) -> bool {
         self.title.is_some()
             || self.times.is_some()

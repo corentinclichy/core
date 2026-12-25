@@ -504,6 +504,8 @@ mod tests {
             repeat: Some(Repeat::new(1, On::Weeks(set(&[0])))),
             reminder: None,
             color: None,
+            free: false,
+            marked_private: false,
             video: false,
             agreed: 0,
         };

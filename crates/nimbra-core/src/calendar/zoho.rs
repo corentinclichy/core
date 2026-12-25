@@ -109,6 +109,7 @@ impl Zoho {
         };
         let original =
             when(&json!(recurrence), day).filter(|at| repeats && at.is_day() == start.is_day());
+        let private = item["title"].is_null();
         let place = line(&item["location"]);
         let notes = short(plain(&text(&item["description"])), MOST_NOTES);
         Some(Event {
@@ -152,14 +153,19 @@ impl Zoho {
             can_change: mine && (!repeats || original.is_some()),
             answer,
             free: item["transparency"] == 1 || item["transparency"] == "1",
-            private: item["title"].is_null(),
+            private,
+            marked_private: !private && item["isprivate"] == true,
+            // Where Zoho does not say, what is shown could be wrong.
+            can_set_free: !item["transparency"].is_null(),
+            can_set_private: item["isprivate"].is_boolean(),
             reminder: REMINDERS.shown(&item["reminders"]),
             color: None,
         })
     }
 
     /// What `calendar` has between two moments, as Zoho says it, each time of a repeating
-    /// event with the guests and the reminders of the whole: 31 days at most.
+    /// event with the guests and the reminders of the whole, and what else Zoho leaves out of
+    /// it: 31 days at most.
     fn between(
         &self,
         calendar: &str,
@@ -182,6 +188,11 @@ impl Zoho {
             };
             for name in ["attendees", "group_attendees", "group_list", "reminders"] {
                 if !whole[name].is_null() {
+                    item[name] = whole[name].clone();
+                }
+            }
+            for name in ["isprivate", "transparency"] {
+                if item[name].is_null() && !whole[name].is_null() {
                     item[name] = whole[name].clone();
                 }
             }
@@ -420,6 +431,12 @@ fn write(data: &mut Value, changes: &Changes, now: &Value, everyone: &[Value]) {
     if let Some(notes) = changes.notes {
         data["description"] = json!(notes);
     }
+    if let Some(free) = changes.free {
+        data["transparency"] = json!(i32::from(free));
+    }
+    if let Some(marked) = changes.marked_private {
+        data["isprivate"] = json!(marked);
+    }
     let mut reminders = match changes.reminder {
         Some(reminder) => REMINDERS.with(&now["reminders"], reminder),
         None => now["reminders"].as_array().cloned().unwrap_or_default(),
@@ -494,7 +511,9 @@ fn asked_by(
             data[name] = now[name].clone();
         }
     }
-    if let Some(shown) = number(&now["transparency"]) {
+    if data["transparency"].is_null()
+        && let Some(shown) = number(&now["transparency"])
+    {
         data["transparency"] = json!(shown);
     }
     placed(data, known, now);
@@ -598,6 +617,8 @@ impl Zoho {
             notes: draft.notes.clone(),
             guests: draft.guests.clone(),
             reminder: draft.reminder,
+            free: draft.free,
+            marked_private: draft.marked_private,
             ..known
         })
     }
@@ -619,6 +640,12 @@ fn made(draft: &Draft) -> Value {
     if !draft.guests.is_empty() {
         data["attendees"] = draft.guests.iter().map(new_guest).collect();
         data["notify_attendee"] = json!(1);
+    }
+    if draft.free {
+        data["transparency"] = json!(1);
+    }
+    if draft.marked_private {
+        data["isprivate"] = json!(true);
     }
     if let Some(repeat) = &draft.repeat {
         data["rrule"] = json!(repeat.rule(draft.start, Service::Zoho));
@@ -754,6 +781,8 @@ impl Provider for Zoho {
                         privilege.as_str(),
                         "owner" | "edit" | "delegate" | "moderate"
                     ),
+                    // The others who may write there do not see what is private.
+                    keeps_private: matches!(privilege.as_str(), "owner" | "delegate"),
                     primary: item["isdefault"] == true,
                     shown: item["visibility"] != false,
                     video: false,
@@ -894,13 +923,25 @@ impl Provider for Zoho {
             let is_heard = !others.is_empty() || !changes.invited.is_empty();
             data["notify_attendee"] = json!(i32::from(is_heard));
             let answer = self.change(method, &Self::path(&event.calendar, &event.uid), &data)?;
+            let made = self.changed(&event.calendar, &answer)?;
             Ok(Event {
+                // What the answer does not say is as it was asked for.
+                free: match made.can_set_free {
+                    true => made.free,
+                    false => changes.free.unwrap_or(known.free),
+                },
+                marked_private: match made.can_set_private {
+                    true => made.marked_private,
+                    false => changes.marked_private.unwrap_or(known.marked_private),
+                },
+                can_set_free: known.can_set_free,
+                can_set_private: known.can_set_private,
                 guests: match changes.change_guests() {
                     true => draft.guests.clone(),
                     false => known.guests,
                 },
                 reminder: changes.reminder.unwrap_or(known.reminder),
-                ..self.changed(&event.calendar, &answer)?
+                ..made
             })
         })
     }
@@ -950,8 +991,8 @@ impl Provider for Zoho {
         self.moved(event, calendar)
     }
 
-    fn copy(&self, event: &Event, calendar: &str, draft: &Draft) -> Result<Event> {
-        colors::made(draft, |draft| self.copied(event, calendar, draft))
+    fn copy(&self, _: &Event, calendar: &str, draft: &Draft) -> Result<Event> {
+        colors::made(draft, |draft| self.copied(calendar, draft))
     }
 }
 
@@ -1660,6 +1701,86 @@ mod tests {
             assert_eq!(red.color, Some(0xd50000));
         }
         assert!(sent(&server).is_empty());
+    }
+
+    #[test]
+    fn available_and_private_are_read_and_written_alone_without_telling_a_guest() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        let mut item = repeating();
+        item["role"] = json!("organizer");
+        // Said by neither, neither can be shown.
+        let unsaid = zoho().read("c", &item).unwrap();
+        assert!(!unsaid.can_set_free && !unsaid.can_set_private);
+        for (free, marked) in [(false, false), (true, true)] {
+            item["transparency"] = json!(i32::from(free));
+            item["isprivate"] = json!(marked);
+            let now = item.clone();
+            server.handle(move |_| Some(Reply::json(200, &json!({"events": [now]}))));
+            let event = zoho().read("c", &item).unwrap();
+            assert_eq!((event.free, event.marked_private), (free, marked));
+            assert!(event.can_set_free && event.can_set_private && !event.private);
+            let last = |draft: &Draft| {
+                zoho().update(&event, draft, Times::This).unwrap();
+                sent(&server).pop().unwrap().1
+            };
+            let data = last(&Draft {
+                title: "Later".into(),
+                ..Draft::of(&event)
+            });
+            assert!(data.get("transparency").is_none() && data.get("isprivate").is_none());
+            let data = last(&Draft {
+                free: !free,
+                ..Draft::of(&event)
+            });
+            assert_eq!(data["transparency"], i32::from(!free));
+            assert!(data.get("isprivate").is_none());
+            assert_eq!(data["notify_attendee"], 0);
+            let data = last(&Draft {
+                marked_private: !marked,
+                ..Draft::of(&event)
+            });
+            assert_eq!(data["isprivate"], !marked);
+            assert!(data.get("transparency").is_none());
+            assert_eq!(data["notify_attendee"], 0);
+            // Put whole to take a guest out, it keeps both but for what is changed.
+            let data = last(&Draft {
+                guests: Vec::new(),
+                free: !free,
+                ..Draft::of(&event)
+            });
+            assert_eq!(data["transparency"], i32::from(!free));
+            assert_eq!(data["isprivate"], marked);
+            let new = made(&Draft::of(&event));
+            assert_eq!(new.get("transparency"), free.then(|| json!(1)).as_ref());
+            assert_eq!(new.get("isprivate"), marked.then_some(json!(true)).as_ref());
+        }
+    }
+
+    #[test]
+    fn what_the_times_of_a_series_do_not_say_is_said_by_the_series() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        let mut whole = repeating();
+        whole["isprivate"] = json!(true);
+        whole["transparency"] = json!(1);
+        server.handle(move |asked| {
+            let is_each = asked.path.contains("byinstance=true");
+            let item = if is_each { repeating() } else { whole.clone() };
+            Some(Reply::json(200, &json!({"events": [item]})))
+        });
+        let event = december(&zoho()).pop().unwrap();
+        assert!(event.free && event.marked_private);
+        assert!(event.can_set_free && event.can_set_private);
+    }
+
+    #[test]
+    fn a_calendar_where_the_user_would_not_see_it_keeps_nothing_private() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        let all = ["owner", "delegate", "edit", "moderate"]
+            .map(|privilege| json!({"uid": privilege, "name": "C", "privilege": privilege}));
+        server.handle(move |_| Some(Reply::json(200, &json!({"calendars": all}))));
+        let calendars = zoho().calendars().unwrap();
+        let keeps: Vec<bool> = calendars.iter().map(|one| one.keeps_private).collect();
+        assert_eq!(keeps, [true, true, false, false]);
     }
 
     #[test]

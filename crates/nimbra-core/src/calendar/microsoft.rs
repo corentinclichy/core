@@ -48,6 +48,7 @@ impl Microsoft {
         let day = item["isAllDay"] == true;
         let (start, end) = stretch(when(&item["start"], day)?, when(&item["end"], day)?)?;
         let mine = item["isOrganizer"] == true;
+        let private = item["sensitivity"] == "private" && !mine && item["subject"].is_null();
         // The whole of a repeating event, and none of its times.
         let whole = (item["type"] == "seriesMaster").then(|| item["id"].as_str());
         let organizer = item["organizer"]["emailAddress"]
@@ -104,7 +105,11 @@ impl Microsoft {
             can_change: mine && whole.is_none(),
             answer: (!mine).then(|| answer(&item["responseStatus"]["response"])),
             free: item["showAs"] == "free",
-            private: item["sensitivity"] == "private" && !mine && item["subject"].is_null(),
+            private,
+            // "personal" and "confidential" are words on it, and hide nothing.
+            marked_private: !private && item["sensitivity"] == "private",
+            can_set_free: true,
+            can_set_private: true,
             reminder: (item["isReminderOn"] == true)
                 .then(|| item["reminderMinutesBeforeStart"].as_u64())
                 .flatten()
@@ -489,6 +494,8 @@ impl Microsoft {
             notes: draft.notes.clone(),
             guests: draft.guests.clone(),
             reminder: draft.reminder,
+            free: draft.free,
+            marked_private: draft.marked_private,
             ..known
         })
     }
@@ -745,6 +752,12 @@ fn made(draft: &Draft) -> Result<Value> {
         "attendees": draft.guests.iter().map(guest).collect::<Vec<_>>(),
     });
     remind(&mut body, draft.reminder);
+    if draft.free {
+        body["showAs"] = json!(show_as(true));
+    }
+    if draft.marked_private {
+        body["sensitivity"] = json!(sensitivity(true));
+    }
     if let Some(repeat) = &draft.repeat {
         let here = draft.start.moment().date_naive();
         body["recurrence"] = pattern(repeat, here, day)?;
@@ -777,6 +790,12 @@ fn changed(changes: &Changes, now: &Value) -> Value {
     if let Some(reminder) = changes.reminder {
         remind(&mut body, reminder);
     }
+    if let Some(free) = changes.free {
+        body["showAs"] = json!(show_as(free));
+    }
+    if let Some(marked) = changes.marked_private {
+        body["sensitivity"] = json!(sensitivity(marked));
+    }
     if changes.change_guests() {
         body["attendees"] = json!(changes.invite(
             &now["attendees"],
@@ -786,6 +805,14 @@ fn changed(changes: &Changes, now: &Value) -> Value {
         ));
     }
     body
+}
+
+fn show_as(free: bool) -> &'static str {
+    if free { "free" } else { "busy" }
+}
+
+fn sensitivity(marked_private: bool) -> &'static str {
+    if marked_private { "private" } else { "normal" }
 }
 
 fn remind(body: &mut Value, reminder: Option<u32>) {
@@ -876,6 +903,7 @@ impl Provider for Microsoft {
                         .and_then(color)
                         .or_else(|| item["color"].as_str().and_then(named)),
                     writable: item["canEdit"] == true,
+                    keeps_private: own || item["canViewPrivateItems"] == true,
                     primary,
                     shown: true,
                     video,
@@ -1130,8 +1158,8 @@ impl Provider for Microsoft {
         self.ways_of(event)
     }
 
-    fn copy(&self, event: &Event, calendar: &str, draft: &Draft) -> Result<Event> {
-        colors::made(draft, |draft| self.copied(event, calendar, draft))
+    fn copy(&self, _: &Event, calendar: &str, draft: &Draft) -> Result<Event> {
+        colors::made(draft, |draft| self.copied(calendar, draft))
     }
 }
 
@@ -1490,6 +1518,71 @@ mod tests {
         assert!(sent(&server).is_empty());
         let new = microsoft().create("cal", &draft).unwrap();
         assert_eq!(new.color, Some(0xd50000));
+    }
+
+    #[test]
+    fn available_and_private_are_written_alone_and_other_words_are_kept() {
+        let server = Server::start(&["graph.microsoft.com"]);
+        for (show_as, sensitivity, free, marked) in [
+            ("busy", "normal", false, false),
+            ("free", "private", true, true),
+            ("tentative", "personal", false, false),
+            ("oof", "confidential", false, false),
+            ("workingElsewhere", "normal", false, false),
+        ] {
+            let mut item = invited();
+            item["isOrganizer"] = json!(true);
+            item["showAs"] = json!(show_as);
+            item["sensitivity"] = json!(sensitivity);
+            let now = item.clone();
+            server.handle(move |_| Some(Reply::json(200, &now)));
+            let event = microsoft().read("cal", &item).unwrap();
+            assert_eq!((event.free, event.marked_private), (free, marked));
+            assert!(event.can_set_free && event.can_set_private && !event.private);
+            let last = |draft: &Draft| {
+                microsoft().update(&event, draft, Times::This).unwrap();
+                sent(&server).pop().unwrap().json()
+            };
+            let renamed = Draft {
+                title: "Later".into(),
+                ..Draft::of(&event)
+            };
+            assert_eq!(last(&renamed), json!({"subject": "Later"}));
+            let other = Draft {
+                free: !free,
+                ..Draft::of(&event)
+            };
+            let word = if free { "busy" } else { "free" };
+            assert_eq!(last(&other), json!({"showAs": word}));
+            let other = Draft {
+                marked_private: !marked,
+                ..Draft::of(&event)
+            };
+            let word = if marked { "normal" } else { "private" };
+            assert_eq!(last(&other), json!({"sensitivity": word}));
+            let new = made(&Draft::of(&event)).unwrap();
+            assert_eq!(new.get("showAs"), free.then(|| json!("free")).as_ref());
+            let word = marked.then(|| json!("private"));
+            assert_eq!(new.get("sensitivity"), word.as_ref());
+        }
+    }
+
+    #[test]
+    fn a_colleagues_calendar_keeps_private_only_what_the_user_may_see() {
+        let server = Server::start(&["graph.microsoft.com"]);
+        let listed = |email: &str, sees: bool| {
+            json!({"id": "c", "name": "C", "canEdit": true, "canViewPrivateItems": sees,
+                "owner": {"address": email}})
+        };
+        let all = [
+            listed("ana@example.com", false),
+            listed("leo@example.com", false),
+            listed("leo@example.com", true),
+        ];
+        server.handle(move |_| Some(Reply::json(200, &json!({"value": all}))));
+        let calendars = microsoft().calendars().unwrap();
+        let keeps: Vec<bool> = calendars.iter().map(|one| one.keeps_private).collect();
+        assert_eq!(keeps, [true, false, true]);
     }
 
     #[test]

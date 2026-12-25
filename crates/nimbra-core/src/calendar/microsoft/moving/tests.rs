@@ -60,6 +60,7 @@ fn what_a_copy_would_lose_is_named() {
     };
     assert_eq!(with("showAs", json!("busy")), None);
     assert_eq!(with("showAs", json!("free")), None);
+    assert_eq!(with("sensitivity", json!("private")), None);
     let person = |email: &str| json!([{"emailAddress": {"address": email}, "type": "required"}]);
     assert_eq!(with("attendees", person("ana@example.com")), None);
     let mut room = person("room@example.com");
@@ -70,7 +71,9 @@ fn what_a_copy_would_lose_is_named() {
         ("categories", json!(["Red category"]), Stays::Color),
         ("isOnlineMeeting", json!(true), Stays::Video),
         ("showAs", json!("oof"), Stays::Details),
+        ("showAs", json!("tentative"), Stays::Details),
         ("sensitivity", json!("confidential"), Stays::Details),
+        ("sensitivity", json!("personal"), Stays::Details),
         ("importance", json!("high"), Stays::Details),
         (
             "originalStartTimeZone",
@@ -113,7 +116,7 @@ fn a_copy_is_only_ever_found_by_its_name() {
                 Reply::json(200, &json!({"value": [there]}))
             }
         });
-        match microsoft().copied(&event, "new", &draft) {
+        match microsoft().copied("new", &draft) {
             Ok(copy) => assert!(is_found && copy.calendar == "new"),
             Err(error) => assert!(!is_found && error.is::<Unsure>()),
         }
