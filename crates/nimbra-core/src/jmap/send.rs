@@ -315,6 +315,17 @@ impl Client {
     ) -> Result<()> {
         let identity = self.identity_for(from).map_err(before_sending)?;
         let (drafts, sent) = self.drafts_and_sent().map_err(before_sending)?;
+        // With no Sent, in Archive or the inbox: in no mailbox at all it would stay a draft.
+        let sent = match sent {
+            Some(sent) => Some(sent),
+            None => {
+                let mailboxes = self.mailboxes().map_err(before_sending)?;
+                let other = ["archive", "inbox"]
+                    .into_iter()
+                    .find_map(|r| mailboxes.role_id(r));
+                other.map(str::to_string)
+            }
+        };
         let blob = self
             .upload_blob(raw, "message/rfc822")
             .map_err(before_sending)?;

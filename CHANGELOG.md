@@ -7,6 +7,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Breaking
 
 - `scheduled::SendReport` has a new case, `Refused(why)`, so code that matches it must take it in. See Changed. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `outbox::CaughtUp` has a new field, `not_made`, so code that builds one must take it in. See Changed. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ### Added
 
@@ -15,11 +16,15 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Changed
 
 - A scheduled message the server refuses says why (`SendReport::Refused`), where it was tried again in silence. It stays on the schedule. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `outbox::CaughtUp::not_made` names the conversations whose waiting changes the server never took, so an app can show them where they still are. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ### Fixed
 
 - Clearing the mail kept on the device leaves messages waiting to be sent, messages to send later, changes waiting for the connection, snoozes and reminders. They were deleted with it. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - A record that the disk would not give is no longer replaced by an empty one with the newest change alone (the offline queue, the send-later list). Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On Gmail and JMAP accounts, Delete forever deletes only what is in Trash.** Deleting a trashed conversation for good also erased its messages outside Trash. Now what is in Trash goes (with nothing there, what is in Spam), and the rest stays. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On JMAP accounts, deleting a label or emptying Trash never takes a message that is somewhere else too**, and a refusal in the middle of a change is told rather than passed over. A sent message is kept when the account has no Sent mailbox. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- Changes that waited for the connection are kept while a Gmail server has trouble (5xx), instead of being set aside, and emptying Trash is never made again by itself after a crash, when it could take what was trashed since. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.128] - 2026-12-25
 

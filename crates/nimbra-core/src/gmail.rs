@@ -2462,6 +2462,14 @@ impl Client {
     /// The ids of a thread's messages labelled `label`, when only some of them are: `None`
     /// when all are, or none (the change is then the whole thread's). Blocking (network).
     fn messages_in(&self, id: &str, label: &str) -> Result<Option<Vec<String>>> {
+        Ok(some_labelled(self.labels_of(id)?.into_iter().map(
+            |(id, labels)| (id, labels.iter().any(|l| l == label)),
+        )))
+    }
+
+    /// The labels of each message of a thread, or of a message row's one. Blocking (network:
+    /// one request).
+    fn labels_of(&self, id: &str) -> Result<Vec<(String, Vec<String>)>> {
         #[derive(Deserialize, Default)]
         struct Thread {
             #[serde(default)]
@@ -2474,19 +2482,22 @@ impl Client {
             #[serde(default)]
             label_ids: Vec<String>,
         }
-        let thread: Thread = self.send(
-            http()
-                .get(&format!("{API}/threads/{id}"))
-                .query("format", "minimal")
-                .query("fields", "messages(id,labelIds)"),
-            None,
-        )?;
-        Ok(some_labelled(
-            thread
-                .messages
-                .into_iter()
-                .map(|m| (m.id, m.label_ids.iter().any(|l| l == label))),
-        ))
+        let path = target(id).context("unexpected thread id")?;
+        let (one, fields) = match message_row(id) {
+            Some(_) => (true, "id,labelIds"),
+            None => (false, "messages(id,labelIds)"),
+        };
+        let request = http()
+            .get(&format!("{API}/{path}"))
+            .query("format", "minimal")
+            .query("fields", fields);
+        let messages = if one {
+            vec![self.send::<Message>(request, None)?]
+        } else {
+            self.send::<Thread>(request, None)?.messages
+        };
+        let labels = messages.into_iter().map(|m| (m.id, m.label_ids));
+        Ok(labels.collect())
     }
 
     /// Whether a message in the thread was sent at or after `since_ms` (milliseconds since
@@ -3010,7 +3021,13 @@ impl Client {
                 _ => break,
             }
         }
-        let mut deleted = 0;
+        self.delete_messages(&ids)?;
+        Ok(ids.len())
+    }
+
+    /// Deletes these messages for good. Needs full mail access. Blocking (network: one
+    /// request for 1000).
+    fn delete_messages(&self, ids: &[String]) -> Result<()> {
         for part in ids.chunks(1000) {
             match self.send::<serde_json::Value>(
                 http().post(&format!("{API}/messages/batchDelete")),
@@ -3021,20 +3038,28 @@ impl Client {
                 }
                 other => other.map(|_| ())?,
             }
-            deleted += part.len();
         }
-        Ok(deleted)
+        Ok(())
     }
 
-    /// Deletes a thread for good (it does not go to Trash). Needs full mail access.
+    /// Deletes for good a thread's messages in Trash, or with none there those in Spam
+    /// (`Provider::delete_thread`): never `threads.delete`, which takes a reply that came
+    /// since and the user's own in Sent too. Needs full mail access.
     /// Given a message row's id (`message_row_id`), the message alone.
     pub fn delete_thread(&self, id: &str) -> Result<()> {
-        let path = target(id).context("unexpected thread id")?;
-        match self.send::<serde_json::Value>(http().delete(&format!("{API}/{path}")), None) {
-            Err(error) if error.to_string().to_lowercase().contains("insufficient") => {
-                Err(NeedsFullAccess.into())
-            }
-            other => other.map(|_| ()),
+        let messages = self.labels_of(id)?;
+        let binned = ["TRASH", "SPAM"].into_iter().find_map(|bin| {
+            let there = |(id, labels): &(String, Vec<String>)| {
+                (is_id(id) && labels.iter().any(|l| l == bin)).then(|| id.clone())
+            };
+            let ids: Vec<String> = messages.iter().filter_map(there).collect();
+            (!ids.is_empty()).then_some(ids)
+        });
+        match binned {
+            Some(ids) => self.delete_messages(&ids),
+            None => bail!(Answered::gone(
+                "That conversation is not in Trash any more."
+            )),
         }
     }
 
@@ -7617,6 +7642,8 @@ mod tests {
                 Reply::json(200, &m1)
             } else if path.starts_with("/gmail/v1/users/me/messages/m2?") {
                 Reply::json(200, &m2)
+            } else if path.starts_with("/gmail/v1/users/me/messages/m3?") {
+                Reply::json(200, &serde_json::json!({"id": "m3", "labelIds": ["TRASH"]}))
             } else if path.starts_with("/gmail/v1/users/me/threads/t1?") {
                 Reply::json(200, &thread)
             } else if asked.method == "POST" || asked.method == "DELETE" {
@@ -7885,7 +7912,7 @@ mod tests {
         Provider::change(&client, "m:t1:m1", Change::Trash).unwrap();
         Provider::change(&client, "m:t1:m1", Change::Untrash).unwrap();
         Provider::relabel(&client, "m:t1:m2", &["Label_1"], &["INBOX"]).unwrap();
-        Provider::delete_thread(&client, "m:t1:m2").unwrap();
+        Provider::delete_thread(&client, "m:t1:m3").unwrap();
         // A thread's row still changes the whole thread.
         Provider::change(&client, "t1", Change::Star).unwrap();
         let sent: Vec<(String, String)> = server
@@ -7903,7 +7930,11 @@ mod tests {
                 ("POST".into(), me("messages/m1/untrash")),
                 ("POST".into(), me("messages/m1/modify")),
                 ("POST".into(), me("messages/m2/modify")),
-                ("DELETE".into(), me("messages/m2")),
+                (
+                    "GET".into(),
+                    me("messages/m3?format=minimal&fields=id%2ClabelIds"),
+                ),
+                ("POST".into(), me("messages/batchDelete")),
                 ("POST".into(), me("threads/t1/modify")),
             ]
         );
@@ -8142,5 +8173,161 @@ mod recheck_tests {
     fn categories_can_be_moved_on_gmail() {
         assert!(is_relabel_id(&"CATEGORY_UPDATES"));
         assert!(is_relabel_id(&"CATEGORY_PERSONAL"));
+    }
+}
+
+#[cfg(test)]
+mod mail_safety {
+    //! No message is lost, whatever Gmail refuses or fails to answer.
+    use super::*;
+    use crate::fetching::serve::{Reply, Server};
+    use std::collections::BTreeMap;
+
+    type Mail = Arc<Mutex<BTreeMap<String, Vec<String>>>>;
+
+    /// One thread, `t1`, of these messages with their labels, kept as Gmail would;
+    /// `first` is asked before each request is carried out, `after` once it was.
+    fn gmail(
+        messages: &[(&str, &[&str])],
+        first: impl Fn(&str, &str, &Mail) -> Option<Reply> + Send + 'static,
+    ) -> (Server, Mail) {
+        crate::testing::keychain_in_memory();
+        let mail: Mail = Arc::new(Mutex::new(
+            messages
+                .iter()
+                .map(|(id, l)| (id.to_string(), l.iter().map(|l| l.to_string()).collect()))
+                .collect(),
+        ));
+        let server = Server::start(&["oauth2.googleapis.com", "gmail.googleapis.com"]);
+        let kept = mail.clone();
+        server.handle(move |asked| {
+            let path = asked.path.split('?').next().unwrap().to_string();
+            if path == "/token" {
+                let token = serde_json::json!({"access_token": "fresh", "expires_in": 3600});
+                return Some(Reply::json(200, &token));
+            }
+            if let Some(reply) = first(&asked.method, &asked.path, &kept) {
+                return Some(reply);
+            }
+            let mut mail = kept.lock().unwrap();
+            let body = asked.json();
+            let list = |name: &str| -> Vec<String> {
+                serde_json::from_value(body[name].clone()).unwrap_or_default()
+            };
+            let me = path.strip_prefix("/gmail/v1/users/me/").unwrap_or("");
+            let parts: Vec<&str> = me.split('/').collect();
+            let (ids, action): (Vec<String>, &str) = match parts[..] {
+                ["profile"] => {
+                    let me = serde_json::json!({"emailAddress": "me@x.test", "historyId": "1"});
+                    return Some(Reply::json(200, &me));
+                }
+                ["threads", _] => {
+                    let all: Vec<_> = mail
+                        .iter()
+                        .map(|(id, l)| serde_json::json!({"id": id, "labelIds": l}))
+                        .collect();
+                    return Some(Reply::json(
+                        200,
+                        &serde_json::json!({"id": "t1", "messages": all}),
+                    ));
+                }
+                ["threads", _, action] => (mail.keys().cloned().collect(), action),
+                ["messages", "batchModify"] => (list("ids"), "modify"),
+                ["messages", "batchDelete"] => (list("ids"), "delete"),
+                ["messages", id, action] => (vec![id.to_string()], action),
+                _ => return Some(Reply::status(404)),
+            };
+            for id in ids {
+                if action == "delete" {
+                    mail.remove(&id);
+                } else if let Some(labels) = mail.get_mut(&id) {
+                    let (mut add, mut off) = (list("addLabelIds"), list("removeLabelIds"));
+                    match action {
+                        "trash" => (add, off) = (vec!["TRASH".into()], vec!["INBOX".into()]),
+                        "untrash" => off = vec!["TRASH".into()],
+                        _ => {}
+                    }
+                    labels.retain(|l| !off.contains(l) && !add.contains(l));
+                    labels.append(&mut add);
+                }
+            }
+            Some(Reply::json(200, &serde_json::json!({})))
+        });
+        (server, mail)
+    }
+
+    fn client(account: &str) -> Client {
+        Client::new(Config::new("id", None).unwrap(), "r".into(), account.into())
+    }
+
+    fn labels(mail: &Mail, id: &str) -> Vec<String> {
+        mail.lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| vec!["DELETED".into()])
+    }
+
+    #[test]
+    fn a_queued_change_gmail_failed_for_waits() {
+        let (_server, mail) = gmail(&[("m1", &["INBOX"])], |method, path, _| {
+            (method == "POST" && !path.starts_with("/token")).then(|| Reply::status(503))
+        });
+        let client = client("c1");
+        let changes = vec![(
+            "t1".to_string(),
+            crate::outbox::Action::Change(Change::Archive),
+        )];
+        let done =
+            crate::outbox::catch_up(&client, &changes, &[], &mut Default::default()).unwrap();
+        assert_eq!(labels(&mail, "m1"), ["INBOX"], "not made");
+        assert_eq!((done.changes, done.set_aside), (0, 0), "so it stays queued");
+    }
+
+    #[test]
+    fn a_send_gmail_may_have_made_is_asked_for_once() {
+        for status in [500, 502, 503] {
+            let (server, _mail) = gmail(&[], move |method, path, _| {
+                (method == "POST" && path.contains("/send")).then(|| Reply::status(status))
+            });
+            let outgoing = Outgoing {
+                to: "ana@x.test".into(),
+                subject: "Hi".into(),
+                ..Outgoing::default()
+            };
+            let error = client("c4").send_message(&outgoing).unwrap_err();
+            assert_eq!(crate::outbox::failed(&error), crate::outbox::Failed::Unsure);
+            assert_eq!(
+                server
+                    .log()
+                    .iter()
+                    .filter(|a| a.path.contains("/send"))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn deleted_for_good_is_what_is_in_trash_alone() {
+        let (server, mail) = gmail(
+            &[
+                ("m1", &["TRASH"]),
+                ("m2", &["INBOX"]),
+                ("m3", &["SENT"]),
+                ("m4", &["SPAM"]),
+            ],
+            |_, _, _| None,
+        );
+        client("c6").delete_thread("t1").unwrap();
+        let left: Vec<String> = mail.lock().unwrap().keys().cloned().collect();
+        assert_eq!(left, ["m2", "m3", "m4"]);
+        assert!(server.log().iter().all(|a| a.method != "DELETE"));
+        // Nothing left in Trash: what is in Spam, then nothing.
+        client("c6").delete_thread("t1").unwrap();
+        assert_eq!(labels(&mail, "m4"), ["DELETED"]);
+        let error = client("c6").delete_thread("t1").unwrap_err();
+        assert!(crate::mail::is_gone(&error));
+        assert_eq!(labels(&mail, "m2"), ["INBOX"]);
     }
 }

@@ -60,6 +60,8 @@ mod write;
 #[cfg(test)]
 mod fake;
 #[cfg(test)]
+mod mail_safety;
+#[cfg(test)]
 mod tests;
 
 pub use discover::{
@@ -644,16 +646,20 @@ pub(crate) struct Answers(Vec<(String, Value, String)>);
 
 impl Answers {
     /// The answer named `name` to the call `id`. An error the call was answered with is
-    /// the error (`MethodError`).
+    /// the error (`MethodError`), unless its answer is there too: the error is then of a
+    /// call it made by itself (filing a sent message, `onSuccessUpdateEmail`).
     pub(crate) fn of(&self, id: &str, name: &str) -> Result<&Value> {
-        if let Some((_, args, _)) = self.0.iter().find(|(n, _, i)| i == id && n == "error") {
-            return Err(method_error(args).into());
+        let to = |name: &str| {
+            let mut answers = self.0.iter();
+            answers.find(|(n, _, i)| i == id && n == name)
+        };
+        if let Some((_, args, _)) = to(name) {
+            return Ok(args);
         }
-        self.0
-            .iter()
-            .find(|(n, _, i)| i == id && n == name)
-            .map(|(_, args, _)| args)
-            .ok_or_else(|| anyhow!("The mail server did not answer {name}."))
+        Err(match to("error") {
+            Some((_, args, _)) => method_error(args).into(),
+            None => anyhow!("The mail server did not answer {name}."),
+        })
     }
 }
 
@@ -1222,7 +1228,11 @@ impl Client {
             .set("Content-Type", "application/json")
             .set("Accept", "application/json")
             .send_bytes(&body);
-        let response = self.heard(answer.map_err(|error| failed(error, &self.account)))?;
+        let response = self.heard(answer.map_err(|error| match error {
+            // The server's address, not anything on it (a message, a draft): never `gone`.
+            crate::http::Error::Status(404, _) => anyhow!("The mail server did not answer (404)."),
+            error => failed(error, &self.account),
+        }))?;
         let body = read_capped(response, MAX_ANSWER_BYTES).context(MayHaveArrived)?;
         drop(permit);
         let value: Value = serde_json::from_slice(&body)

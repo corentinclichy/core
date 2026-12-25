@@ -310,6 +310,8 @@ impl Client {
         }
         let at_once = CHANGES_AT_ONCE.min(self.session()?.limits.get);
         let mut boxes_changed = false;
+        // Forgotten once every page is read: cut off before, they are told of again.
+        let mut gone = Vec::new();
         for page in 0.. {
             if page == MOST_PAGES {
                 return Err(HistoryExpired.into());
@@ -382,9 +384,7 @@ impl Client {
                         add(&mut changes.threads, &thread);
                     }
                 }
-                for id in &destroyed {
-                    index.forget(id);
-                }
+                gone.extend(destroyed);
             }
             if let Some(boxes) = boxes {
                 let state = answers
@@ -403,6 +403,9 @@ impl Client {
             if feed.get("hasMoreChanges").and_then(|m| m.as_bool()) != Some(true) {
                 break;
             }
+        }
+        for id in &gone {
+            self.index.lock().unwrap().forget(id);
         }
         if boxes_changed {
             self.forget_mailboxes();

@@ -1356,6 +1356,10 @@ fn a_thread_is_deleted_for_good() {
     let fake = Fake::start();
     let (ana, _, _) = three_threads(&fake);
     let client = fake.client();
+    // Only from Trash.
+    let error = client.delete_thread(&ana).unwrap_err();
+    assert!(crate::mail::is_gone(&error));
+    client.change(&ana, Change::Trash).unwrap();
     client.delete_thread(&ana).unwrap();
     assert!(mailboxes_of(&fake, &ana).is_empty());
     assert!(crate::mail::is_gone(
@@ -2706,6 +2710,7 @@ fn a_change_to_a_message_row_patches_that_message_alone() {
     client.change(&first, Change::Untrash).unwrap();
     assert_eq!(mailboxes_of(&fake, &ana), [vec!["Inbox"], vec!["Archive"]]);
     // Deleted for good: that message only.
+    client.change(&ana, Change::Trash).unwrap();
     client.delete_thread(&reply).unwrap();
     assert_eq!(emails_of(&fake, &ana), [a[0].clone()]);
     assert!(crate::mail::is_gone(
