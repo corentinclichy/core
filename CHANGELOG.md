@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.130] - 2026-12-25
+
 ### Added
 
 - `MailStore::search_count` says how many conversations of the kept mail a search finds. Thanks, [kwinchester531](https://github.com/kwinchester531).
