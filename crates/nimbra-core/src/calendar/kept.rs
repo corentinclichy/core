@@ -131,6 +131,18 @@ pub fn load(store: &Store, account: &Account, months: &[Month]) -> Agenda {
     agenda
 }
 
+/// All that was kept of `account`, whichever months it is of, to search in. Blocking (disk).
+pub fn load_all(store: &Store, account: &Account) -> Agenda {
+    let prefix = format!("events-{}-", account.id);
+    let names = store.names(&prefix);
+    let months: Vec<Month> = names
+        .iter()
+        .filter_map(|name| format!("{}-01", name.strip_prefix(&prefix)?).parse().ok())
+        .map(Month::of)
+        .collect();
+    load(store, account, &months)
+}
+
 /// Reads `account` at its provider for `months`. A calendar that could not be read has what
 /// was kept of it before; the first error is returned beside. Nothing is saved: the caller
 /// does (`keep`), once it knows that the account is still there. Blocking (network).
@@ -298,6 +310,13 @@ mod tests {
                 from,
             )])
         }
+        fn search(
+            &self,
+            _: &str,
+            _: &crate::calendar::search::Asked,
+        ) -> Result<crate::calendar::search::Found> {
+            unreachable!()
+        }
         fn create(&self, _: &str, _: &Draft) -> Result<Event> {
             unreachable!()
         }
@@ -355,6 +374,7 @@ mod tests {
         keep(&store, "abc123", &agenda);
         crate::store::flush_store(&store, Instant::now() + Duration::from_secs(5));
         assert_eq!(load(&store, &account, &months), agenda);
+        assert_eq!(load_all(&store, &account), agenda);
 
         provider.second_fails.store(true, Ordering::SeqCst);
         let (again, failed) = refresh(&store, &account, &provider, &months).unwrap();

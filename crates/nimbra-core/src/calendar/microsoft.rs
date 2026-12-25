@@ -9,8 +9,11 @@ use serde_json::{Value, json};
 
 use super::api::{Api, MAX_PAGES, segment, text};
 use super::repeat::{Ends, On, Repeat, from_its_first, week_of, weekday};
-use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Service, Times, When};
-use super::{Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Reminds, Unsure};
+use super::search::{Asked, Found, MOST_SERIES};
+use super::{
+    Answer, Calendar, Changes, Draft, Event, Gone, Guest, MOST_GUESTS, MOST_NOTES, NotAllowed,
+    Provider, Reminds, Service, Times, Unsure, When,
+};
 use super::{around_first, color, deleted, first, join_in, known_zone, knows_who_loses};
 use super::{line, link, one_line, same_address, short, stretch, twice, zones};
 
@@ -137,6 +140,54 @@ impl Microsoft {
         let answer = answer.ok()?;
         let times = answer["value"].as_array()?.iter();
         first(times.filter_map(|item| self.read(calendar, item)).collect())
+    }
+
+    /// The time of the repeating event `whole` that comes after `now`, else its last one: they
+    /// are only listed between two moments, looked at further and further away.
+    fn next_of(
+        &self,
+        whole: &Event,
+        now: DateTime<Utc>,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Option<Event>> {
+        const AWAY: [(i64, i64); 3] = [(0, 35), (35, 400), (400, 1_800)];
+        let day = Duration::days;
+        let ahead = AWAY.map(|(near, far)| (now + day(near), now + day(far), true));
+        let behind = AWAY.map(|(near, far)| (now - day(far), now - day(near), false));
+        for (from, to, is_ahead) in ahead.into_iter().chain(behind) {
+            if !wanted() {
+                return Ok(None);
+            }
+            let mut answer = self.0.ask(
+                "GET",
+                &format!("{}/instances", path(&whole.id)),
+                &[
+                    ("startDateTime", &stamp(from)),
+                    ("endDateTime", &stamp(to)),
+                    ("$select", FIELDS),
+                    ("$top", "250"),
+                ],
+                &READ,
+                None,
+            )?;
+            let mut times: Vec<Event> = Vec::new();
+            for _ in 0..MAX_PAGES {
+                let items = answer["value"].as_array().into_iter().flatten();
+                times.extend(items.filter_map(|item| self.read(&whole.calendar, item)));
+                match answer["@odata.nextLink"].as_str() {
+                    Some(next) => answer = self.0.next(next, &READ)?,
+                    None => break,
+                }
+            }
+            let time = match is_ahead {
+                true => first(times),
+                false => times.into_iter().max_by_key(|event| event.start.moment()),
+            };
+            if time.is_some() {
+                return Ok(time);
+            }
+        }
+        Ok(None)
     }
 
     /// The event `draft` was made into, when the answer that says so got lost.
@@ -341,6 +392,52 @@ impl Provider for Microsoft {
             }
         }
         Err(self.0.too_long())
+    }
+
+    /// Graph has no `$search` for events, and its search API only knows the main calendar of
+    /// a work account: events are filtered by their title, at any time.
+    fn search(&self, calendar: &str, asked: &Asked) -> Result<Found> {
+        let words = asked.words.typed().split_whitespace();
+        let has = words.map(|word| format!("contains(subject,'{}')", word.replace('\'', "''")));
+        let filter = has.collect::<Vec<_>>().join(" and ");
+        let mut found = Found::default();
+        found.limits.titles_only = true;
+        let mut series: Vec<Event> = Vec::new();
+        let mut answer = self.0.ask(
+            "GET",
+            &format!("/calendars/{}/events", segment(calendar)),
+            &[("$filter", &filter), ("$select", FIELDS), ("$top", "100")],
+            &READ,
+            None,
+        )?;
+        for turn in 0.. {
+            for item in answer["value"].as_array().into_iter().flatten() {
+                let Some(event) = self.read(calendar, item) else {
+                    continue;
+                };
+                if !asked.words.find(&event) {
+                    continue;
+                }
+                match item["type"] == "seriesMaster" {
+                    true => series.push(event),
+                    false => found.events.push(event),
+                }
+            }
+            match answer["@odata.nextLink"].as_str() {
+                Some(_) if turn + 1 >= MAX_PAGES || !(asked.wanted)() => {
+                    found.limits.more = true;
+                    break;
+                }
+                Some(next) => answer = self.0.next(next, &READ)?,
+                None => break,
+            }
+        }
+        found.limits.more |= series.len() > MOST_SERIES;
+        for whole in series.iter().take(MOST_SERIES) {
+            let next = self.next_of(whole, asked.now, asked.wanted)?;
+            found.events.extend(next);
+        }
+        Ok(found)
     }
 
     fn create(&self, calendar: &str, draft: &Draft) -> Result<Event> {
@@ -635,6 +732,7 @@ mod tests {
     use crate::calendar::Service;
     use crate::calendar::api::for_tests;
     use crate::calendar::repeat::{LAST_DATE, LAST_WEEK};
+    use crate::calendar::search::Words;
     use crate::fetching::serve::{Reply, Server};
 
     fn microsoft() -> Microsoft {
@@ -1164,5 +1262,47 @@ mod tests {
         let refused = microsoft().create("cal", &draft).unwrap_err();
         assert!(refused.is::<NotAllowed>());
         assert_eq!(server.requests(), 0);
+    }
+
+    #[test]
+    fn a_search_filters_titles_and_gives_a_series_its_next_time() {
+        let server = Server::start(&["graph.microsoft.com"]);
+        server.handle(|asked| {
+            let mut one = invited();
+            one["subject"] = json!("Ana's review");
+            let answer = if asked.path.contains("/instances") {
+                // Nothing in the first weeks: it is looked for further away.
+                match asked.path.contains("startDateTime=2026-12-22") {
+                    true => json!({"value": []}),
+                    false => {
+                        one["id"] = json!("next");
+                        json!({"value": [one]})
+                    }
+                }
+            } else {
+                let mut whole = one.clone();
+                whole["type"] = json!("seriesMaster");
+                json!({"value": [one, whole]})
+            };
+            Some(Reply::json(200, &answer))
+        });
+        let words = Words::new("ana's REVIEW").unwrap();
+        let asked = Asked {
+            words: &words,
+            now: "2026-12-22T09:00:00Z".parse().unwrap(),
+            wanted: &|| true,
+        };
+        let found = microsoft().search("c", &asked).unwrap();
+        assert!(found.limits.titles_only && !found.limits.more);
+        assert_eq!(found.events.len(), 2);
+        assert_eq!(found.events[1].id, "next");
+        let log = server.log();
+        assert_eq!(log.len(), 3);
+        let path = log[0].path.replace('+', " ");
+        // A quote is doubled: what is typed never ends the text it is in.
+        assert!(
+            path.contains("contains%28subject%2C%27ana%27%27s%27%29 and contains"),
+            "{path}"
+        );
     }
 }

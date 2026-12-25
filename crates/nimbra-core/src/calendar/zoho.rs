@@ -16,8 +16,11 @@ use super::api::{Api, segment, text};
 use super::google::plain;
 use super::remind::Way;
 use super::repeat::from_its_first;
-use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Service, Times, When};
-use super::{Changed, Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Reminds, Unsure};
+use super::search::{Asked, Found, Scanned};
+use super::{
+    Answer, Calendar, Changed, Changes, Draft, Event, Gone, Guest, MOST_GUESTS, MOST_NOTES,
+    NotAllowed, Provider, Reminds, Service, Times, Unsure, When,
+};
 use super::{
     color, deleted, join_in, knows_who_hears, knows_who_loses, line, link, one_line, same_address,
     short,
@@ -26,13 +29,16 @@ use super::{stretch, twice, zone};
 
 /// The longest stretch of events Zoho gives at once.
 const RANGE: Duration = Duration::days(31);
+/// How many of those are read to find an event in, before the one today is in and from it on:
+/// half a year back and a year ahead.
+const SEARCHED: (i64, i64) = (6, 13);
 /// The longest event sent. A longer address is refused before it leaves, and nothing would
 /// tell that from an answer that got lost.
 const LONGEST: usize = 60_000;
 /// Asks for the notes too.
 const WITH_NOTES: [(&str, &str); 1] = [("Accept", "application/json+large")];
 
-pub(super) struct Zoho(pub Api);
+pub(super) struct Zoho(pub Api, pub Scanned);
 
 impl Zoho {
     fn path(calendar: &str, id: &str) -> String {
@@ -260,6 +266,7 @@ impl Zoho {
 
     /// Zoho takes an event in the address it is asked by, which cannot be of any length.
     fn change(&self, method: &str, path: &str, data: &Value) -> Result<Value> {
+        self.1.forget();
         let data = data.to_string();
         let escaped: String = url::form_urlencoded::byte_serialize(data.as_bytes()).collect();
         if escaped.len() > LONGEST {
@@ -434,6 +441,33 @@ impl Provider for Zoho {
             start = end;
         }
         Ok(events)
+    }
+
+    /// Zoho has no search of events, and gives them 31 days at a time: those around today are
+    /// read, and searched here.
+    fn search(&self, calendar: &str, asked: &Asked) -> Result<Found> {
+        // The same stretches whenever it is asked, to know those read before.
+        let starts = |stretch: i64| DateTime::UNIX_EPOCH + RANGE * stretch as i32;
+        let today = (asked.now - DateTime::UNIX_EPOCH)
+            .num_days()
+            .div_euclid(RANGE.num_days());
+        let (first, after) = (today - SEARCHED.0, today + SEARCHED.1);
+        let mut found = Found::default();
+        found.limits.between = Some((starts(first), starts(after)));
+        for stretch in first..after {
+            if !(asked.wanted)() {
+                found.limits.more = true;
+                break;
+            }
+            let read = || self.events(calendar, starts(stretch), starts(stretch + 1));
+            let events = self.1.read(calendar, stretch, read, asked.words)?;
+            for event in events {
+                if !found.events.iter().any(|known| known.id == event.id) {
+                    found.events.push(event);
+                }
+            }
+        }
+        Ok(found)
     }
 
     fn create(&self, calendar: &str, draft: &Draft) -> Result<Event> {
@@ -617,10 +651,11 @@ mod tests {
     use crate::calendar::Service;
     use crate::calendar::api::for_tests;
     use crate::calendar::repeat::{On, Repeat};
+    use crate::calendar::search::Words;
     use crate::fetching::serve::{Asked, Reply, Server};
 
     fn zoho() -> Zoho {
-        Zoho(for_tests(Service::Zoho))
+        Zoho(for_tests(Service::Zoho), Scanned::default())
     }
 
     fn repeating() -> Value {
@@ -1152,5 +1187,38 @@ mod tests {
         item["app_data"] = json!({"meetingdata": {"meetinglink": url}});
         let event = zoho().read("c", &item).unwrap();
         assert_eq!(event.join.as_deref(), Some(url));
+    }
+
+    #[test]
+    fn a_search_reads_what_is_around_once_and_says_how_far() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        server.handle(|_| Some(Reply::json(200, &json!({"events": [repeating()]}))));
+        let zoho = zoho();
+        let search = |typed: &str| {
+            let words = Words::new(typed).unwrap();
+            let asked = super::Asked {
+                words: &words,
+                now: "2026-12-22T09:00:00Z".parse().unwrap(),
+                wanted: &|| true,
+            };
+            zoho.search("c", &asked).unwrap()
+        };
+        let title = repeating()["title"].as_str().unwrap().to_lowercase();
+        let found = search(&title);
+        assert_eq!(found.events.len(), 1);
+        let (from, to) = found.limits.between.unwrap();
+        let now: DateTime<Utc> = "2026-12-22T09:00:00Z".parse().unwrap();
+        assert!(now - from >= RANGE * 6 && to - now >= RANGE * 12);
+        let requests = server.requests();
+        assert_eq!(requests, 19);
+        // The next letter asks for nothing, and what is typed never leaves.
+        assert!(search("zzz").events.is_empty());
+        assert_eq!(server.requests(), requests);
+        assert!(server.log().iter().all(|asked| !asked.path.contains("zzz")));
+        let event = zoho.read("c", &repeating()).unwrap();
+        zoho.delete(&event, Times::This).unwrap();
+        let requests = server.requests();
+        search(&title);
+        assert_eq!(server.requests(), requests + 19, "read again once changed");
     }
 }
