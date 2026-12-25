@@ -13,9 +13,10 @@ use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
 use serde_json::{Value, json};
 
 use super::api::{Api, segment, text};
-use super::google::{plain, rule};
+use super::google::plain;
 use super::remind::Way;
-use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Times, When};
+use super::repeat::from_its_first;
+use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Service, Times, When};
 use super::{Changed, Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Reminds, Unsure};
 use super::{
     color, deleted, join_in, knows_who_hears, knows_who_loses, line, link, one_line, same_address,
@@ -328,8 +329,8 @@ fn made(draft: &Draft) -> Value {
     if !draft.guests.is_empty() {
         data["notify_attendee"] = json!(1);
     }
-    if let Some(rule) = rule(draft.repeat) {
-        data["rrule"] = json!(format!("{rule};INTERVAL=1"));
+    if let Some(repeat) = &draft.repeat {
+        data["rrule"] = json!(repeat.rule(draft.start, Service::Zoho));
     }
     data
 }
@@ -436,6 +437,7 @@ impl Provider for Zoho {
     }
 
     fn create(&self, calendar: &str, draft: &Draft) -> Result<Event> {
+        let draft = &from_its_first(draft, Service::Zoho)?;
         let path = format!("/calendars/{}/events", segment(calendar));
         match self.change("POST", &path, &made(draft)) {
             // Zoho has no name of ours for it: whether it was made is looked at, and it is
@@ -614,6 +616,7 @@ mod tests {
     use super::*;
     use crate::calendar::Service;
     use crate::calendar::api::for_tests;
+    use crate::calendar::repeat::{On, Repeat};
     use crate::fetching::serve::{Asked, Reply, Server};
 
     fn zoho() -> Zoho {
@@ -1053,14 +1056,17 @@ mod tests {
         let mut draft = Draft::of(&zoho().read("c", &repeating()).unwrap());
         draft.start = When::Day("2026-12-24".parse().unwrap());
         draft.end = When::Day("2026-12-26".parse().unwrap());
-        draft.repeat = crate::calendar::Repeat::Yearly;
+        draft.repeat = Some(Repeat::new(1, On::YearDate));
         zoho().create("c", &draft).unwrap();
         let (method, data) = sent(&server).remove(0);
         assert_eq!(method, "POST");
         assert_eq!(data["isallday"], true);
         assert_eq!(data["dateandtime"]["start"], "20261224");
         assert_eq!(data["dateandtime"]["end"], "20261225");
-        assert_eq!(data["rrule"], "FREQ=YEARLY;INTERVAL=1");
+        assert_eq!(
+            data["rrule"],
+            "FREQ=YEARLY;INTERVAL=1;BYMONTH=12;BYMONTHDAY=24"
+        );
         assert_eq!(data["notify_attendee"], 1);
         assert_eq!(data["attendees"][0]["email"], "zoe@example.com");
     }
