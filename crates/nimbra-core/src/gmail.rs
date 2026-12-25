@@ -4900,6 +4900,12 @@ impl Part {
 
 /// One message of a thread as the apps show it (`Client::thread`).
 fn message_of(m: &RawMessage) -> Message {
+    let unsubscribe = unsubscribe_link(m.header("List-Unsubscribe"));
+    let authenticity = crate::mail::authenticity(
+        m.header("Authentication-Results"),
+        &address_of(m.header("From")),
+        &crate::mail::Receiver::Gmail,
+    );
     Message {
         key: m.id.clone(),
         from: person(m.header("From")),
@@ -4912,12 +4918,13 @@ fn message_of(m: &RawMessage) -> Message {
             .as_ref()
             .map(|p| attachments(p, &m.id))
             .unwrap_or_default(),
-        unsubscribe: unsubscribe_link(m.header("List-Unsubscribe")),
-        authenticity: crate::mail::authenticity(
-            m.header("Authentication-Results"),
-            &address_of(m.header("From")),
-            &crate::mail::Receiver::Gmail,
+        one_click: crate::unsubscribe::one_click(
+            unsubscribe.as_deref(),
+            m.header("List-Unsubscribe-Post"),
+            authenticity,
         ),
+        unsubscribe,
+        authenticity,
         own_copy: is_own_copy(&m.label_ids),
         draft: crate::mail::is_unsent(&m.label_ids),
         unread: m.label_ids.iter().any(|l| l == "UNREAD"),

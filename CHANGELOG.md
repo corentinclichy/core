@@ -4,6 +4,12 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+- `mail::Message` and `listing::Header` have a new public field, `one_click`, so code that builds one with a struct literal must add it. See Added.
+
+### Added
+- **A mailing list can be left in one click, without opening its page.** `one_click` says the list takes it (List-Unsubscribe-Post, RFC 8058), and `unsubscribe::leave(link)` asks the list with a POST, to a public https host only. Many of these addresses show an error when a browser opens them. The Swift and Kotlin API does not have it yet. Thanks, [corentinclichy](https://github.com/corentinclichy).
+
 ## [0.1.125] - 2026-12-24
 
 ### Breaking

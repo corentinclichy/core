@@ -2549,6 +2549,9 @@ pub struct Message {
     pub attachments: Vec<Attachment>,
     /// Where to unsubscribe (`https:` or `mailto:`), from the List-Unsubscribe header.
     pub unsubscribe: Option<String>,
+    /// Whether `unsubscribe::leave` can use that link: the list takes the user off without
+    /// a page to confirm on (List-Unsubscribe-Post, RFC 8058).
+    pub one_click: bool,
     /// The sender's bare email address, for replying.
     pub address: String,
     /// The RFC 5322 Message-ID header, for threading a reply.

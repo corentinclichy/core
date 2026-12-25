@@ -156,6 +156,10 @@ pub struct Header {
     pub date_ms: i64,
     pub attachments: Vec<mail::Attachment>,
     pub unsubscribe: Option<String>,
+    /// Whether that link leaves the list in one click (`mail::Message::one_click`). False
+    /// for a message kept before it was read, until its thread is read again.
+    #[serde(default)]
+    pub one_click: bool,
     /// The RFC 5322 Message-ID, to reply to this message specifically.
     pub message_id: String,
     /// Its References, oldest first, for a reply's (`mail::ReplyTo::references`). Empty for
@@ -204,6 +208,7 @@ impl Header {
             date_ms: message.timestamp_ms,
             attachments: message.attachments.clone(),
             unsubscribe: message.unsubscribe.clone(),
+            one_click: message.one_click,
             message_id: message.message_id.clone(),
             references: message.references.clone(),
             authenticity: message.authenticity,
@@ -2239,6 +2244,7 @@ mod tests {
             reply_to: None,
             attachments: Vec::new(),
             unsubscribe: None,
+            one_click: false,
             address: String::new(),
             message_id: String::new(),
             references: Vec::new(),
@@ -2290,6 +2296,7 @@ mod tests {
             reply_to: None,
             attachments: Vec::new(),
             unsubscribe: None,
+            one_click: false,
             address: format!("{}@example.com", sender.to_lowercase()),
             message_id: format!("<{sender}@x>"),
             references: Vec::new(),
