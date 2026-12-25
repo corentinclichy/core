@@ -11,6 +11,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **Opening a label for the first time is faster with a lot of kept mail**, and so is the count of the mail kept. Both read a small index instead of every conversation's row: with 58,823 conversations, 0.15 s instead of 2.5 s for the label. The index is made the first time the store opens. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **The first download of a mailbox writes less to disk.** The messages of a step are kept together, up to about 1 MB at a time, instead of in a write for each conversation: 20 MB instead of 73 MB in 12 seconds of a large mailbox's download. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **Listing and downloading a large IMAP mailbox takes less processor time.** The copies of a page's conversations are found in one pass over the index, not one pass for each. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A check of a large IMAP mailbox no longer writes its whole index again.** What changed since the last whole write is kept in a record of its own, `imap-index-changes`. With 100,000 messages, one change took 182 ms to save, and now takes 2.5 ms. An older version still opens the index. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.129] - 2026-12-25
 

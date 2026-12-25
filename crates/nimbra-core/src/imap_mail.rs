@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::imap_compress::{Ask as CompressAsk, Wire};
+use crate::listing;
 use crate::mail::{
     Change, Changes, Draft, DraftGone, Errors, HistoryExpired, Label, MayHaveArrived, Message, Met,
     NoAnswer, Offline, OtherMailbox, Outgoing, OutgoingFile, Person, Proton, Provider, RateLimited,
@@ -50,6 +51,7 @@ use crate::servers::{Secret, Security, Server, Servers};
 use crate::store::{Json, Store};
 use crate::tls::{self, TlsStream};
 
+mod kept;
 mod sent_copy;
 
 type Session = ::imap::Session<Wire<TlsStream>>;
@@ -449,7 +451,9 @@ struct Indexed {
     oldest: u32,
     /// Indexed back to its first message.
     complete: bool,
-    messages: BTreeMap<u32, Entry>,
+    /// Shared with the copies of the index made to be read or saved (`kept`): only a message
+    /// that changes is copied.
+    messages: BTreeMap<u32, listing::Shared<Entry>>,
     /// HIGHESTMODSEQ at the last look, where the server has CONDSTORE: flags changed since
     /// are all that is asked for. (Defaults: indexes saved before still load.)
     #[serde(default)]
@@ -521,7 +525,7 @@ impl Indexed {
         below[..over]
             .iter()
             .filter_map(|(_, uid)| self.messages.remove(uid))
-            .map(|entry| entry.thread)
+            .map(|entry| entry.thread.clone())
             .filter(|thread| thread != keep)
             .collect()
     }
@@ -674,9 +678,13 @@ fn to_extend(edges: &[(bool, Option<i64>)], target: Option<i64>) -> Vec<usize> {
         .collect()
 }
 
-/// The index and the change feed, kept in the account's store.
-#[derive(Serialize, Deserialize)]
+/// The index and the change feed, kept in the account's store (`kept`).
+#[derive(Clone, Serialize, Deserialize)]
 struct State {
+    /// Which `INDEX` this is, for what changed since (`kept::keep`) to be known as its own.
+    /// None in one an older version wrote.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    id: String,
     /// The format it was kept in (`INDEX_FORMAT`); 0 for indexes kept before it was.
     #[serde(default)]
     format: u32,
@@ -796,6 +804,7 @@ fn greeting_abilities(greeting: &[u8]) -> Option<Vec<String>> {
 impl Default for State {
     fn default() -> Self {
         State {
+            id: String::new(),
             format: INDEX_FORMAT,
             folders: HashMap::new(),
             gmail_inbox_generation: 0,
@@ -947,7 +956,7 @@ impl State {
             let threads: HashSet<String> = known
                 .messages
                 .into_values()
-                .map(|entry| entry.thread)
+                .map(|entry| entry.thread.clone())
                 .collect();
             for thread in threads {
                 self.note(&thread, Arrival::No);
@@ -1556,7 +1565,7 @@ fn stands(known: &Indexed, validity: u32, now: Seen) -> bool {
     known.uid_validity == validity
         && known.uid_next != 0
         && known.keywords_read
-        && !known.messages.values().any(Entry::unlooked)
+        && !known.messages.values().any(|entry| entry.unlooked())
         && unchanged(known, now)
 }
 
@@ -2278,6 +2287,9 @@ pub struct Client {
     /// The index as it was last saved (its feed's place, `State::seq`, and
     /// `State::reshaped`), and when.
     saved: Mutex<Option<((u64, u64), Instant)>>,
+    /// The index as it was last written whole. Taken before `state`, and held while the
+    /// index is saved: one save at a time.
+    base: Mutex<Option<kept::Base>>,
     raw: Mutex<VecDeque<(String, Arc<Vec<u8>>)>>,
     /// Forwarded messages that were not at their key any more (`kept_raw`): where each was
     /// found again, or `None` when it was looked for and not found. Memory only.
@@ -2616,6 +2628,7 @@ impl Client {
             state: Mutex::new(State::default()),
             store: Mutex::new(None),
             saved: Mutex::new(None),
+            base: Mutex::new(None),
             raw: Mutex::new(VecDeque::new()),
             moved: Mutex::default(),
             writes: AtomicU64::new(0),
@@ -3676,7 +3689,7 @@ impl Client {
             return Ok(Some(false));
         }
         let fresh = known.uid_validity != validity || known.uid_next == 0;
-        let uncounted = known.messages.values().any(Entry::unlooked);
+        let uncounted = known.messages.values().any(|entry| entry.unlooked());
         let mut touched: Vec<(String, bool)> = Vec::new();
         let mut removed = Vec::new();
         // A folder looked at for the first time: its messages are no change to anything
@@ -3703,7 +3716,7 @@ impl Client {
             known.complete = whole;
             for (uid, entry) in self.fetch_rows(connection, folder, &uids)? {
                 touched.push((entry.thread.clone(), false));
-                known.messages.insert(uid, entry);
+                known.messages.insert(uid, entry.into());
             }
             if connection.validity != validity {
                 return Ok(None);
@@ -3736,7 +3749,7 @@ impl Client {
                     let arrival = !entry.seen
                         && (folder.role == Role::Inbox || (filing && !in_gmail_inbox(&entry)));
                     touched.push((entry.thread.clone(), arrival));
-                    known.messages.insert(uid, entry);
+                    known.messages.insert(uid, entry.into());
                 }
                 if connection.validity != validity {
                     return Ok(None);
@@ -3918,6 +3931,7 @@ impl Client {
                 let due: HashMap<u32, PreviewDue> = known
                     .messages
                     .iter_mut()
+                    .filter(|(_, entry)| entry.preview_due.is_some())
                     .filter_map(|(uid, entry)| Some((*uid, entry.preview_due.take()?)))
                     .collect();
                 (known.uid_validity, due)
@@ -4135,13 +4149,13 @@ impl Client {
             state
                 .folders
                 .values()
-                .flat_map(|other| other.messages.values()),
+                .flat_map(|other| other.messages.values().map(|entry| &**entry)),
         );
         for (uid, entry) in rows {
             if reached.is_some_and(|reached| entry.timestamp_ms >= reached) {
                 noted.insert(entry.thread.clone());
             }
-            known.messages.insert(uid, entry);
+            known.messages.insert(uid, entry.into());
         }
         if !state.keep_folder(folder, known, self.servers.is_gmail(), generation, &[]) {
             return Ok(None);
@@ -4746,7 +4760,9 @@ impl Client {
                 .forget_in(thread, &folder.name);
             return Ok(false);
         };
-        known.messages.extend(rows);
+        known
+            .messages
+            .extend(rows.into_iter().map(|(uid, entry)| (uid, entry.into())));
         // Other threads' replies found before go when there are too many to look at in one
         // command: those threads find them again when opened.
         let dropped = known.cap_below(UIDS_AT_ONCE, thread);
@@ -4843,7 +4859,7 @@ impl Client {
                         copies.entry(entry.thread.clone()).or_default().push((
                             folder.clone(),
                             *uid,
-                            entry.clone(),
+                            Entry::clone(entry),
                         ));
                     }
                 }
@@ -4860,7 +4876,7 @@ impl Client {
             if let Some(known) = state.folders.get(&folder.name) {
                 for (uid, entry) in &known.messages {
                     if entry.thread == thread {
-                        copies.push((folder.clone(), *uid, entry.clone()));
+                        copies.push((folder.clone(), *uid, Entry::clone(entry)));
                     }
                 }
             }
@@ -4877,24 +4893,38 @@ impl Client {
         self.with(true, |connection| self.folders(connection))
     }
 
-    /// Saves the index, unless the store is not open yet. The index is only held while it is
-    /// turned into JSON: pages and checks go on while it is encrypted and written.
+    /// Saves the index, unless the store is not open yet: what changed in it since it was
+    /// last written whole, or all of it (`kept`). The index is only held while that is
+    /// taken from it: pages and checks go on while it is written.
     fn save(&self) {
         let known = self.watch.known();
-        let (store, json, taken, at) = {
-            let mut state = self.state.lock().unwrap();
-            // Read with the index, so the place noted is the one this store is given
-            // (`keep_rows_in` sets the store and moves the place together).
-            let Some(store) = self.store.lock().unwrap().clone() else {
-                return;
-            };
-            state.known = known;
-            // Numbered while held, so of two saves the copy made later is the one kept.
-            let taken = store.snapshot();
-            (store, Json::of(&*state), taken, state.place())
+        let mut base = self.base.lock().unwrap();
+        // Set with the index and under `base` (`keep_rows_in`), so the place noted is the
+        // one this store is given.
+        let Some(store) = self.store.lock().unwrap().clone() else {
+            return;
         };
-        match json.and_then(|json| store.save_newest_json(INDEX, json, taken)) {
-            Ok(()) => *self.saved.lock().unwrap() = Some((at, Instant::now())),
+        // Numbered while held, so of two saves the copy made later is the one kept.
+        let (since, taken, at) = {
+            let mut state = self.state.lock().unwrap();
+            state.known = known;
+            let since = kept::since(&store, base.as_ref(), &state);
+            (since, store.snapshot(), state.place())
+        };
+        let changes = since.is_some_and(|since| {
+            kept::keep_since(&store, &mut base, &since, taken).unwrap_or(false)
+        });
+        let kept = if changes {
+            Ok(at)
+        } else {
+            let (index, taken, at) = {
+                let state = self.state.lock().unwrap();
+                (state.clone(), store.snapshot(), state.place())
+            };
+            kept::keep_whole(&store, &mut base, index, taken).map(|()| at)
+        };
+        match kept {
+            Ok(at) => *self.saved.lock().unwrap() = Some((at, Instant::now())),
             Err(_) => eprintln!("nimbra: could not save the mail index"),
         }
     }
@@ -5709,7 +5739,7 @@ impl Client {
                 continue;
             };
             for (uid, entry) in rows {
-                known.messages.insert(uid, entry);
+                known.messages.insert(uid, entry.into());
             }
             // Each message found: its thread, and the hash of its Message-ID (`message_hash`).
             let messages = found
@@ -5823,7 +5853,7 @@ impl Client {
             let mut threads = Vec::new();
             for (uid, entry) in rows {
                 threads.push(entry.thread.clone());
-                known.messages.insert(uid, entry);
+                known.messages.insert(uid, entry.into());
             }
             for (uid, entry) in known.messages.iter_mut() {
                 let has = entry.keywords.iter().any(|k| k == key);
@@ -7468,6 +7498,7 @@ impl Provider for Client {
 
     fn forget_rows(&self) {
         {
+            *self.base.lock().unwrap() = None;
             let mut state = self.state.lock().unwrap();
             // Moved on from the forgotten index's, so the emptied one is saved at the next
             // check, even after a save of the old one that finishes later.
@@ -7513,7 +7544,18 @@ impl Provider for Client {
     }
 
     fn keep_rows_in(&self, store: &Arc<Store>) {
-        if let Some(mut saved) = store.load::<State>(INDEX) {
+        // An account shown again, its index in use and kept there already: reading a large
+        // one takes a while.
+        let current = self.store.lock().unwrap().clone();
+        if current.is_some_and(|current| Arc::ptr_eq(&current, store))
+            && !self.state.lock().unwrap().folders.is_empty()
+            && store.stamp(INDEX).is_some()
+        {
+            self.resort();
+            return;
+        }
+        let mut base = self.base.lock().unwrap();
+        if let Some((mut saved, kept)) = kept::load(store) {
             // Gmail's servers, indexed before messages said their labels (X-GM-LABELS):
             // indexed afresh, so rows have their labels without every label's folder.
             let unlabelled = saved
@@ -7529,6 +7571,7 @@ impl Provider for Client {
             }
             let mut state = self.state.lock().unwrap();
             if state.folders.is_empty() {
+                *base = kept;
                 let reshaped = state.reshaped;
                 *state = State::taken_up(saved);
                 state.reshaped = reshaped;
@@ -7541,6 +7584,7 @@ impl Provider for Client {
         *self.store.lock().unwrap() = Some(store.clone());
         state.reshaped += 1;
         drop(state);
+        drop(base);
         self.resort();
     }
 
@@ -10090,7 +10134,7 @@ fn drop_uids(
     for uid in uids {
         if let Some(entry) = known.messages.remove(uid) {
             touched.push((entry.thread.clone(), false));
-            removed.push((entry.thread, entry.message_id));
+            removed.push((entry.thread.clone(), entry.message_id.clone()));
         }
     }
     removed
@@ -12763,7 +12807,7 @@ fn decode_utf7(text: &str) -> String {
 /// shared mailbox no longer read leaves behind (`delegated`). None when it keeps none.
 /// Blocking (disk).
 pub(crate) fn indexed_threads(store: &Store) -> Vec<String> {
-    let Some(state) = store.load::<State>(INDEX) else {
+    let Some((state, _)) = kept::load(store) else {
         return Vec::new();
     };
     let mut threads: Vec<String> = state
@@ -12784,9 +12828,10 @@ pub(crate) fn keep_index_of(store: &Store, threads: &[&str]) {
     let mut inbox = Indexed::default();
     for (uid, thread) in (1..).zip(threads) {
         let message = format!("<{thread}@x>");
-        inbox
-            .messages
-            .insert(uid, tests::entry(&message, thread, i64::from(uid), true));
+        inbox.messages.insert(
+            uid,
+            tests::entry(&message, thread, i64::from(uid), true).into(),
+        );
     }
     state.folders.insert("INBOX".into(), inbox);
     store.save(INDEX, &state).unwrap();
@@ -14227,7 +14272,7 @@ mod tests {
         };
         let mut known = Indexed::default();
         for (uid, thread) in [(3, "a"), (4, "a"), (5, "a"), (7, "b"), (9, "c")] {
-            known.messages.insert(uid, entry(thread));
+            known.messages.insert(uid, entry(thread).into());
         }
         known.messages.get_mut(&9).unwrap().seen = true;
         // Indexed: three unread of thread a, one of b (c is read). Two more older than the
@@ -14336,7 +14381,7 @@ mod tests {
         };
         let mut known = Indexed::default();
         for (uid, thread) in [(3, "a"), (7, "b"), (12, "c"), (40, "d")] {
-            known.messages.insert(uid, entry(thread));
+            known.messages.insert(uid, entry(thread).into());
         }
         let said = vec![
             U::Exists(9),
@@ -14534,7 +14579,7 @@ mod tests {
             "Archive".into(),
             Indexed {
                 uid_validity: 9,
-                messages: BTreeMap::from([(12, entry("<plan@example.com>", "t", 1, true))]),
+                messages: BTreeMap::from([(12, entry("<plan@example.com>", "t", 1, true).into())]),
                 ..Indexed::default()
             },
         );
@@ -14621,7 +14666,7 @@ mod tests {
             "INBOX".into(),
             Indexed {
                 uid_validity: 7,
-                messages: BTreeMap::from([(5, entry("<plan@example.com>", "t", 1, true))]),
+                messages: BTreeMap::from([(5, entry("<plan@example.com>", "t", 1, true).into())]),
                 ..Indexed::default()
             },
         );
@@ -15752,6 +15797,7 @@ mod tests {
             complete: true,
             messages: [(1, entry("<a@lab.test>", thread, 1_000, false))]
                 .into_iter()
+                .map(shared)
                 .collect(),
             group: group.map(str::to_string),
             ..Default::default()
@@ -15835,7 +15881,7 @@ mod tests {
             uid_next: 10,
             oldest: 1,
             complete: true,
-            messages: [(1, entry)].into_iter().collect(),
+            messages: [(1, entry)].into_iter().map(shared).collect(),
             ..Default::default()
         };
         {
@@ -16223,7 +16269,7 @@ mod tests {
             uid_next: 50,
             exists: Some(1),
             mod_seq: Some(900),
-            messages: BTreeMap::from([(49, counted.clone())]),
+            messages: BTreeMap::from([(49, counted.clone().into())]),
             keywords_read: true,
             ..Default::default()
         };
@@ -16616,7 +16662,7 @@ mod tests {
             "INBOX".into(),
             Indexed {
                 uid_validity: 9,
-                messages: BTreeMap::from([(5, due)]),
+                messages: BTreeMap::from([(5, due.into())]),
                 ..Indexed::default()
             },
         );
@@ -16643,7 +16689,7 @@ mod tests {
         assert!(still_due());
     }
 
-    fn offline_client() -> Client {
+    pub(super) fn offline_client() -> Client {
         let servers = Servers {
             username: "me".into(),
             imap: crate::servers::Server::new("localhost", 1, Security::Tls),
@@ -16748,6 +16794,11 @@ mod tests {
         );
     }
 
+    /// A message as a folder's index has it.
+    fn shared((uid, entry): (u32, Entry)) -> (u32, listing::Shared<Entry>) {
+        (uid, entry.into())
+    }
+
     pub(super) fn entry(id: &str, thread: &str, at: i64, seen: bool) -> Entry {
         Entry {
             message_id: id.into(),
@@ -16828,7 +16879,7 @@ mod tests {
             uid_next: 10,
             oldest: 1,
             complete: true,
-            messages: messages.into_iter().collect(),
+            messages: messages.into_iter().map(shared).collect(),
             ..Default::default()
         };
         let mut state = client.state.lock().unwrap();
@@ -16852,7 +16903,7 @@ mod tests {
     fn read_is_taken_into_the_index_before_the_server_is_asked() {
         let (a, b) = (thread_id("<a@x>"), thread_id("<b@x>"));
         let indexed = |messages: Vec<(u32, Entry)>| Indexed {
-            messages: messages.into_iter().collect(),
+            messages: messages.into_iter().map(shared).collect(),
             ..Default::default()
         };
         let mut state = State::default();
@@ -16907,15 +16958,18 @@ mod tests {
                 uid_next: 4,
                 oldest: 1,
                 complete: true,
-                messages: BTreeMap::from([
-                    (
-                        1,
-                        message("<news@x>", "news@paper.example", Some(Shape::Bulk)),
-                    ),
-                    (2, message("<ana@x>", "ana@example.com", Some(Shape::Plain))),
-                    // Indexed before shapes were read: in no category until `reshape`.
-                    (3, message("<old@x>", "old@example.com", None)),
-                ]),
+                messages: BTreeMap::from(
+                    [
+                        (
+                            1,
+                            message("<news@x>", "news@paper.example", Some(Shape::Bulk)),
+                        ),
+                        (2, message("<ana@x>", "ana@example.com", Some(Shape::Plain))),
+                        // Indexed before shapes were read: in no category until `reshape`.
+                        (3, message("<old@x>", "old@example.com", None)),
+                    ]
+                    .map(shared),
+                ),
                 ..Default::default()
             },
         );
@@ -16979,14 +17033,17 @@ mod tests {
         client.state.lock().unwrap().folders.insert(
             "INBOX".into(),
             Indexed {
-                messages: BTreeMap::from([
-                    (1, message("<news@x>", "news@paper.example", Shape::Bulk)),
-                    (2, message("<ana@x>", "ana@example.com", Shape::Plain)),
-                    (
-                        3,
-                        message("<bank@x>", "alerts@bank.example", Shape::Automated),
-                    ),
-                ]),
+                messages: BTreeMap::from(
+                    [
+                        (1, message("<news@x>", "news@paper.example", Shape::Bulk)),
+                        (2, message("<ana@x>", "ana@example.com", Shape::Plain)),
+                        (
+                            3,
+                            message("<bank@x>", "alerts@bank.example", Shape::Automated),
+                        ),
+                    ]
+                    .map(shared),
+                ),
                 ..Default::default()
             },
         );
@@ -17256,7 +17313,7 @@ mod tests {
                 uid_next: uid + 1,
                 oldest: 1,
                 complete: true,
-                messages: messages.into_iter().collect(),
+                messages: messages.into_iter().map(shared).collect(),
                 ..Default::default()
             };
             state.folders.insert(name, known);
@@ -17478,7 +17535,7 @@ mod tests {
                     uid_next: 200_001,
                     oldest: 1,
                     complete: true,
-                    messages: messages.into_iter().collect(),
+                    messages: messages.into_iter().map(shared).collect(),
                     ..Default::default()
                 };
                 state.folders.insert(name, known);
@@ -17652,6 +17709,7 @@ mod tests {
                     (5, entry("<c@x>", &thread, 3_000, true)),
                 ]
                 .into_iter()
+                .map(shared)
                 .collect(),
                 ..Default::default()
             },
@@ -17894,7 +17952,7 @@ mod tests {
         };
         known
             .messages
-            .insert(500, entry("<a@x>", "new", 2_000, true));
+            .insert(500, entry("<a@x>", "new", 2_000, true).into());
         assert!(known.behind(1_000));
         assert!(!known.behind(2_000));
         known.complete = true;
@@ -17907,17 +17965,27 @@ mod tests {
             oldest: 500,
             ..Default::default()
         };
-        known.messages.insert(500, entry("<a@x>", "t", 2_000, true));
-        known.messages.insert(501, entry("<b@x>", "t", 3_000, true));
+        known
+            .messages
+            .insert(500, entry("<a@x>", "t", 2_000, true).into());
+        known
+            .messages
+            .insert(501, entry("<b@x>", "t", 3_000, true).into());
         assert_eq!(known.looked_at(), "500:*");
         assert_eq!(known.edge_ms(), Some(2_000));
         // An old reply found when its thread was opened.
-        known.messages.insert(12, entry("<r@x>", "t", 1_000, true));
-        known.messages.insert(13, entry("<s@x>", "t", 1_100, true));
+        known
+            .messages
+            .insert(12, entry("<r@x>", "t", 1_000, true).into());
+        known
+            .messages
+            .insert(13, entry("<s@x>", "t", 1_100, true).into());
         assert_eq!(known.looked_at(), "12:13,500:*");
         assert_eq!(known.edge_ms(), Some(2_000));
         // At most so many are kept below.
-        known.messages.insert(20, entry("<u@x>", "u", 1_200, true));
+        known
+            .messages
+            .insert(20, entry("<u@x>", "u", 1_200, true).into());
         assert_eq!(known.cap_below(2, "u"), HashSet::from(["t".to_string()]));
         assert_eq!(known.looked_at(), "13,20,500:*");
         assert!(known.cap_below(2, "u").is_empty());
@@ -17936,19 +18004,21 @@ mod tests {
         for uid in [600, 601] {
             known
                 .messages
-                .insert(uid, entry(&format!("<a{uid}@x>"), "a", 3, true));
+                .insert(uid, entry(&format!("<a{uid}@x>"), "a", 3, true).into());
         }
         for uid in [700, 701] {
             known
                 .messages
-                .insert(uid, entry(&format!("<b{uid}@x>"), "b", 4, true));
+                .insert(uid, entry(&format!("<b{uid}@x>"), "b", 4, true).into());
         }
         for uid in [5, 6, 7] {
             known
                 .messages
-                .insert(uid, entry(&format!("<n{uid}@x>"), "now", 1, true));
+                .insert(uid, entry(&format!("<n{uid}@x>"), "now", 1, true).into());
         }
-        known.messages.insert(1_000, entry("<e@x>", "e", 9, true));
+        known
+            .messages
+            .insert(1_000, entry("<e@x>", "e", 9, true).into());
         let dropped = known.cap_below(4, "now");
         // The others' oldest went (all of a's, one of b's); the thread just searched kept
         // every reply.
@@ -18035,7 +18105,7 @@ mod tests {
         old.folders.insert(
             "INBOX".into(),
             Indexed {
-                messages: BTreeMap::from([(1, forged)]),
+                messages: BTreeMap::from([(1, forged.into())]),
                 ..Default::default()
             },
         );
@@ -18171,7 +18241,7 @@ mod tests {
                 uid_validity: 7,
                 uid_next: 20,
                 oldest: 5,
-                messages: [(5, message.clone())].into_iter().collect(),
+                messages: [(5, message.clone())].into_iter().map(shared).collect(),
                 ..Default::default()
             };
             let all_index = Indexed {
@@ -18179,7 +18249,10 @@ mod tests {
                 uid_next: 20,
                 oldest: 1,
                 complete: true,
-                messages: [(10, message.clone()), (1, older)].into_iter().collect(),
+                messages: [(10, message.clone()), (1, older)]
+                    .into_iter()
+                    .map(shared)
+                    .collect(),
                 ..Default::default()
             };
             {
@@ -18242,7 +18315,7 @@ mod tests {
             // The message moves back to Inbox with a new UID on another device.
             let mut state = client.state.lock().unwrap();
             let mut returned = state.folders[&inbox.name].clone();
-            returned.messages.insert(20, message);
+            returned.messages.insert(20, message.into());
             assert!(state.keep_folder(&inbox, returned, true, 1, &[]));
             drop(state);
             assert_eq!(list(&shown, false).len(), 2);
@@ -18268,6 +18341,7 @@ mod tests {
                 oldest: 5,
                 messages: [(5, first.clone()), (6, second.clone()), (7, second.clone())]
                     .into_iter()
+                    .map(shared)
                     .collect(),
                 ..Default::default()
             };
@@ -18277,6 +18351,7 @@ mod tests {
                 Indexed {
                     messages: [(1, first.clone()), (2, second.clone())]
                         .into_iter()
+                        .map(shared)
                         .collect(),
                     ..Default::default()
                 },
@@ -18396,12 +18471,12 @@ mod tests {
         };
         let mut state = State::default();
         let mut known = Indexed {
-            messages: [(5, message.clone())].into_iter().collect(),
+            messages: [(5, message.clone())].into_iter().map(shared).collect(),
             ..Default::default()
         };
         assert!(state.keep_folder(&inbox, known.clone(), true, 0, &[]));
         let all_index = Indexed {
-            messages: [(1, message)].into_iter().collect(),
+            messages: [(1, message)].into_iter().map(shared).collect(),
             ..Default::default()
         };
         assert!(state.keep_folder(&all, all_index, true, 0, &[]));
@@ -18449,6 +18524,7 @@ mod tests {
         let mut known = Indexed {
             messages: [(5, with_inbox("<gone@example.com>"))]
                 .into_iter()
+                .map(shared)
                 .collect(),
             ..Default::default()
         };
@@ -18461,6 +18537,7 @@ mod tests {
         let all_index = Indexed {
             messages: [(1, with_inbox("<other@example.com>")), (2, filed)]
                 .into_iter()
+                .map(shared)
                 .collect(),
             ..Default::default()
         };
@@ -18672,9 +18749,11 @@ mod tests {
         *client.folders.lock().unwrap() = Some(vec![inbox.clone()]);
         let (t, u) = (thread_id("<a@x>"), thread_id("<c@x>"));
         let mut known = Indexed::default();
-        known.messages.insert(1, entry("<a@x>", &t, 1, false));
-        known.messages.insert(2, entry("<b@x>", &t, 2, true));
-        known.messages.insert(3, entry("<c@x>", &u, 3, true));
+        known
+            .messages
+            .insert(1, entry("<a@x>", &t, 1, false).into());
+        known.messages.insert(2, entry("<b@x>", &t, 2, true).into());
+        known.messages.insert(3, entry("<c@x>", &u, 3, true).into());
         client
             .state
             .lock()
@@ -19021,7 +19100,7 @@ mod tests {
             uid_next: 50,
             exists: Some(1),
             mod_seq: Some(900),
-            messages: BTreeMap::from([(49, old)]),
+            messages: BTreeMap::from([(49, old.into())]),
             ..Default::default()
         };
         let now = Seen {
@@ -19392,10 +19471,15 @@ mod tests {
         assert!(indexed_threads(&store).is_empty());
         let mut state = State::default();
         let mut inbox = Indexed::default();
-        inbox.messages.insert(1, entry("<a@x>", "t1", 1, true));
-        inbox.messages.insert(2, entry("<b@x>", "t2", 2, true));
+        inbox
+            .messages
+            .insert(1, entry("<a@x>", "t1", 1, true).into());
+        inbox
+            .messages
+            .insert(2, entry("<b@x>", "t2", 2, true).into());
         let mut sent = Indexed::default();
-        sent.messages.insert(9, entry("<c@x>", "t1", 3, true));
+        sent.messages
+            .insert(9, entry("<c@x>", "t1", 3, true).into());
         state.folders.insert("INBOX".into(), inbox);
         state.folders.insert("Sent".into(), sent);
         store.save(INDEX, &state).unwrap();
