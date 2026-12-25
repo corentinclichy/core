@@ -296,6 +296,15 @@ mod tests {
     }
 
     impl Provider for Two {
+        fn busy(
+            &self,
+            _: &[String],
+            _: DateTime<Utc>,
+            _: DateTime<Utc>,
+        ) -> Result<Vec<crate::calendar::busy::Seen>> {
+            unreachable!()
+        }
+
         fn create_calendar(&self, _: &str) -> Result<Calendar> {
             unreachable!()
         }

@@ -8,6 +8,7 @@
 //! - `search`: finding an event by its words, in what is kept and at the providers.
 //! - `series`: changing a repeating event as a whole, or from one of its times on.
 //! - `moving`: an event put on another calendar.
+//! - `busy`: when the people invited are busy, without what they do.
 //! - `planning`: which events overlap, and when everyone asked about is free.
 //! - `clocks`: the time zones a second column of hours can follow.
 //! - `repeat`: how a new event comes back, and on which days.
@@ -17,6 +18,7 @@
 //! so the app calls it from a background thread.
 
 mod api;
+pub mod busy;
 pub mod clocks;
 pub mod colors;
 mod google;
@@ -518,6 +520,16 @@ pub trait Provider: Send + Sync {
     fn copy(&self, _event: &Event, _calendar: &str, _draft: &Draft) -> Result<Event> {
         Err(NotAllowed.into())
     }
+
+    /// When each of `people` (their addresses) is busy between `from` and `to`, four weeks at
+    /// most, in their order. Only their times are asked for, and only these addresses are
+    /// sent. `SignInAgain` with a sign-in from before this was asked for.
+    fn busy(
+        &self,
+        people: &[String],
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<busy::Seen>>;
 
     /// Makes a calendar in the account. `Unsure` when it may have been made: never asked for
     /// again by itself, as that could make a second one. `SignInAgain` with a sign-in from

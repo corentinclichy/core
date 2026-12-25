@@ -121,9 +121,9 @@ mod tests {
 
     fn made(service: Service) -> Value {
         match service {
-            Service::Google => json!({"id": "new", "summary": "Pige"}),
-            Service::Microsoft => json!({"id": "new", "name": "Pige"}),
-            Service::Zoho => json!({"calendars": [{"uid": "new", "name": "Pige"}]}),
+            Service::Google => json!({"id": "new", "summary": "Studio"}),
+            Service::Microsoft => json!({"id": "new", "name": "Studio"}),
+            Service::Zoho => json!({"calendars": [{"uid": "new", "name": "Studio"}]}),
         }
     }
 
@@ -143,13 +143,13 @@ mod tests {
         let server = Server::start(&HOSTS);
         let there = Arc::new(Mutex::new(vec![
             listed(service, "main", "Ana", true),
-            listed(service, "old", "Pige", false),
+            listed(service, "old", "Studio", false),
         ]));
         server.handle(move |asked| {
             let mut there = there.lock().unwrap();
             match asked.method.as_str() {
                 "GET" => return Some(list(service, &there)),
-                "POST" if does => there.push(listed(service, "new", "Pige", false)),
+                "POST" if does => there.push(listed(service, "new", "Studio", false)),
                 "DELETE" if does => {
                     let before = there.len();
                     there.retain(|calendar| calendar["id"] != "old" && calendar["uid"] != "old");
@@ -168,10 +168,10 @@ mod tests {
     fn a_calendar_is_made_as_each_provider_asks() {
         for service in Service::ALL {
             let server = server(service, true, move || Reply::json(200, &made(service)));
-            let calendar = provider(service).create_calendar("Pige").unwrap();
+            let calendar = provider(service).create_calendar("Studio").unwrap();
             assert_eq!(
                 (calendar.id.as_str(), calendar.name.as_str()),
-                ("new", "Pige")
+                ("new", "Studio")
             );
             assert!(calendar.deletable && calendar.writable && !calendar.primary);
             let changes = changes(&server);
@@ -181,11 +181,11 @@ mod tests {
             match service {
                 Service::Google => {
                     assert_eq!(asked.path, "/calendar/v3/calendars");
-                    assert_eq!(asked.json(), json!({"summary": "Pige"}));
+                    assert_eq!(asked.json(), json!({"summary": "Studio"}));
                 }
                 Service::Microsoft => {
                     assert_eq!(asked.path, "/v1.0/me/calendars");
-                    assert_eq!(asked.json(), json!({"name": "Pige"}));
+                    assert_eq!(asked.json(), json!({"name": "Studio"}));
                 }
                 Service::Zoho => {
                     let url = url::Url::parse(&format!("https://x{}", asked.path)).unwrap();
@@ -193,7 +193,7 @@ mod tests {
                     let (key, data) = url.query_pairs().next().unwrap();
                     assert_eq!(key, "calendarData");
                     let data: Value = serde_json::from_str(&data).unwrap();
-                    assert_eq!(data["name"], "Pige");
+                    assert_eq!(data["name"], "Studio");
                     assert!(crate::calendar::color(data["color"].as_str().unwrap()).is_some());
                 }
             }
@@ -205,16 +205,19 @@ mod tests {
         for service in Service::ALL {
             // Made: it is found, and not taken for the older one of that name.
             let there = server(service, true, || Reply::status(502));
-            let calendar = provider(service).create_calendar("Pige").unwrap();
+            let calendar = provider(service).create_calendar("Studio").unwrap();
             assert_eq!(calendar.id, "new");
             assert_eq!(changes(&there).len(), 1);
             // An answer without its id is one that got lost.
             let there = server(service, true, || Reply::ok(""));
-            assert_eq!(provider(service).create_calendar("Pige").unwrap().id, "new");
+            assert_eq!(
+                provider(service).create_calendar("Studio").unwrap().id,
+                "new"
+            );
             assert_eq!(changes(&there).len(), 1);
             // Not to be seen: it may still come, so nobody says that it was not made.
             let there = server(service, false, || Reply::status(502));
-            let error = provider(service).create_calendar("Pige").unwrap_err();
+            let error = provider(service).create_calendar("Studio").unwrap_err();
             assert!(error.is::<Unsure>(), "{error:#}");
             assert_eq!(changes(&there).len(), 1);
         }
@@ -300,7 +303,7 @@ mod tests {
             let there = server(service, false, move || Reply::json(status, &said));
             let provider = provider(service);
             let refused = [
-                provider.create_calendar("Pige").map(drop),
+                provider.create_calendar("Studio").map(drop),
                 provider.delete_calendar("old"),
             ];
             for refused in refused {

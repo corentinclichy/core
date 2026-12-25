@@ -4,7 +4,8 @@
 use std::collections::HashSet;
 
 use chrono::{
-    DateTime, Datelike as _, Duration, Local, NaiveDate, NaiveTime, TimeZone as _, Weekday,
+    DateTime, Datelike as _, Duration, Local, NaiveDate, NaiveTime, TimeZone as _, Timelike as _,
+    Weekday,
 };
 
 use super::{Event, When};
@@ -12,6 +13,7 @@ use super::{Event, When};
 /// The working day free times are looked for in.
 const DAY_STARTS: u32 = 9;
 const DAY_ENDS: u32 = 18;
+const AFTERNOON: u32 = 13;
 /// Times are offered on the half hour.
 const STEP: Duration = Duration::minutes(30);
 /// How far apart two free times offered are.
@@ -87,6 +89,46 @@ pub fn free_times(
         }
     }
     chosen.sort();
+    chosen
+}
+
+/// The next `count` times of `length` in working hours that nothing in `taken` meets, from
+/// `earliest` and before `until`: the first one of each morning and each afternoon, so that
+/// they are real choices. None is on a weekend, or on a day `off` says is not worked.
+pub fn next_times(
+    taken: &[(DateTime<Local>, DateTime<Local>)],
+    length: Duration,
+    (earliest, until): (DateTime<Local>, DateTime<Local>),
+    off: impl Fn(NaiveDate) -> bool,
+    count: usize,
+) -> Vec<(DateTime<Local>, DateTime<Local>)> {
+    if length <= Duration::zero() {
+        return Vec::new();
+    }
+    let is_free = |(start, end): &(DateTime<Local>, DateTime<Local>)| {
+        *start >= earliest
+            && *end <= until
+            && !taken.iter().any(|(from, to)| from < end && to > start)
+    };
+    let is_afternoon = |start: &DateTime<Local>| start.hour() >= AFTERNOON;
+    let mut chosen: Vec<(DateTime<Local>, DateTime<Local>)> = Vec::new();
+    for day in earliest.date_naive().iter_days() {
+        if chosen.len() >= count || day > until.date_naive() {
+            break;
+        }
+        if matches!(day.weekday(), Weekday::Sat | Weekday::Sun) || off(day) {
+            continue;
+        }
+        let free: Vec<_> = steps(day, length).into_iter().filter(is_free).collect();
+        let morning = free.iter().find(|(start, _)| !is_afternoon(start)).copied();
+        // One that goes on past noon leaves the afternoon to another that does not meet it.
+        let afternoon = free
+            .iter()
+            .copied()
+            .find(|(start, _)| is_afternoon(start) && morning.is_none_or(|(_, end)| end <= *start));
+        chosen.extend(morning.into_iter().chain(afternoon));
+    }
+    chosen.truncate(count);
     chosen
 }
 
@@ -298,5 +340,42 @@ mod tests {
         assert_eq!(long(6)[0], (at(22, 9, 0), at(22, 15, 0)));
         assert!(long(10).is_empty());
         assert!(long(0).is_empty() && long(-1).is_empty());
+    }
+
+    #[test]
+    fn the_next_times_are_the_first_of_each_half_day_that_everyone_has() {
+        let taken = [
+            (at(22, 9, 0), at(22, 11, 30)),
+            (at(22, 13, 0), at(22, 14, 15)),
+            // A whole day away.
+            (at(23, 0, 0), at(24, 0, 0)),
+        ];
+        let hour = Duration::hours(1);
+        let next = |length, from, until, count| {
+            starts(next_times(
+                &taken,
+                length,
+                (from, until),
+                |day| day == at(25, 0, 0).date_naive(),
+                count,
+            ))
+        };
+        let end = at(31, 0, 0);
+        assert_eq!(
+            next(hour, at(22, 10, 24), end, 5),
+            // Friday is off, then comes the weekend.
+            [
+                at(22, 11, 30),
+                at(22, 14, 30),
+                at(24, 9, 0),
+                at(24, 13, 0),
+                at(28, 9, 0)
+            ]
+        );
+        // Over noon, one is not offered with another that meets it.
+        let long = next(Duration::hours(4), at(24, 10, 0), at(25, 0, 0), 5);
+        assert_eq!(long, [at(24, 10, 0), at(24, 14, 0)]);
+        assert!(next(hour, at(22, 17, 30), at(24, 0, 0), 5).is_empty());
+        assert!(next(Duration::zero(), at(22, 10, 0), end, 5).is_empty());
     }
 }
