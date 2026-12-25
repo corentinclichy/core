@@ -552,6 +552,24 @@ fn mailboxes_are_filters_and_searches_leave_out_spam_trash_and_hidden() {
 }
 
 #[test]
+fn from_me_is_the_accounts_own_address() {
+    let mut mailboxes = Mailboxes::default();
+    let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+    let filter = |m: &Mailboxes, q: &str| {
+        m.search(&crate::query::Query::parse(q).unwrap(), today, |_| 0)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(filter(&mailboxes, "from:me"), json!({ "from": "me" }));
+    mailboxes.me = vec!["me@example.org".into()];
+    assert_eq!(
+        filter(&mailboxes, "from:me"),
+        json!({ "from": "me@example.org" })
+    );
+    assert_eq!(filter(&mailboxes, "from:megan"), json!({ "from": "megan" }));
+}
+
+#[test]
 fn search_words_are_jmap_conditions() {
     let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
     let mailboxes = Mailboxes::default();

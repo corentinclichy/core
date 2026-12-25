@@ -5053,7 +5053,7 @@ impl Client {
         messages: bool,
         further: bool,
     ) -> Result<Vec<Summary>> {
-        let query = Query::parse(query)?;
+        let query = self.with_me(Query::parse(query)?);
         // Listed first, for a folder's name to win over a tag's (`tag_named`).
         self.folders(connection)?;
         let Some(criteria) = self.criteria(&query)? else {
@@ -5080,6 +5080,15 @@ impl Client {
             threads: found.iter().map(|(thread, _)| thread.as_str()).collect(),
         };
         self.rows(&all, View::Search, messages, &takes, None, usize::MAX)
+    }
+
+    /// `from:me` and the like as the account's own address (`Query::with_me`), which IMAP
+    /// would search for as text. Gmail's servers read "me" themselves, aliases too.
+    fn with_me(&self, query: Query) -> Query {
+        if self.servers.is_gmail() || self.delegate.is_some() {
+            return query;
+        }
+        query.with_me(&[&self.email])
     }
 
     /// The SEARCH criteria for a search: Gmail's own servers take its search words
@@ -7464,7 +7473,7 @@ impl Provider for Client {
         if query.trim().is_empty() {
             return Ok(Some(SearchCount::NONE));
         }
-        let query = Query::parse(query)?;
+        let query = self.with_me(Query::parse(query)?);
         let Some(criteria) = self.criteria(&query)? else {
             return Ok(Some(SearchCount::NONE));
         };
@@ -21621,6 +21630,28 @@ mod live {
             }
         }
         assert_eq!(seen.len(), total);
+    }
+
+    /// `from:me` finds the account's own mail, not everyone with "me" in their name.
+    #[test]
+    #[ignore]
+    fn live_from_me_is_the_accounts_own_address() {
+        let user = format!("f{}@example.org", std::process::id());
+        let c = client(&user);
+        let from =
+            |who: &str| mail("<f1@x>", "Hello", "", "Hi.").replace("Ana <ana@example.com>", who);
+        put(
+            &c,
+            "INBOX",
+            &from(&format!("Me <{user}>")).replace("<f1@x>", "<f2@x>"),
+            true,
+        );
+        put(&c, "INBOX", &from("Mel <mel@example.com>"), true);
+        let (rows, _) = c
+            .threads_page(View::Search, Some("from:me"), 20, None)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sender_address, user);
     }
 
     #[test]

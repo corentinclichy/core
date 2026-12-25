@@ -154,6 +154,7 @@ impl Client {
         mailboxes.shared = self.scope.as_ref().map(|shared| shared.place());
         if mailboxes.shared.is_none() {
             mailboxes.choose(&self.chosen);
+            mailboxes.me = vec![self.email.clone()];
         }
         mailboxes
     }
