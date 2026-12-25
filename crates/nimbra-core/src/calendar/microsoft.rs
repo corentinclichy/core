@@ -10,8 +10,10 @@ use serde_json::{Value, json};
 use super::api::{Api, MAX_PAGES, segment, text};
 use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Repeat, Times, When};
 use super::{Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Unsure};
+use super::{Service, series, stretch, twice, zones};
 use super::{around_first, color, deleted, first, join_in, known_zone, knows_who_loses};
-use super::{line, link, one_line, same_address, short, stretch, twice, zones};
+use super::{line, link, one_line, same_address, short};
+use series::{On, Refused, Shift};
 
 /// Times in UTC and notes as text, whatever the mailbox is set to.
 const READ: [(&str, &str); 2] = [
@@ -29,7 +31,7 @@ const FIELDS: &str = "id,type,iCalUId,seriesMasterId,originalStart,originalStart
 pub(super) struct Microsoft(pub Api);
 
 impl Microsoft {
-    fn read(&self, calendar: &str, item: &Value) -> Option<Event> {
+    pub(super) fn read(&self, calendar: &str, item: &Value) -> Option<Event> {
         if item["isCancelled"] == true {
             return None;
         }
@@ -146,6 +148,438 @@ impl Microsoft {
         events.into_iter().find(|event| {
             event.mine && event.title == one_line(&draft.title) && (event.start, event.end) == times
         })
+    }
+}
+
+/// The whole of a repeating event, as it is by now, and the zone its hours stay in.
+struct Whole {
+    id: String,
+    item: Value,
+    event: Event,
+    zone_name: String,
+    zone: chrono_tz::Tz,
+}
+
+impl Whole {
+    fn range(&self) -> &Value {
+        &self.item["recurrence"]["range"]
+    }
+
+    /// The day it is on there.
+    fn day(&self, when: When) -> NaiveDate {
+        series::clock(when, self.zone).date()
+    }
+
+    /// A start and end of it, at the hours its zone has: Graph repeats it by those.
+    fn times(&self, body: &mut Value, (start, end): (When, When)) -> Result<()> {
+        for (name, when) in [("start", start), ("end", end)] {
+            let clock = series::clock(when, self.zone);
+            // Graph takes no offset beside the zone: which of the two hours is meant in autumn
+            // cannot be said.
+            if let When::At(_) = when
+                && self.zone.from_local_datetime(&clock).single().is_none()
+            {
+                return Err(Refused::Rule.into());
+            }
+            body[name] = json!({
+                "dateTime": clock.format("%Y-%m-%dT%H:%M:%S").to_string(),
+                "timeZone": self.zone_name,
+            });
+        }
+        body["isAllDay"] = json!(start.is_day());
+        Ok(())
+    }
+
+    /// It stops before `day`.
+    fn ended_before(&self, day: NaiveDate) -> Result<Value> {
+        let mut range = self.kept_range()?;
+        let last = day - Days::new(1);
+        range["type"] = json!("endDate");
+        range["endDate"] = json!(last.to_string());
+        if let Some(range) = range.as_object_mut() {
+            range.remove("numberOfOccurrences");
+        }
+        Ok(range)
+    }
+
+    /// Its range, with nothing that its kind does not use: Graph refuses that.
+    fn kept_range(&self) -> Result<Value> {
+        let range = self.range();
+        let end = match range["type"].as_str() {
+            Some("noEnd") => None,
+            Some("endDate") => Some("endDate"),
+            Some("numbered") => Some("numberOfOccurrences"),
+            _ => return Err(Refused::Rule.into()),
+        };
+        only(range, &["type", "startDate"], end, &["recurrenceTimeZone"])
+    }
+
+    /// Its pattern in the same way, and the days it is on.
+    fn pattern(&self) -> Result<(Value, On)> {
+        let pattern = &self.item["recurrence"]["pattern"];
+        let number = |name: &str| {
+            let number = pattern[name].as_u64();
+            number.and_then(|number| u32::try_from(number).ok())
+        };
+        let (needed, on): (&[&str], On) = match pattern["type"].as_str() {
+            Some("daily") => (&[], On::Days),
+            Some("weekly") => {
+                let days = pattern["daysOfWeek"].as_array().into_iter().flatten();
+                let days: Option<Vec<Weekday>> = days.map(weekday).collect();
+                let days = days.ok_or(Refused::Rule)?;
+                (&["daysOfWeek", "firstDayOfWeek"], On::Weeks(days))
+            }
+            Some("absoluteMonthly") => {
+                let day = number("dayOfMonth").ok_or(Refused::Rule)?;
+                (&["dayOfMonth"], On::Months(day))
+            }
+            Some("absoluteYearly") => {
+                let day = number("month").zip(number("dayOfMonth"));
+                let (month, day) = day.ok_or(Refused::Rule)?;
+                (&["dayOfMonth", "month"], On::Years(month, day))
+            }
+            Some("relativeMonthly") => (&["daysOfWeek", "index"], On::Other),
+            Some("relativeYearly") => (&["daysOfWeek", "index", "month"], On::Other),
+            _ => return Err(Refused::Rule.into()),
+        };
+        let kept = [&["type", "interval"], needed].concat();
+        Ok((only(pattern, &kept, None, &[])?, on))
+    }
+
+    /// Its pattern `days` later, for one that has a time on `from`.
+    fn pattern_later(&self, from: NaiveDate, days: i64) -> Result<Value> {
+        let (mut pattern, on) = self.pattern()?;
+        match on.later(from, days)? {
+            On::Weeks(on) => {
+                pattern["daysOfWeek"] = on
+                    .iter()
+                    .map(|day| WEEK[day.num_days_from_monday() as usize])
+                    .collect();
+            }
+            On::Months(day) => pattern["dayOfMonth"] = json!(day),
+            On::Years(month, day) => {
+                pattern["month"] = json!(month);
+                pattern["dayOfMonth"] = json!(day);
+            }
+            On::Days | On::Other => {}
+        }
+        Ok(pattern)
+    }
+}
+
+/// The fields of `from` named, which are all there but those that `can` be missing.
+fn only(from: &Value, needed: &[&str], one_more: Option<&str>, can: &[&str]) -> Result<Value> {
+    let mut kept = json!({});
+    for name in needed.iter().copied().chain(one_more) {
+        if from[name].is_null() {
+            return Err(Refused::Rule.into());
+        }
+        kept[name] = from[name].clone();
+    }
+    for name in can {
+        if from[*name].as_str().is_some_and(|text| !text.is_empty()) {
+            kept[*name] = from[*name].clone();
+        }
+    }
+    Ok(kept)
+}
+
+fn weekday(name: &Value) -> Option<Weekday> {
+    let at = WEEK.iter().position(|day| name == day)?;
+    Weekday::try_from(at as u8).ok()
+}
+
+/// What a new series has as the one it comes from. The rest Graph makes by itself.
+const COPIED: [&str; 13] = [
+    "subject",
+    "body",
+    "location",
+    "locations",
+    "categories",
+    "importance",
+    "sensitivity",
+    "showAs",
+    "isReminderOn",
+    "reminderMinutesBeforeStart",
+    "allowNewTimeProposals",
+    "hideAttendees",
+    "responseRequested",
+];
+
+/// What is read of a series to change it.
+fn whole_fields() -> String {
+    format!("{FIELDS},recurrence,hasAttachments")
+}
+
+impl Microsoft {
+    fn read_whole(&self, id: &str) -> Result<Value> {
+        let fields = whole_fields();
+        self.0
+            .ask("GET", &path(id), &[("$select", &fields)], &READ, None)
+    }
+
+    fn whole(&self, event: &Event) -> Result<Whole> {
+        let id = Times::All.id_of(event)?.to_string();
+        let item = self.read_whole(&id)?;
+        let known = self.there(&event.calendar, &item)?;
+        names_guests(&item)?;
+        let range = &item["recurrence"]["range"]["recurrenceTimeZone"];
+        let zone_name = [range, &item["originalStartTimeZone"]]
+            .into_iter()
+            .map(text)
+            .find(|name| !name.is_empty())
+            .ok_or(Refused::Rule)?;
+        let zone = series::zone(&zone_name)?;
+        let whole = Whole {
+            id,
+            item,
+            event: known,
+            zone_name,
+            zone,
+        };
+        // Its days are counted from there: said in another zone, they would be others.
+        let first = whole.range()["startDate"].as_str().unwrap_or_default();
+        match first == whole.day(whole.event.start).to_string() {
+            true => Ok(whole),
+            false => Err(Refused::Rule.into()),
+        }
+    }
+
+    /// Changes `whole` by `body`, once, and only as it was read. `is_done` says whether a
+    /// change whose answer got lost was made.
+    fn change_whole(
+        &self,
+        whole: &Whole,
+        body: &Value,
+        is_done: impl Fn(&Value) -> bool,
+    ) -> Result<()> {
+        series::surely(
+            &whole.item,
+            |item| item["@odata.etag"].clone(),
+            || self.read_whole(&whole.id),
+            is_done,
+            || {
+                let mut headers = READ.to_vec();
+                headers.extend(version(&whole.item));
+                self.0
+                    .ask("PATCH", &path(&whole.id), &[], &headers, Some(body))
+            },
+        )
+    }
+
+    fn update_series(&self, event: &Event, draft: &Draft, times: Times) -> Result<Event> {
+        // As the user saw it, or changed elsewhere since.
+        let now = self.ask_for(Times::This.id_of(event)?)?;
+        let known = self.there(&event.calendar, &now)?;
+        if Changes::between(event, draft, &known)?.is_none() {
+            return Ok(known);
+        }
+        if !series::choices(Service::Microsoft, event, Some(draft)).contains(&times) {
+            return Err(NotAllowed.into());
+        }
+        let whole = self.whole(event)?;
+        series::same_guests(&known, &whole.event)?;
+        let original = event.original.ok_or(Refused::Rule)?;
+        let shift = series::shift(event, draft, &known, whole.zone)?;
+        // From its first time on, that is all of it.
+        let is_all = times == Times::All || original == whole.event.start;
+        let meant = if is_all { Times::All } else { Times::Following };
+        let alone = match series::lost(None, event, draft, meant) {
+            Some(0) => None,
+            _ => self.changed_alone(event)?,
+        };
+        series::agrees(series::lost(alone.as_deref(), event, draft, meant), draft)?;
+        let mut wanted = series::for_whole(event, draft, &whole.event);
+        if is_all {
+            let changes = Changes::between(&whole.event, &wanted, &whole.event)?;
+            // The notes of an online meeting hold what makes it one.
+            if changes.notes.is_some() && whole.item["isOnlineMeeting"] == true {
+                return Err(NotAllowed.into());
+            }
+            let mut body = changed(&changes, &whole.item);
+            if let Some(shift) = &shift {
+                let to = shift.times(whole.event.start)?;
+                (wanted.start, wanted.end) = to;
+                whole.times(&mut body, to)?;
+                if shift.days != 0 {
+                    let mut range = whole.kept_range()?;
+                    for name in ["startDate", "endDate"] {
+                        if !range[name].is_null() {
+                            let day = range[name].as_str().and_then(|day| day.parse().ok());
+                            let day: NaiveDate = day.ok_or(Refused::Rule)?;
+                            range[name] = json!((day + Duration::days(shift.days)).to_string());
+                        }
+                    }
+                    let pattern = whole.pattern_later(whole.day(original), shift.days)?;
+                    body["recurrence"] = json!({"pattern": pattern, "range": range});
+                }
+            }
+            self.change_whole(&whole, &body, |now| {
+                let now = self.there(&event.calendar, now);
+                now.is_ok_and(|now| series::has_all(&whole.event, &wanted, &now))
+            })?;
+        } else {
+            self.split(event, &whole, original, &wanted, shift.as_ref())?;
+        }
+        Ok(Event {
+            title: draft.title.clone(),
+            start: draft.start,
+            end: draft.end,
+            place: draft.place.clone(),
+            notes: draft.notes.clone(),
+            guests: draft.guests.clone(),
+            reminder: draft.reminder,
+            ..known
+        })
+    }
+
+    /// Makes a new series of `whole` from its time at `cut` on, as `wanted`, and ends it
+    /// before that.
+    fn split(
+        &self,
+        event: &Event,
+        whole: &Whole,
+        cut: When,
+        wanted: &Draft,
+        shift: Option<&Shift>,
+    ) -> Result<()> {
+        // Neither its files nor its video call can be given to another event.
+        if whole.item["isOnlineMeeting"] == true || whole.item["hasAttachments"] == true {
+            return Err(Refused::Extras.into());
+        }
+        let cut_day = whole.day(cut);
+        let old = (whole.event.start, whole.event.end);
+        let unmoved = Shift::between(old, old, whole.zone)?;
+        let shift = shift.unwrap_or(&unmoved);
+        let to = shift.times(cut)?;
+        let mut range = whole.kept_range()?;
+        range["startDate"] = json!(whole.day(to.0).to_string());
+        if let Some(day) = range["endDate"].as_str() {
+            let day: NaiveDate = day.parse().map_err(|_| Refused::Rule)?;
+            range["endDate"] = json!((day + Duration::days(shift.days)).to_string());
+        }
+        if let Some(count) = range["numberOfOccurrences"].as_u64() {
+            let (pattern, on) = whole.pattern()?;
+            let every = pattern["interval"].as_u64().unwrap_or(1) as u32;
+            // Graph's weeks start on Sunday unless it says otherwise.
+            let week_start = weekday(&pattern["firstDayOfWeek"]).unwrap_or(Weekday::Sun);
+            let before = on.before(whole.day(old.0), cut_day, every, week_start)?;
+            let left = count.checked_sub(before.into()).filter(|left| *left > 0);
+            range["numberOfOccurrences"] = json!(left.ok_or(Refused::Rule)?);
+        }
+        let pattern = whole.pattern_later(cut_day, shift.days)?;
+        let ended = whole.ended_before(cut_day)?;
+        // As it is written, not as text: what is not changed stays as it is.
+        let fields = COPIED.join(",");
+        let as_written = self
+            .0
+            .get(&path(&whole.id), &[("$select", fields.as_str())])?;
+        let mut body = json!({});
+        for name in COPIED {
+            if !as_written[name].is_null() {
+                body[name] = as_written[name].clone();
+            }
+        }
+        let changes = Changes::between(&whole.event, wanted, &whole.event)?;
+        if changes.place.is_some()
+            && let Some(body) = body.as_object_mut()
+        {
+            body.remove("locations");
+        }
+        let changed = changed(&changes, &whole.item);
+        for (name, value) in changed.as_object().into_iter().flatten() {
+            body[name.as_str()] = value.clone();
+        }
+        let everyone = changes.invite(
+            &whole.item["attendees"],
+            |known| text(&known["emailAddress"]["address"]),
+            |known, optional| known["type"] = json!(kind(optional)),
+            guest,
+        );
+        let everyone = everyone
+            .iter()
+            .map(|guest| json!({"emailAddress": guest["emailAddress"], "type": guest["type"]}));
+        body["attendees"] = everyone.collect();
+        whole.times(&mut body, to)?;
+        body["recurrence"] = json!({"pattern": pattern, "range": range});
+        body["transactionId"] = json!(Draft::new_key());
+        let made = twice(|| {
+            self.0.ask(
+                "POST",
+                &format!("/calendars/{}/events", segment(&event.calendar)),
+                &[],
+                &READ,
+                Some(&body),
+            )
+        });
+        let made = match made {
+            // Whether it was made is looked at: by its first time, in a series of its own.
+            Err(error) if error.is::<Unsure>() || error.is::<super::Changed>() => {
+                self.new_series(event, wanted, to).ok_or(Unsure.into())
+            }
+            Err(error) => Err(error),
+            Ok(made) => made["id"]
+                .as_str()
+                .map(String::from)
+                .ok_or_else(|| Unsure.into()),
+        };
+        series::split(
+            made,
+            !wanted.guests.is_empty() || !whole.event.guests.is_empty(),
+            || self.end_with(whole, &ended),
+            |new| deleted(twice(|| self.0.ask("DELETE", &path(new), &[], &[], None))).map(drop),
+        )
+        .map(drop)
+    }
+
+    /// The series, other than `event`'s, that has its first time at these `times`.
+    fn new_series(&self, event: &Event, wanted: &Draft, times: (When, When)) -> Option<String> {
+        let (from, to) = around_first(times.0);
+        let events = self.events(&event.calendar, from, to).ok()?;
+        let mut new = events.into_iter().filter(|found| {
+            found.mine
+                && found.series != event.series
+                && found.original == Some(times.0)
+                && (found.start, found.end) == times
+                && found.title == one_line(&wanted.title)
+        });
+        // Two would be one too many to know which.
+        let first = new.next()?.series;
+        new.next().is_none().then_some(first).flatten()
+    }
+
+    fn end_with(&self, whole: &Whole, ended: &Value) -> Result<()> {
+        let (pattern, _) = whole.pattern()?;
+        let body = json!({"recurrence": {"pattern": pattern, "range": ended}});
+        self.change_whole(whole, &body, |now| {
+            let range = &now["recurrence"]["range"];
+            range["type"] == "endDate" && range["endDate"] == ended["endDate"]
+        })
+    }
+
+    /// Ends `event`'s series before this time of it. `false` when it has none before: all of
+    /// it goes.
+    fn ends_series(&self, event: &Event) -> Result<bool> {
+        let whole = match self.whole(event) {
+            Err(error) if error.is::<Gone>() => return Ok(true),
+            whole => whole?,
+        };
+        let cut = event.original.ok_or(Refused::Rule)?;
+        if !event.mine {
+            return Err(NotAllowed.into());
+        }
+        if cut == whole.event.start {
+            return Ok(false);
+        }
+        knows_who_loses(event, &whole.event.guests, Times::Following)?;
+        let day = whole.day(cut);
+        let last = whole.range()["endDate"].as_str().map(str::parse);
+        let is_over = whole.range()["type"] == "endDate"
+            && last.is_some_and(|last: Result<NaiveDate, _>| last.is_ok_and(|last| last < day));
+        if !is_over {
+            self.end_with(&whole, &whole.ended_before(day)?)?;
+        }
+        Ok(true)
     }
 }
 
@@ -379,7 +813,10 @@ impl Provider for Microsoft {
         Ok(first.unwrap_or(event))
     }
 
-    fn update(&self, event: &Event, draft: &Draft) -> Result<Event> {
+    fn update(&self, event: &Event, draft: &Draft, times: Times) -> Result<Event> {
+        if times != Times::This && event.series.is_some() {
+            return self.update_series(event, draft, times);
+        }
         let id = Times::This.id_of(event)?;
         twice(|| {
             let now = self.ask_for(id)?;
@@ -408,7 +845,45 @@ impl Provider for Microsoft {
         })
     }
 
+    fn changed_alone(&self, event: &Event) -> Result<Option<Vec<When>>> {
+        let answer = self.0.ask(
+            "GET",
+            &path(Times::All.id_of(event)?),
+            &[
+                (
+                    "$select",
+                    "id,isAllDay,cancelledOccurrences,exceptionOccurrences",
+                ),
+                ("$expand", "exceptionOccurrences"),
+            ],
+            &READ,
+            None,
+        )?;
+        let unreadable = || anyhow!("Microsoft's answer was not readable");
+        let day = answer["isAllDay"] == true;
+        let moved = answer["exceptionOccurrences"].as_array().into_iter();
+        let moved = moved.flatten().map(|item| {
+            let at = item["originalStart"].as_str()?;
+            let at = DateTime::parse_from_rfc3339(at).ok()?.to_utc();
+            Some(match day {
+                true => When::Day(day_of(at, &text(&item["originalStartTimeZone"]))),
+                false => When::At(at),
+            })
+        });
+        // "OID.<the series>.2026-12-24"
+        let gone = answer["cancelledOccurrences"].as_array().into_iter();
+        let gone = gone.flatten().map(|id| {
+            let day = id.as_str()?.rsplit('.').next()?.parse().ok()?;
+            Some(When::Day(day))
+        });
+        let alone: Option<Vec<When>> = moved.chain(gone).collect();
+        alone.map(Some).ok_or_else(unreadable)
+    }
+
     fn delete(&self, event: &Event, times: Times) -> Result<()> {
+        if times == Times::Following && event.series.is_some() && self.ends_series(event)? {
+            return Ok(());
+        }
         let id = times.id_of(event)?;
         deleted(twice(|| {
             let mut now = Value::Null;
@@ -554,16 +1029,18 @@ fn person(value: &Value) -> Guest {
     }
 }
 
+const WEEK: [&str; 7] = [
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+];
+
 fn pattern(repeat: Repeat, day: NaiveDate) -> Option<Value> {
-    const DAYS: [&str; 7] = [
-        "monday",
-        "tuesday",
-        "wednesday",
-        "thursday",
-        "friday",
-        "saturday",
-        "sunday",
-    ];
+    const DAYS: [&str; 7] = WEEK;
     let on = DAYS[day.weekday().num_days_from_monday() as usize];
     let pattern = match repeat {
         Repeat::Never => return None,
@@ -615,7 +1092,6 @@ fn named(color: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::calendar::Service;
     use crate::calendar::api::for_tests;
     use crate::fetching::serve::{Reply, Server};
 
@@ -752,10 +1228,10 @@ mod tests {
         server.handle(|_| Some(Reply::json(200, &invited())));
         let event = microsoft().read("cal", &invited()).unwrap();
         let mut draft = Draft::of(&event);
-        microsoft().update(&event, &draft).unwrap();
+        microsoft().update(&event, &draft, Times::This).unwrap();
         assert!(sent(&server).is_empty());
         draft.start = When::At("2026-12-22T09:15:00Z".parse().unwrap());
-        microsoft().update(&event, &draft).unwrap();
+        microsoft().update(&event, &draft, Times::This).unwrap();
         let asked = &sent(&server)[0];
         assert_eq!(asked.method, "PATCH");
         assert_eq!(asked.path, "/v1.0/me/events/AAMk%2F1%3D");
@@ -772,7 +1248,7 @@ mod tests {
         let event = microsoft().read("cal", &invited()).unwrap();
         let mut draft = Draft::of(&event);
         draft.guests.clear();
-        microsoft().update(&event, &draft).unwrap();
+        microsoft().update(&event, &draft, Times::This).unwrap();
         let mut left = invited()["attendees"].as_array().unwrap().clone();
         left.remove(1);
         assert_eq!(sent(&server)[0].json(), json!({"attendees": left}));
@@ -794,7 +1270,7 @@ mod tests {
             email: "pat@example.com".into(),
             ..Guest::default()
         });
-        let changed = microsoft().update(&event, &draft).unwrap_err();
+        let changed = microsoft().update(&event, &draft, Times::This).unwrap_err();
         let deleted = microsoft().delete(&event, Times::This).unwrap_err();
         for refused in [changed, deleted] {
             assert!(refused.is::<crate::calendar::Changed>());
@@ -836,7 +1312,7 @@ mod tests {
         let event = microsoft().read("cal", &invited()).unwrap();
         let mut draft = Draft::of(&event);
         draft.notes = "Mine".into();
-        let refused = microsoft().update(&event, &draft).unwrap_err();
+        let refused = microsoft().update(&event, &draft, Times::This).unwrap_err();
         assert!(refused.is::<NotAllowed>());
         assert!(sent(&server).is_empty());
     }
@@ -915,7 +1391,7 @@ mod tests {
             }
             assert!(!event.can_change);
             draft.title = "Moved".into();
-            assert!(microsoft().update(&event, &draft).is_err());
+            assert!(microsoft().update(&event, &draft, Times::This).is_err());
             assert!(microsoft().delete(&event, Times::This).is_err());
             assert_eq!(sent(&server).len(), 1);
         }
@@ -939,7 +1415,14 @@ mod tests {
             now["attendees"] = asked.json()["attendees"].clone();
             Some(Reply::status(504))
         });
-        assert_eq!(microsoft().update(&event, &draft).unwrap().guests.len(), 2);
+        assert_eq!(
+            microsoft()
+                .update(&event, &draft, Times::This)
+                .unwrap()
+                .guests
+                .len(),
+            2
+        );
         assert_eq!(sent(&server).len(), 1);
     }
 

@@ -5,6 +5,7 @@
 //! - `signin`: the sign-in in the browser, apart from the mail's own, and its tokens.
 //! - `google`, `microsoft`, `zoho`: each provider's calls, as a `Provider`.
 //! - `kept`: the copy in the encrypted store that opens at once and works offline.
+//! - `series`: changing a repeating event as a whole, or from one of its times on.
 //! - `planning`: which events overlap, and when everyone asked about is free.
 //!
 //! Invitations go out from the provider: an event saved with guests is sent to them by it,
@@ -16,6 +17,7 @@ mod google;
 pub mod kept;
 mod microsoft;
 pub mod planning;
+pub mod series;
 pub mod signin;
 mod zoho;
 mod zones;
@@ -198,6 +200,9 @@ pub struct Draft {
     pub reminder: Option<u32>,
     /// A new event asks the provider for a video link.
     pub video: bool,
+    /// How many times of a series, changed or cancelled one by one, the user agreed to have
+    /// again as the series has them (`series::lost`). `usize::MAX` for any number of them.
+    pub agreed: usize,
 }
 
 impl Draft {
@@ -218,6 +223,7 @@ impl Draft {
             repeat: Repeat::Never,
             reminder: event.reminder,
             video: false,
+            agreed: 0,
         }
     }
 }
@@ -372,7 +378,7 @@ fn knows_who_hears(event: &Event, inviting: &[Guest], now: &[Guest]) -> Result<(
 /// The same before deleting. A whole series tells everyone it has, who can be more than one
 /// of its times shows: only one that seemed to have nobody is refused.
 fn knows_who_loses(event: &Event, now: &[Guest], times: Times) -> Result<()> {
-    let is_series = times == Times::All && event.series.is_some();
+    let is_series = times != Times::This && event.series.is_some();
     match is_series && !event.guests.is_empty() {
         true => Ok(()),
         false => knows_who_hears(event, &[], now),
@@ -387,6 +393,8 @@ fn same_address(a: &str, b: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Times {
     This,
+    /// This one and those after it.
+    Following,
     All,
 }
 
@@ -395,7 +403,7 @@ impl Times {
     /// error when only the series is known, which is never taken for one time of it.
     fn id_of(self, event: &Event) -> Result<&str> {
         match (self, &event.series) {
-            (Times::All, Some(series)) => Ok(series),
+            (Times::All | Times::Following, Some(series)) => Ok(series),
             (Times::This, Some(series)) if *series == event.id => Err(anyhow!(
                 "The calendar has to be read again before one time of this event can be changed."
             )),
@@ -417,14 +425,22 @@ pub trait Provider: Send + Sync {
     /// its first time is returned.
     fn create(&self, calendar: &str, draft: &Draft) -> Result<Event>;
 
-    /// Changes in `event` (this time of it) what `draft` has otherwise, in the event as it is
+    /// Changes in these `times` of `event` what `draft` has otherwise, in the event as it is
     /// by then. Its guests are told. `Changed` when the same was changed elsewhere meanwhile,
-    /// or when someone else is invited since.
-    fn update(&self, event: &Event, draft: &Draft) -> Result<Event>;
+    /// or when someone else is invited since. Of several times, `series::choices` says which
+    /// can be asked for: `series::Refused` and `series::Loses` when nothing was changed for a
+    /// reason of the series' own, and `series::HalfDone` when only half of it could be.
+    fn update(&self, event: &Event, draft: &Draft, times: Times) -> Result<Event>;
 
-    /// Deletes `event`. Its guests are told it is cancelled: for `Times::All`, all those of
-    /// the series, who can be more than `event` names. One already gone is deleted. `Changed`
-    /// when someone else is invited since.
+    /// The times of `event`'s series that were changed or cancelled one by one, as the series
+    /// has them. `None` where the provider does not say.
+    fn changed_alone(&self, _event: &Event) -> Result<Option<Vec<When>>> {
+        Ok(None)
+    }
+
+    /// Deletes these `times` of `event`. Its guests are told it is cancelled: for more than
+    /// this one, all those of the series, who can be more than `event` names. One already
+    /// gone is deleted. `Changed` when someone else is invited since.
     fn delete(&self, event: &Event, times: Times) -> Result<()>;
 
     /// Answers an invitation, to this time of a repeating event or to the whole of it. The

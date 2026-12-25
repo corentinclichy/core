@@ -299,7 +299,7 @@ mod tests {
         fn create(&self, _: &str, _: &Draft) -> Result<Event> {
             unreachable!()
         }
-        fn update(&self, _: &Event, _: &Draft) -> Result<Event> {
+        fn update(&self, _: &Event, _: &Draft, _: Times) -> Result<Event> {
             unreachable!()
         }
         fn delete(&self, _: &Event, _: Times) -> Result<()> {

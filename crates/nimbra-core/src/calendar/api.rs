@@ -159,8 +159,11 @@ impl Api {
                 || (status == 403 && is_limit(&reason(&text)));
             return match status {
                 200..300 if text.trim().is_empty() => Ok(Value::Null),
-                200..300 => serde_json::from_str(&text)
-                    .map_err(|_| anyhow!("{name}'s answer was not readable")),
+                200..300 => serde_json::from_str(&text).map_err(|_| match reads {
+                    true => anyhow!("{name}'s answer was not readable"),
+                    // It was made, and nothing is known of it.
+                    false => anyhow!(Unsure),
+                }),
                 401 if !renewed => {
                     self.tokens.refused(&token);
                     renewed = true;

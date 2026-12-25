@@ -12,6 +12,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Added
 
 - `calendar`: read and change Google Calendar, Microsoft 365 and Outlook.com, and Zoho Calendar, each straight from this computer. `calendar::SignIn` signs in through the browser, apart from the mail (the token is kept in the keychain), `calendar::Provider` lists calendars and events and makes, changes, deletes and answers them (the provider sends the invitations), `calendar::kept` keeps a copy in the encrypted store for opening at once and offline, and `calendar::planning` finds overlaps and free times. A change asks for what changed and nothing else, and is refused when the same was changed elsewhere meanwhile. An invitation in a Zoho calendar is answered at Zoho (`Calendar::answers`). `sending::Job::was_sent` says whether a message really left. Only the Rust crate has the calendars for now. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- `calendar::Provider::update` takes which `Times` of a repeating event it changes: this one, this one and the following, or all of them, and `delete` takes the following too. `calendar::series` says which of these a provider can do (`choices`), which times changed or cancelled one by one would be lost (`lost`), and why a series was not changed, or only half (`Refused`, `Loses`, `HalfDone`). Thanks, [corentinclichy](https://github.com/corentinclichy).
 
 ## [0.1.130] - 2026-12-25
 
