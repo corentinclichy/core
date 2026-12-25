@@ -2243,7 +2243,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_chosen_account_picture() and 0xFFFF) != 17557) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_clear_account_mail() and 0xFFFF) != 26318) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_clear_account_mail() and 0xFFFF) != 61814) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_clear_account_picture() and 0xFFFF) != 11674) {
@@ -2252,7 +2252,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_clear_avatar_cache() and 0xFFFF) != 2087) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_clear_kept_mail() and 0xFFFF) != 24597) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_clear_kept_mail() and 0xFFFF) != 16697) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_count_unread_elsewhere() and 0xFFFF) != 43971) {
@@ -2276,7 +2276,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_delete_signature() and 0xFFFF) != 58118) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_delete_thread() and 0xFFFF) != 47410) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_delete_thread() and 0xFFFF) != 16871) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_discover_jmap() and 0xFFFF) != 15548) {
@@ -4374,9 +4374,9 @@ public interface EngineInterface {
     
     /**
      * `clear_kept_mail` for one account: its lists, threads and everything else its store
-     * holds, also its snoozes and reminders kept on this device, changes and messages
-     * waiting for the connection, its blocked senders, the addresses it learnt and its
-     * profile photo (a picture the user chose stays). The mail on the server, the sign-in
+     * holds, also its blocked senders, the addresses it learnt and its profile photo (a
+     * picture the user chose stays). The mail on the server, its snoozes and reminders,
+     * changes and messages waiting for the connection, messages to send later, the sign-in
      * and the settings stay; its mailboxes are downloaded again as they are opened. Ask
      * `storage` again after for the space freed. A signed-out account fails with
      * `SignedOut`. Disk.
@@ -4399,14 +4399,14 @@ public interface EngineInterface {
     /**
      * Clears the mail kept on this device for every account, as the Mac's Settings ›
      * Privacy does for its account (`accounts::clear_kept_mail`): the lists, threads and
-     * everything else each account's store holds, also the snoozes and reminders kept on
-     * the device, changes and messages waiting for the connection, the blocked senders,
-     * the addresses learnt for suggestions and the profile photo; and Apple Contacts as
-     * handed over (`set_system_contacts`: hand them over again if they are still on). The
-     * mail on the server,
-     * the sign-ins, the settings and the brand logos stay; mailboxes are downloaded again
-     * as they are opened. An account whose store cannot be opened (signed out) is left
-     * out. Disk (and the Keychain for a store not opened yet).
+     * everything else each account's store holds, also the blocked senders, the addresses
+     * learnt for suggestions and the profile photo; and Apple Contacts as handed over
+     * (`set_system_contacts`: hand them over again if they are still on). The mail on the
+     * server, the snoozes and reminders kept on the device, changes and messages waiting
+     * for the connection, messages to send later, the sign-ins, the settings and the brand
+     * logos stay; mailboxes are downloaded again as they are opened. An account whose store
+     * cannot be opened (signed out) is left out. Disk (and the Keychain for a store not
+     * opened yet).
      */
     fun `clearKeptMail`()
     
@@ -4467,7 +4467,8 @@ public interface EngineInterface {
     fun `deleteSignature`(`signatureId`: kotlin.String)
     
     /**
-     * Deletes a thread for good (Gmail may need `NeedsFullAccess` first). Network.
+     * Deletes for good what a thread has in Trash, or with nothing there in Spam (Gmail may
+     * need `NeedsFullAccess` first): the rest of it stays. Network.
      */
     fun `deleteThread`(`accountId`: kotlin.String, `threadId`: kotlin.String)
     
@@ -6628,9 +6629,9 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
     
     /**
      * `clear_kept_mail` for one account: its lists, threads and everything else its store
-     * holds, also its snoozes and reminders kept on this device, changes and messages
-     * waiting for the connection, its blocked senders, the addresses it learnt and its
-     * profile photo (a picture the user chose stays). The mail on the server, the sign-in
+     * holds, also its blocked senders, the addresses it learnt and its profile photo (a
+     * picture the user chose stays). The mail on the server, its snoozes and reminders,
+     * changes and messages waiting for the connection, messages to send later, the sign-in
      * and the settings stay; its mailboxes are downloaded again as they are opened. Ask
      * `storage` again after for the space freed. A signed-out account fails with
      * `SignedOut`. Disk.
@@ -6688,14 +6689,14 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
     /**
      * Clears the mail kept on this device for every account, as the Mac's Settings ›
      * Privacy does for its account (`accounts::clear_kept_mail`): the lists, threads and
-     * everything else each account's store holds, also the snoozes and reminders kept on
-     * the device, changes and messages waiting for the connection, the blocked senders,
-     * the addresses learnt for suggestions and the profile photo; and Apple Contacts as
-     * handed over (`set_system_contacts`: hand them over again if they are still on). The
-     * mail on the server,
-     * the sign-ins, the settings and the brand logos stay; mailboxes are downloaded again
-     * as they are opened. An account whose store cannot be opened (signed out) is left
-     * out. Disk (and the Keychain for a store not opened yet).
+     * everything else each account's store holds, also the blocked senders, the addresses
+     * learnt for suggestions and the profile photo; and Apple Contacts as handed over
+     * (`set_system_contacts`: hand them over again if they are still on). The mail on the
+     * server, the snoozes and reminders kept on the device, changes and messages waiting
+     * for the connection, messages to send later, the sign-ins, the settings and the brand
+     * logos stay; mailboxes are downloaded again as they are opened. An account whose store
+     * cannot be opened (signed out) is left out. Disk (and the Keychain for a store not
+     * opened yet).
      */override fun `clearKeptMail`()
         = 
     callWithHandle {
@@ -6859,7 +6860,8 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
 
     
     /**
-     * Deletes a thread for good (Gmail may need `NeedsFullAccess` first). Network.
+     * Deletes for good what a thread has in Trash, or with nothing there in Spam (Gmail may
+     * need `NeedsFullAccess` first): the rest of it stays. Network.
      */
     @Throws(NimbraException::class)override fun `deleteThread`(`accountId`: kotlin.String, `threadId`: kotlin.String)
         = 
