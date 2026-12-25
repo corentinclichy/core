@@ -430,6 +430,16 @@ impl Entry {
         shown(self) != before
     }
 
+    /// Whether files are attached, an invitation's calendar counting as one (as
+    /// `has:attachment` finds it): `None` until its parts were looked at.
+    fn files(&self) -> Option<bool> {
+        match (self.has_attachments, self.invite) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        }
+    }
+
     /// `Pass` with a `dmarc_domain`, which is only read when DMARC passed for the sender.
     fn authenticity(&self) -> crate::mail::Authenticity {
         if self.dmarc_domain.is_some() {
@@ -5676,10 +5686,17 @@ impl Client {
                 return Ok((messages, matches));
             };
             let validity = connection.validity;
-            let matches = found.len();
             // Indexed first when something is found there (its index is all or nothing), and
-            // left as it is when nothing is.
-            if matches == 0 {
+            // left as it is when nothing is, unless its index may hold files the server's
+            // guess missed.
+            let indexed = || {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .folders
+                    .contains_key(&folder.name)
+            };
+            if found.is_empty() && !(asked.files.is_some() && indexed()) {
                 return Ok((Vec::new(), 0));
             }
             self.ensure_indexed(connection, std::slice::from_ref(folder))?;
@@ -5697,6 +5714,22 @@ impl Client {
                 self.sync_folder(connection, folder)?;
                 continue;
             }
+            let mut found = found;
+            // Files attached as the index knows them, not as the server guessed: what it
+            // has that the search finds too (Apple Mail's files, under the text), and never
+            // what its parts say is wrong (a picture in the text, a signature). One whose
+            // parts were not looked at is the server's to say.
+            if let Some(files) = asked.files {
+                let more = self.indexed_uids(folder, asked);
+                let state = self.state.lock().unwrap();
+                let has = |uid: &u32| {
+                    let known = state.folders.get(&folder.name)?;
+                    known.messages.get(uid)?.files()
+                };
+                found.extend(more.into_iter().filter(|uid| has(uid) == Some(files)));
+                found.retain(|uid| has(uid).is_none_or(|has| has == files));
+            }
+            let matches = found.len();
             let mut found: Vec<u32> = found.into_iter().collect();
             found.sort_unstable();
             let found = match further {
@@ -5742,9 +5775,15 @@ impl Client {
                 known.messages.insert(uid, entry.into());
             }
             // Each message found: its thread, and the hash of its Message-ID (`message_hash`).
+            // Those just read too may have parts that say the server guessed wrong.
             let messages = found
                 .iter()
                 .filter_map(|uid| known.messages.get(uid))
+                .filter(|entry| {
+                    asked
+                        .files
+                        .is_none_or(|files| entry.files().is_none_or(|has| has == files))
+                })
                 .map(|entry| (entry.thread.clone(), message_hash(&entry.message_id)))
                 .collect();
             return Ok((messages, matches));
@@ -5754,6 +5793,19 @@ impl Client {
     /// A folder's messages in the index that match `asked`: each one's thread and the hash of
     /// its Message-ID, as `search_folder` gives them.
     fn indexed_matches(&self, folder: &Folder, asked: &Asked) -> Vec<(String, String)> {
+        let uids = self.indexed_uids(folder, asked);
+        let state = self.state.lock().unwrap();
+        let Some(known) = state.folders.get(&folder.name) else {
+            return Vec::new();
+        };
+        uids.iter()
+            .filter_map(|uid| known.messages.get(uid))
+            .map(|entry| (entry.thread.clone(), message_hash(&entry.message_id)))
+            .collect()
+    }
+
+    /// The UIDs of a folder's messages in the index that match `asked` (`entry_matches`).
+    fn indexed_uids(&self, folder: &Folder, asked: &Asked) -> Vec<u32> {
         let Some(query) = &asked.query else {
             return Vec::new();
         };
@@ -5773,9 +5825,9 @@ impl Client {
         };
         known
             .messages
-            .values()
-            .filter(|entry| entry_matches(query, entry, today, &tags))
-            .map(|entry| (entry.thread.clone(), message_hash(&entry.message_id)))
+            .iter()
+            .filter(|(_, entry)| entry_matches(query, entry, today, &tags))
+            .map(|(uid, _)| *uid)
             .collect()
     }
 
@@ -12576,6 +12628,10 @@ struct Asked {
     probe: Option<String>,
     /// Words are all it asks for: nothing else (unread, a date) makes the answer smaller.
     words_alone: bool,
+    /// Whether it asks for files attached (`has:attachment`, true) or none (false), which
+    /// the server can only guess at (`ATTACHED`): settled by the index instead
+    /// (`Entry::files`). `None` when it does not ask, and on Gmail's servers, which know.
+    files: Option<bool>,
 }
 
 /// What a server makes of the words in a search.
@@ -12596,6 +12652,7 @@ impl Asked {
             query: None,
             probe: None,
             words_alone: false,
+            files: None,
         }
     }
 
@@ -12631,11 +12688,24 @@ impl Asked {
             .then(|| imap_criteria(&Query { groups }, crate::query::today(), &|_| None).ok())
             .flatten()
             .flatten();
+        let files = query
+            .groups
+            .iter()
+            .find_map(|group| match group.0.as_slice() {
+                [
+                    Term {
+                        not,
+                        what: What::Attachment,
+                    },
+                ] => Some(!not),
+                _ => None,
+            });
         Asked {
             words_alone: query.groups.iter().all(|group| words(&group)),
             query: Some(query.clone()),
             criteria,
             probe,
+            files: files.filter(|_| !gmail),
         }
     }
 }
@@ -12692,7 +12762,7 @@ fn entry_matches(
             What::Is(Flag::Unread) => !entry.seen,
             What::Is(Flag::Read) => entry.seen,
             What::Is(Flag::Starred) => entry.flagged,
-            What::Attachment => entry.has_attachments == Some(true),
+            What::Attachment => entry.files() == Some(true),
             What::Since(when) => day? >= when.day(today)?,
             What::Before(when) => day? < when.day(today)?,
             What::In(Place::Named(name)) => entry.keywords.contains(tags.get(name)?),
@@ -22175,6 +22245,75 @@ mod live {
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].sender_address, user);
+    }
+
+    /// `has:attachment` as the reader lists files, not as the server's guess at them
+    /// (`ATTACHED`): a picture the text shows (a signature's logo) is none, and Apple Mail's
+    /// file under its HTML is one.
+    #[test]
+    #[ignore]
+    fn live_has_attachment_finds_files_not_pictures_in_the_text() {
+        let user = format!("files{}@example.org", std::process::id());
+        let c = client(&user);
+        let multipart = |id: &str, subject: &str, kind: &str, parts: &str| {
+            mail(id, subject, "", "").replace(
+                "Content-Type: text/plain; charset=UTF-8\r\n\r\n\r\n",
+                &format!("Content-Type: multipart/{kind}; boundary=b\r\n\r\n{parts}--b--\r\n"),
+            )
+        };
+        let html = "--b\r\nContent-Type: text/html\r\n\r\n<p>Hi <img src=\"cid:logo@x\"></p>\r\n";
+        let pdf = "Content-Type: application/pdf; name=plan.pdf\r\n\
+                   Content-Disposition: attachment; filename=plan.pdf\r\n\
+                   Content-Transfer-Encoding: base64\r\n\r\nJVBERg==\r\n";
+        put(
+            &c,
+            "INBOX",
+            &multipart("<f1@x>", "Plan", "mixed", &format!("{html}--b\r\n{pdf}")),
+            true,
+        );
+        put(
+            &c,
+            "INBOX",
+            &multipart(
+                "<f2@x>",
+                "Logo",
+                "mixed",
+                &format!(
+                    "{html}--b\r\nContent-Type: image/png; name=logo.png\r\n\
+                     Content-Disposition: inline; filename=logo.png\r\nContent-ID: <logo@x>\r\n\
+                     Content-Transfer-Encoding: base64\r\n\r\niVBORw==\r\n"
+                ),
+            ),
+            true,
+        );
+        // Apple Mail: the text, and the HTML with the file inside it.
+        put(
+            &c,
+            "INBOX",
+            &multipart(
+                "<f3@x>",
+                "Apple",
+                "alternative",
+                &format!(
+                    "--b\r\nContent-Type: text/plain\r\n\r\nHi\r\n\
+                     --b\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n\
+                     --m\r\nContent-Type: text/html\r\n\r\n<p>Hi</p>\r\n--m\r\n{pdf}--m--\r\n"
+                ),
+            ),
+            true,
+        );
+        put(&c, "INBOX", &mail("<f4@x>", "Plain", "", "Hi"), true);
+        // The inbox is looked at, as it is once the app opens.
+        c.threads_page(View::Inbox, None, 20, None).unwrap();
+        let found = |query: &str| {
+            let (rows, _) = c.threads_page(View::Search, Some(query), 20, None).unwrap();
+            let mut subjects: Vec<String> = rows.into_iter().map(|r| r.subject).collect();
+            subjects.sort();
+            subjects
+        };
+        assert_eq!(found("has:attachment"), ["Apple", "Plan"]);
+        assert_eq!(found("-has:attachment"), ["Logo", "Plain"]);
+        assert_eq!(found("has:attachment from:ana in:inbox"), ["Apple", "Plan"]);
     }
 
     #[test]
