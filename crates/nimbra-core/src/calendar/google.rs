@@ -1,5 +1,6 @@
-//! Google Calendar (API v3), with `calendar.events`, `calendar.calendarlist.readonly` and
-//! `calendar.calendars`, which a sign-in may lack: it is only for making and deleting calendars.
+//! Google Calendar (API v3), with `calendar.events` and `calendar.calendarlist.readonly`. A
+//! sign-in may lack the two others: `calendar.calendars`, for making and deleting calendars,
+//! and `calendar.events.freebusy`, for when guests are busy.
 
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Local, NaiveDate, SecondsFormat, Utc};
@@ -7,6 +8,7 @@ use html2text::render::RichAnnotation;
 use serde_json::{Value, json};
 
 use super::api::{Api, MAX_PAGES, segment, text};
+use super::busy::{Seen, by_groups};
 use super::remind::Way;
 use super::repeat::from_its_first;
 use super::search::{Asked, Found, MOST_SERIES};
@@ -26,6 +28,9 @@ pub(super) struct Google(pub Api);
 const MOST_HTML: usize = 256 * 1024;
 
 /// The events asked for. Where someone works that day is not one: it is left out.
+/// The most people asked about at once.
+const MOST_ASKED: usize = 50;
+
 const KINDS: [(&str, &str); 5] = [
     ("eventTypes", "default"),
     ("eventTypes", "focusTime"),
@@ -577,6 +582,21 @@ const REMINDERS: Way = Way {
 };
 
 impl Provider for Google {
+    fn busy(&self, people: &[String], from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Seen>> {
+        by_groups(people, MOST_ASKED, |people| {
+            let ids: Vec<Value> = people.iter().map(|email| json!({"id": email})).collect();
+            let body = json!({"timeMin": stamp(from), "timeMax": stamp(to), "items": ids});
+            let answer = self.0.read("/freeBusy", &[], &body)?;
+            let said = answer["calendars"].as_object();
+            let one = |email: &String| {
+                let mut said = said.into_iter().flatten();
+                let person = said.find(|(id, _)| same_address(id, email));
+                person.map_or(Seen::Unread, |(_, person)| seen(person, (from, to)))
+            };
+            Ok(people.iter().map(one).collect())
+        })
+    }
+
     fn create_calendar(&self, name: &str) -> Result<Calendar> {
         let body = json!({"summary": name});
         let ask = || self.0.ask("POST", "/calendars", &[], &[], Some(&body));
@@ -881,6 +901,24 @@ impl Provider for Google {
 }
 
 /// Changed only while it is the version just read.
+/// What Google says of one person. Someone whose calendar the user may not see is `notFound`,
+/// beside no busy time at all.
+fn seen(person: &Value, asked: super::busy::Span) -> Seen {
+    let errors = person["errors"].as_array().map_or(&[][..], Vec::as_slice);
+    if !errors.is_empty() {
+        return match errors.iter().all(|error| error["reason"] == "notFound") {
+            true => Seen::Hidden,
+            false => Seen::Unread,
+        };
+    }
+    let at = |value: &Value| Some(DateTime::parse_from_rfc3339(value.as_str()?).ok()?.to_utc());
+    let time = |time: &Value| at(&time["start"]).zip(at(&time["end"]));
+    match person["busy"].as_array() {
+        Some(times) => Seen::of(times.iter().map(time), asked),
+        None => Seen::Unread,
+    }
+}
+
 fn version(now: &Value) -> Vec<(&str, &str)> {
     now["etag"]
         .as_str()
@@ -1071,6 +1109,7 @@ mod tests {
     use super::*;
     use crate::calendar::MOST_IN_A_LINE;
     use crate::calendar::api::for_tests;
+    use crate::calendar::busy::tests::{asked as asked_span, at};
     use crate::calendar::repeat::{On, Repeat};
     use crate::calendar::search::Words;
     use crate::fetching::serve::{Reply, Server};
@@ -1946,5 +1985,79 @@ mod tests {
         let none = google().next_of("ana@example.com", "u", now, &|| false);
         assert_eq!(none.unwrap(), None);
         assert_eq!(server.requests(), requests, "nobody waits for it");
+    }
+
+    fn people(emails: &[&str]) -> Vec<String> {
+        emails.iter().map(|email| email.to_string()).collect()
+    }
+
+    #[test]
+    fn a_guest_whose_calendar_is_not_seen_is_never_free() {
+        let server = Server::start(&["www.googleapis.com"]);
+        server.reply(
+            "/calendar/v3/freeBusy",
+            Reply::json(
+                200,
+                &json!({"calendars": {
+                    "Jonah@example.com": {"busy": [
+                        {"start": "2026-12-22T10:00:00+01:00", "end": "2026-12-22T11:00:00+01:00"},
+                    ]},
+                    "free@example.com": {"busy": []},
+                    "out@other.org": {
+                        "errors": [{"domain": "global", "reason": "notFound"}], "busy": [],
+                    },
+                    "down@example.com": {
+                        "errors": [{"domain": "global", "reason": "internalError"}], "busy": [],
+                    },
+                    "odd@example.com": {"busy": [{"start": "soon", "end": "later"}]},
+                }}),
+            ),
+        );
+        let (from, to) = asked_span();
+        let asked = people(&[
+            "jonah@example.com",
+            "free@example.com",
+            "out@other.org",
+            "down@example.com",
+            "odd@example.com",
+            "missing@example.com",
+        ]);
+        let seen = google().busy(&asked, from, to).unwrap();
+        let ten = (at("2026-12-22T09:00:00Z"), at("2026-12-22T10:00:00Z"));
+        assert_eq!(
+            seen,
+            [
+                Seen::Busy(vec![ten]),
+                Seen::Busy(Vec::new()),
+                Seen::Hidden,
+                Seen::Unread,
+                Seen::Unread,
+                Seen::Unread,
+            ]
+        );
+        let sent: Value = serde_json::from_slice(&server.log()[0].body).unwrap();
+        assert_eq!(sent["items"].as_array().unwrap().len(), asked.len());
+        assert_eq!(sent["timeMin"], "2026-12-21T00:00:00Z");
+    }
+
+    #[test]
+    fn many_guests_are_asked_about_by_fifty_and_an_old_sign_in_says_so() {
+        let server = Server::start(&["www.googleapis.com"]);
+        server.reply(
+            "/calendar/v3/freeBusy",
+            Reply::json(200, &json!({"calendars": {}})),
+        );
+        let (from, to) = asked_span();
+        let many: Vec<String> = (0..70).map(|n| format!("g{n}@example.com")).collect();
+        assert_eq!(google().busy(&many, from, to).unwrap().len(), 70);
+        assert_eq!(server.requests(), 2);
+        let refused = json!({"error": {"errors": [{"reason": "insufficientPermissions"}]}});
+        server.reply("/calendar/v3/freeBusy", Reply::json(403, &refused));
+        let error = google().busy(&many, from, to).unwrap_err();
+        assert!(error.is::<crate::calendar::SignInAgain>());
+        // Nothing was changed: a lost answer is only offline.
+        server.reply("/calendar/v3/freeBusy", Reply::status(502));
+        let error = google().busy(&many, from, to).unwrap_err();
+        assert!(error.is::<crate::mail::Offline>());
     }
 }

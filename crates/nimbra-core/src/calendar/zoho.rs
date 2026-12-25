@@ -1,6 +1,6 @@
 //! Zoho Calendar (API v1), with `ZohoCalendar.calendar.READ` and `ZohoCalendar.event.ALL`, and
-//! `ZohoCalendar.calendar.CREATE` and `.DELETE`, which a sign-in may lack. An
-//! event is written as JSON in the `eventdata` parameter. It is changed with PATCH, which
+//! `ZohoCalendar.calendar.CREATE` and `.DELETE` and `ZohoCalendar.freebusy.READ`, which a sign-in may
+//! lack. An event is written as JSON in the `eventdata` parameter. It is changed with PATCH, which
 //! leaves what is not named as it is; PUT would take the guests and the notes away.
 //!
 //! An invitation is not answered from here: what Zoho documents for it writes to every
@@ -13,7 +13,8 @@ use anyhow::{Result, anyhow};
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
 use serde_json::{Value, json};
 
-use super::api::{Api, segment, text};
+use super::api::{Api, is_no, segment, text};
+use super::busy::{Seen, Span};
 use super::google::plain;
 use super::remind::Way;
 use super::repeat::from_its_first;
@@ -532,6 +533,34 @@ const COLORS: [&str; 6] = [
 ];
 
 impl Provider for Zoho {
+    /// One person at a time. Zoho does not say which zone it reads the times it is asked
+    /// about in: a day more is asked for on each side.
+    fn busy(&self, people: &[String], from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Seen>> {
+        let day = Duration::days(1);
+        let time = |at: DateTime<Utc>| at.format("%Y%m%dT%H%M%S").to_string();
+        let (first, last) = (time(from - day), time(to + day));
+        let mut seen = Vec::with_capacity(people.len());
+        for email in people {
+            let query = [
+                ("uemail", email.as_str()),
+                ("sdate", &first),
+                ("edate", &last),
+                ("ftype", "eventbased"),
+            ];
+            match self.0.get("/calendars/freebusy", &query) {
+                Ok(answer) => seen.push(busy_in(&answer, (from, to))),
+                Err(error) if is_no(&error) => seen.push(Seen::Hidden),
+                // Those already read are not lost with it.
+                Err(error) if is_passing(&error) && !seen.is_empty() => {
+                    seen.resize(people.len(), Seen::Unread);
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(seen)
+    }
+
     fn create_calendar(&self, name: &str) -> Result<Calendar> {
         let most = self.0.service.longest_calendar_name();
         if name.chars().count() > most {
@@ -756,6 +785,24 @@ fn when(value: &Value, day: bool) -> Option<When> {
         .map(|at| When::At(at.with_timezone(&Utc)))
 }
 
+/// What Zoho says of one person. Anything it does not call free is busy.
+fn busy_in(answer: &Value, asked: Span) -> Seen {
+    let Some(times) = answer["freebusy"].as_array() else {
+        return Seen::Unread;
+    };
+    let time = |time: &Value| {
+        let from = when(&time["startTime"], false)?;
+        let to = when(&time["endTime"], false)?;
+        Some((from.moment().to_utc(), to.moment().to_utc()))
+    };
+    let is_free = |time: &&Value| text(&time["fbtype"]).eq_ignore_ascii_case("free");
+    Seen::of(times.iter().filter(|t| !is_free(t)).map(time), asked)
+}
+
+fn is_passing(error: &anyhow::Error) -> bool {
+    error.is::<crate::mail::Offline>() || error.is::<crate::mail::RateLimited>()
+}
+
 fn stamp(when: When) -> String {
     match when {
         When::Day(day) => day.format("%Y%m%d").to_string(),
@@ -801,6 +848,7 @@ fn person(value: &Value) -> Guest {
 mod tests {
     use super::*;
     use crate::calendar::api::for_tests;
+    use crate::calendar::busy::tests::{asked as asked_span, at};
     use crate::calendar::repeat::{On, Repeat};
     use crate::calendar::search::Words;
     use crate::fetching::serve::{Asked, Reply, Server};
@@ -1371,5 +1419,62 @@ mod tests {
         let requests = server.requests();
         search(&title);
         assert_eq!(server.requests(), requests + 19, "read again once changed");
+    }
+
+    fn people(emails: &[&str]) -> Vec<String> {
+        emails.iter().map(|email| email.to_string()).collect()
+    }
+
+    #[test]
+    fn guests_are_asked_about_one_by_one_and_only_what_is_known_is_said() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        server.handle(|asked| {
+            let time = |from: &str, to: &str, kind: &str| {
+                let at = |hour: &str| format!("20261222T{hour}0000Z");
+                json!({"startTime": at(from), "endTime": at(to), "fbtype": kind})
+            };
+            Some(match &asked.path {
+                path if path.contains("jonah") => Reply::json(
+                    200,
+                    &json!({"freebusy": [time("09", "10", "busy"), time("11", "12", "free"),
+                        time("14", "15", "tentative")]}),
+                ),
+                path if path.contains("out") => Reply::status(400),
+                path if path.contains("odd") => Reply::json(200, &json!({})),
+                _ => Reply::status(500),
+            })
+        });
+        let (from, to) = asked_span();
+        let emails = [
+            "jonah@a.com",
+            "out@b.org",
+            "odd@a.com",
+            "down@a.com",
+            "last@a.com",
+        ];
+        let seen = zoho().busy(&people(&emails), from, to).unwrap();
+        let on = |from: &str, to: &str| {
+            let at = |hour: &str| at(&format!("2026-12-22T{hour}:00:00Z"));
+            (at(from), at(to))
+        };
+        assert_eq!(
+            seen,
+            [
+                Seen::Busy(vec![on("09", "10"), on("14", "15")]),
+                Seen::Hidden,
+                Seen::Unread,
+                Seen::Unread,
+                Seen::Unread,
+            ]
+        );
+        let asked = &server.log()[0].path;
+        for part in [
+            "uemail=jonah%40a.com",
+            "sdate=20261220T000000",
+            "edate=20270105T000000",
+        ] {
+            assert!(asked.contains(part), "{part} in {asked}");
+        }
+        assert!(zoho().busy(&people(&["down@a.com"]), from, to).is_err());
     }
 }

@@ -84,6 +84,15 @@ fn written(event: &Event, calendar: &str, draft: &Draft) -> Event {
 }
 
 impl Provider for Told {
+    fn busy(
+        &self,
+        _: &[String],
+        _: DateTime<Utc>,
+        _: DateTime<Utc>,
+    ) -> Result<Vec<crate::calendar::busy::Seen>> {
+        unreachable!()
+    }
+
     fn calendars(&self) -> Result<Vec<Calendar>> {
         unreachable!()
     }

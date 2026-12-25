@@ -96,6 +96,12 @@ impl Api {
         self.ask("GET", path, &[], headers, None)
     }
 
+    /// Reads what a provider only tells to a POST: nothing is changed by it, and it is asked
+    /// again like any read.
+    pub fn read(&self, path: &str, headers: &[(&str, &str)], body: &Value) -> Result<Value> {
+        self.send("POST", path, &[], headers, Some(body), true)
+    }
+
     /// Asks `path` (its segments already escaped, see `segment`). `Value::Null` for an empty
     /// answer. A read is asked again when the provider says to slow down. A change is not,
     /// and is `Unsure` when its answer got lost.
@@ -107,8 +113,19 @@ impl Api {
         headers: &[(&str, &str)],
         body: Option<&Value>,
     ) -> Result<Value> {
+        self.send(method, path, query, headers, body, method == "GET")
+    }
+
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        query: &[(&str, &str)],
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+        reads: bool,
+    ) -> Result<Value> {
         let name = self.service.name();
-        let reads = method == "GET";
         let (mut renewed, mut rests) = (false, 0);
         loop {
             if reads {
@@ -186,10 +203,31 @@ impl Api {
                 408 => Err(lost(reads)),
                 409 | 412 => Err(Changed.into()),
                 500.. => Err(lost(reads).context(format!("{name} failed ({status})"))),
-                _ => bail!("{name} refused the request ({status} {})", reason(&text)),
+                _ => Err(Refused(format!(
+                    "{name} refused the request ({status} {})",
+                    reason(&text)
+                ))
+                .into()),
             };
         }
     }
+}
+
+/// The provider understood what was asked and said no, for a reason of its own.
+#[derive(Debug)]
+pub(super) struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Whether the provider said no to this, rather than not at all: asking again would not help.
+pub(super) fn is_no(error: &anyhow::Error) -> bool {
+    error.is::<Refused>() || error.is::<NotAllowed>() || error.is::<Gone>()
 }
 
 /// The provider's own code for a refusal: `error.errors[0].reason` (Google), `error.code`

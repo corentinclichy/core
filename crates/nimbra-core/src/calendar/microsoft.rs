@@ -7,7 +7,8 @@ use chrono::{
 };
 use serde_json::{Value, json};
 
-use super::api::{Api, MAX_PAGES, segment, text};
+use super::api::{Api, MAX_PAGES, is_no, segment, text};
+use super::busy::{Seen, Span, by_groups};
 use super::repeat::{Ends, On, Repeat, from_its_first, week_of, weekday};
 use super::search::{Asked, Found, MOST_SERIES};
 use super::{
@@ -30,6 +31,10 @@ const FIELDS: &str = "id,type,iCalUId,seriesMasterId,originalStart,originalStart
                       subject,start,end,isAllDay,isCancelled,isOrganizer,organizer,attendees,\
                       location,body,isOnlineMeeting,onlineMeeting,onlineMeetingUrl,webLink,\
                       showAs,sensitivity,responseStatus,reminderMinutesBeforeStart,isReminderOn";
+
+/// The most people asked about at once, and the minutes each letter of their day stands for.
+const MOST_ASKED: usize = 20;
+const LETTER: i64 = 15;
 
 mod moving;
 
@@ -637,6 +642,52 @@ impl Microsoft {
     }
 }
 
+/// What Graph says of one person: their times, or only a letter for each quarter of an hour,
+/// as another organization gives them.
+fn seen(person: &Value, asked: Span) -> Seen {
+    let error = &person["error"];
+    if error.is_object() {
+        let code = text(&error["responseCode"]).to_ascii_lowercase();
+        let passes = ["timeout", "busy", "transient", "internal"];
+        return match passes.iter().any(|word| code.contains(word)) {
+            true => Seen::Unread,
+            false => Seen::Hidden,
+        };
+    }
+    let is_free = |item: &&Value| {
+        let status = text(&item["status"]);
+        ["free", "workingElsewhere"]
+            .iter()
+            .any(|free| status.eq_ignore_ascii_case(free))
+    };
+    let items = person["scheduleItems"].as_array();
+    let items = items.map_or(&[][..], Vec::as_slice);
+    if !items.is_empty() {
+        let moment = |value: &Value| match when(value, false)? {
+            When::At(at) => Some(at),
+            When::Day(_) => None,
+        };
+        let time = |item: &Value| moment(&item["start"]).zip(moment(&item["end"]));
+        let taken = items.iter().filter(|item| !is_free(item));
+        return Seen::of(taken.map(time), asked);
+    }
+    let letters = text(&person["availabilityView"]);
+    let step = Duration::minutes(LETTER);
+    if step * (letters.len() as i32) < asked.1 - asked.0 {
+        return Seen::Unread;
+    }
+    let times = letters.chars().enumerate().filter_map(|(i, letter)| {
+        let from = asked.0 + step * (i as i32);
+        match letter {
+            // Working elsewhere is not away.
+            '0' | '4' => None,
+            '1'..='3' => Some(Some((from, from + step))),
+            _ => Some(None),
+        }
+    });
+    Seen::of(times, asked)
+}
+
 fn stamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
@@ -755,6 +806,35 @@ fn guest(guest: &Guest) -> Value {
 }
 
 impl Provider for Microsoft {
+    /// Only for a work or school account: a personal one is refused, and sees nobody.
+    fn busy(&self, people: &[String], from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Seen>> {
+        let time = |at: DateTime<Utc>| {
+            json!({
+                "dateTime": at.format("%Y-%m-%dT%H:%M:%S").to_string(),
+                "timeZone": "UTC",
+            })
+        };
+        by_groups(people, MOST_ASKED, |people| {
+            let body = json!({
+                "schedules": people,
+                "startTime": time(from),
+                "endTime": time(to),
+                "availabilityViewInterval": LETTER,
+            });
+            let answer = match self.0.read("/calendar/getSchedule", &READ, &body) {
+                Err(error) if is_no(&error) => return Ok(vec![Seen::Hidden; people.len()]),
+                answer => answer?,
+            };
+            let said = answer["value"].as_array();
+            let one = |email: &String| {
+                let mut said = said.into_iter().flatten();
+                let person = said.find(|p| same_address(&text(&p["scheduleId"]), email));
+                person.map_or(Seen::Unread, |person| seen(person, (from, to)))
+            };
+            Ok(people.iter().map(one).collect())
+        })
+    }
+
     fn create_calendar(&self, name: &str) -> Result<Calendar> {
         let body = json!({"name": name});
         let ask = || self.0.ask("POST", "/calendars", &[], &[], Some(&body));
@@ -1234,6 +1314,7 @@ fn named(color: &str) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::calendar::api::for_tests;
+    use crate::calendar::busy::tests::{asked as asked_span, at};
     use crate::calendar::repeat::{LAST_DATE, LAST_WEEK};
     use crate::calendar::search::Words;
     use crate::fetching::serve::{Reply, Server};
@@ -1814,5 +1895,82 @@ mod tests {
             path.contains("contains%28subject%2C%27ana%27%27s%27%29 and contains"),
             "{path}"
         );
+    }
+
+    fn people(emails: &[&str]) -> Vec<String> {
+        emails.iter().map(|email| email.to_string()).collect()
+    }
+
+    #[test]
+    fn guests_are_busy_by_their_events_or_by_the_letters_of_their_day() {
+        let server = Server::start(&["graph.microsoft.com"]);
+        let time = |hour: u32| json!({"dateTime": format!("2026-12-21T{hour:02}:00:00.0000000"), "timeZone": "UTC"});
+        let item = |status: &str, from: u32| json!({"status": status, "start": time(from), "end": time(from + 1), "subject": "Secret"});
+        let day = 14 * 24 * 4;
+        let mut letters = "0".repeat(day);
+        letters.replace_range(4..8, "2341");
+        let answer = json!({"value": [
+            {"scheduleId": "Items@example.com", "availabilityView": "0", "scheduleItems": [
+                item("busy", 9), item("free", 11), item("workingElsewhere", 12),
+                item("tentative", 14), item("oof", 16), item("unknown", 18),
+            ]},
+            {"scheduleId": "letters@other.org", "availabilityView": letters, "scheduleItems": []},
+            {"scheduleId": "none@example.com", "availabilityView": "", "scheduleItems": []},
+            {"scheduleId": "odd@example.com", "availabilityView": "?".repeat(day)},
+            {"scheduleId": "out@other.org",
+                "error": {"message": "x", "responseCode": "ErrorMailRecipientNotFound"}},
+            {"scheduleId": "slow@example.com",
+                "error": {"message": "x", "responseCode": "ErrorTimeoutExpired"}},
+        ]});
+        server.reply("/v1.0/me/calendar/getSchedule", Reply::json(200, &answer));
+        let asked = people(&[
+            "items@example.com",
+            "letters@other.org",
+            "none@example.com",
+            "odd@example.com",
+            "out@other.org",
+            "slow@example.com",
+        ]);
+        let (from, to) = asked_span();
+        let seen = Microsoft(for_tests(Service::Microsoft))
+            .busy(&asked, from, to)
+            .unwrap();
+        let on = |from: &str, to: &str| {
+            let at = |hour: &str| at(&format!("2026-12-21T{hour}:00Z"));
+            (at(from), at(to))
+        };
+        assert_eq!(
+            seen,
+            [
+                Seen::Busy(vec![
+                    on("09:00", "10:00"),
+                    on("14:00", "15:00"),
+                    on("16:00", "17:00"),
+                    on("18:00", "19:00"),
+                ]),
+                Seen::Busy(vec![on("01:00", "01:30"), on("01:45", "02:00")]),
+                Seen::Unread,
+                Seen::Unread,
+                Seen::Hidden,
+                Seen::Unread,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_personal_account_sees_nobody_and_a_lost_answer_is_no_answer() {
+        let server = Server::start(&["graph.microsoft.com"]);
+        let path = "/v1.0/me/calendar/getSchedule";
+        let (from, to) = asked_span();
+        let busy = || {
+            let microsoft = Microsoft(for_tests(Service::Microsoft));
+            microsoft.busy(&people(&["a@example.com"]), from, to)
+        };
+        for status in [400, 403, 404] {
+            server.reply(path, Reply::status(status));
+            assert_eq!(busy().unwrap(), [Seen::Hidden], "{status}");
+        }
+        server.reply(path, Reply::status(500));
+        assert!(busy().unwrap_err().is::<crate::mail::Offline>());
     }
 }
