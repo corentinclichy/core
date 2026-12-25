@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 
-use crate::http::Error;
+use crate::http::{Error, Response};
 use crate::mail::{Authenticity, NoAnswer, Offline};
 
 /// The list answered, but not that it took the user off: its page may still do it, in the
@@ -22,11 +22,11 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// Whether `leave` can be used on `link` (`mail::Message::unsubscribe`): it is https, and
-/// the message's List-Unsubscribe-Post header (`post`) says the list takes it. Never for
+/// Whether `leave` can be used on `link` (`mail::Message::unsubscribe`): it is https on a
+/// host `leave` would ask, and the message's List-Unsubscribe-Post header (`post`) says the list takes it. Never for
 /// mail whose sender is known to be forged.
 pub(crate) fn one_click(link: Option<&str>, post: &str, authenticity: Authenticity) -> bool {
-    link.is_some_and(|link| link.to_ascii_lowercase().starts_with("https://"))
+    link.is_some_and(|link| crate::rich::image_url(link).is_ok())
         && post
             .trim()
             .eq_ignore_ascii_case("List-Unsubscribe=One-Click")
@@ -34,8 +34,8 @@ pub(crate) fn one_click(link: Option<&str>, post: &str, authenticity: Authentici
 }
 
 /// Asks the list at `link` to take the user off, when they press Unsubscribe on a message
-/// that offers it (`mail::Message::one_click`). `Refused` when the list says no, `Offline`
-/// in the error when it could not be reached. Network.
+/// that offers it (`mail::Message::one_click`). `Refused` when the list says no or has no
+/// certificate to trust, `Offline` in the error when it could not be reached. Network.
 ///
 /// The sender chose the address, so it is held to what a remote image is: https on a public
 /// host. No cookie or sign-in goes with it, and no redirect is followed (RFC 8058 allows
@@ -54,6 +54,11 @@ pub fn leave(link: &str) -> Result<()> {
     let answer = agent
         .post(url.as_str())
         .send_form(&[("List-Unsubscribe", "One-Click")]);
+    outcome(answer, url.host_str().unwrap_or_default())
+}
+
+/// What the `answer` of the list at `host` means.
+fn outcome(answer: std::result::Result<Response, Error>, host: &str) -> Result<()> {
     match answer {
         Ok(answer) if (200..300).contains(&answer.status()) => Ok(()),
         Ok(_) | Err(Error::Status(..)) => Err(Refused.into()),
@@ -63,8 +68,11 @@ pub fn leave(link: &str) -> Result<()> {
         {
             Err(Refused.into())
         }
+        // It was reached, but no secure connection could be made (its certificate has run
+        // out): "offline" would be wrong, and would never offer its page.
+        Err(Error::Transport(ureq::Error::Other(_))) => Err(Refused.into()),
         Err(Error::Transport(ureq::Error::Timeout(_))) => Err(Offline).context(NoAnswer {
-            host: url.host_str().unwrap_or_default().to_string(),
+            host: host.to_string(),
         }),
         Err(Error::Transport(_)) => Err(Offline.into()),
     }
@@ -109,6 +117,18 @@ mod tests {
     }
 
     #[test]
+    fn only_a_list_that_was_not_reached_is_offline() {
+        let failed = |error| outcome(Err(Error::Transport(error)), "list.example").unwrap_err();
+        let certificate = failed(ureq::Error::Other("certificate expired".into()));
+        assert!(certificate.is::<Refused>(), "{certificate:#}");
+        let private = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(failed(ureq::Error::Io(private)).is::<Refused>());
+        assert!(failed(ureq::Error::HostNotFound).is::<Offline>());
+        let slow = failed(ureq::Error::Timeout(ureq::Timeout::Global));
+        assert!(slow.is::<Offline>() && slow.is::<NoAnswer>(), "{slow:#}");
+    }
+
+    #[test]
     fn addresses_on_this_machine_or_its_network_are_refused() {
         for link in [
             "http://example.com/u",
@@ -118,6 +138,8 @@ mod tests {
             "mailto:leave@example.com",
         ] {
             assert!(leave(link).unwrap_err().is::<Refused>(), "{link}");
+            let post = "List-Unsubscribe=One-Click";
+            assert!(!one_click(Some(link), post, Authenticity::Pass), "{link}");
         }
     }
 
