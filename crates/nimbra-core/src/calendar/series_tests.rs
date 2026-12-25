@@ -906,7 +906,7 @@ fn a_series_at_zoho_is_changed_by_its_own_words_for_it() {
     assert_eq!(
         eventdata(&asked[0]),
         json!({
-            "uid": "s1@zoho.com", "etag": 7, "recurrence_edittype": "all",
+            "uid": "s1@zoho.com", "etag": 7,
             "isallday": false, "notify_attendee": 1,
             "rrule": "FREQ=WEEKLY;INTERVAL=1;BYDAY=WE",
             "dateandtime": {"timezone": "Europe/Paris", "start": "20261202T110000Z",
