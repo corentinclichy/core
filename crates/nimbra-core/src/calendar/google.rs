@@ -16,8 +16,9 @@ use super::{
     Answer, Calendar, Changes, Draft, Event, Gone, Guest, MOST_GUESTS, MOST_NOTES, NotAllowed,
     Provider, Reminds, Service, Times, Unsure, When, series, stretch, twice, zone,
 };
+use super::{Repeats, anew, colors, knows_who_hears, manage, same_address, short};
 use super::{around_first, color, deleted, first, join_in, knows_who_loses, line, link};
-use super::{colors, manage, same_address, short};
+use anew::Anew;
 use series::{Refused, Rule, Shift};
 
 mod moving;
@@ -355,12 +356,7 @@ impl Google {
         let whole = self.whole(event)?;
         series::same_guests(&known, &whole.event)?;
         let original = event.original.ok_or(Refused::Rule)?;
-        let zone_name = text(&whole.item["start"]["timeZone"]);
-        // Whole days have no zone to be in.
-        let zone = match original.is_day() {
-            true => chrono_tz::UTC,
-            false => series::zone(&zone_name)?,
-        };
+        let zone = zone_of(&whole.item, original)?;
         let shift = series::shift(event, draft, &known, zone)?;
         // From its first time on, that is all of it.
         let is_all = times == Times::All || original == whole.event.start;
@@ -390,7 +386,24 @@ impl Google {
                     && rule.as_ref().is_none_or(|rule| has_rule(now, rule))
             })?;
         } else {
-            self.split(event, &whole, (original, &wanted, shift.as_ref(), zone))?;
+            let was = only_rule(&whole.item, &[])?;
+            let mut rule = was.from(whole.event.start, original, zone)?;
+            let old = (whole.event.start, whole.event.end);
+            let times = match &shift {
+                Some(shift) => {
+                    rule = rule.moved(original, original, shift)?;
+                    shift.times(original)?
+                }
+                None => Shift::between(old, old, zone)?.times(original)?,
+            };
+            let new = New {
+                cut: original,
+                wanted: &wanted,
+                times,
+                rule: Some(rule),
+                asks_again: shift.is_some(),
+            };
+            self.split(event, &whole, new)?;
         }
         Ok(Event {
             title: draft.title.clone(),
@@ -405,33 +418,195 @@ impl Google {
         })
     }
 
-    /// Makes a new series of `whole` from its time at `cut` on, as `wanted`, and ends it
-    /// before that.
-    fn split(
-        &self,
-        event: &Event,
-        whole: &Whole,
-        (cut, wanted, shift, zone): (When, &Draft, Option<&Shift>, chrono_tz::Tz),
-    ) -> Result<()> {
+    /// How the event `item`, first at `first`, repeats.
+    fn repeats_of(&self, item: &Value, first: When) -> Repeats {
+        let Some(lines) = item["recurrence"].as_array() else {
+            return Repeats::Once;
+        };
+        let read = || {
+            let zone = zone_of(item, first).ok()?;
+            anew::read_rule(&only_rule(item, &[]).ok()?, first, zone)
+        };
+        let lines: Vec<&str> = lines.iter().filter_map(Value::as_str).collect();
+        let written = lines.join("\n");
+        Repeats::Series(anew::Series::new(read(), first, written, Service::Google))
+    }
+
+    /// Changes how `event` repeats, with all else that `draft` changes.
+    fn update_repeat(&self, event: &Event, draft: &Draft, times: Times) -> Result<Event> {
+        if event.series.is_none() {
+            return self.repeat_from_now(event, draft);
+        }
+        let one = Self::event_path(&event.calendar, Times::This.id_of(event)?);
+        let known = self.again(event, &self.0.get(&one, &[])?)?;
+        if !series::choices(Service::Google, event, Some(draft)).contains(&times) {
+            return Err(NotAllowed.into());
+        }
+        let whole = self.whole(event)?;
+        series::same_guests(&known, &whole.event)?;
+        let zone = zone_of(&whole.item, whole.event.start)?;
+        let plan = anew::plan(
+            (event, draft, times),
+            (&known, &whole.event),
+            &self.repeats_of(&whole.item, whole.event.start),
+            zone,
+            Service::Google,
+        )?;
+        if plan.anew == Anew::Done {
+            return Ok(known);
+        }
+        // Dates left out of it stay so. More dates or a second rule are more than is said.
+        let was = only_rule(&whole.item, &["EXDATE"])?;
+        let alone = self.changed_alone(event)?;
+        let is_all = event.original == Some(whole.event.start);
+        let meant = if is_all { Times::All } else { times };
+        series::agrees(series::lost(alone.as_deref(), event, draft, meant), draft)?;
+        let mut wanted = series::for_whole(event, draft, &whole.event);
+        let rule_of =
+            |repeat: &super::Repeat| Rule::parse(&repeat.rule(plan.times.0, Service::Google));
+        let written = |series: Option<String>, (start, end): (When, When)| Event {
+            title: draft.title.clone(),
+            start,
+            end,
+            place: draft.place.clone(),
+            notes: draft.notes.clone(),
+            guests: draft.guests.clone(),
+            reminder: draft.reminder,
+            color: draft.color,
+            original: known.original.filter(|_| series.is_some()),
+            series,
+            ..known.clone()
+        };
+        match &plan.anew {
+            Anew::Done => Ok(known),
+            Anew::EndsBefore(cut) => {
+                if !was.is_over_before(*cut) {
+                    self.end_with(&whole, &was.ended_before(*cut))?;
+                }
+                Ok(known)
+            }
+            Anew::Whole(repeat) => {
+                let has_other_hours = plan.times != (whole.event.start, whole.event.end);
+                (wanted.start, wanted.end) = plan.times;
+                let others = whole.item["recurrence"].as_array().into_iter().flatten();
+                let others: Vec<Value> = others.filter(|line| !is_rule(line)).cloned().collect();
+                // Said with the hours it had, a date left out would come back.
+                if repeat.is_some() && has_other_hours && !others.is_empty() {
+                    return Err(Refused::Rule.into());
+                }
+                let changes = Changes::between(&whole.event, &wanted, &whole.event)?;
+                let mut body = self.changed(&event.calendar, &changes, &whole.item)?;
+                let rule = repeat.as_ref().map(rule_of).transpose()?;
+                body["recurrence"] = match &rule {
+                    Some(rule) => {
+                        let mut lines = vec![json!(format!("RRULE:{rule}"))];
+                        lines.extend(others);
+                        json!(lines)
+                    }
+                    None => Value::Null,
+                };
+                self.change_whole(&whole, "all", &body, |now| {
+                    let is_so = match &rule {
+                        Some(rule) => has_rule(now, rule),
+                        None => !now["recurrence"].is_array(),
+                    };
+                    let known = self.again(event, now);
+                    is_so && known.is_ok_and(|now| series::has_all(&whole.event, &wanted, &now))
+                })?;
+                if rule.is_none() {
+                    return Ok(Event {
+                        id: Times::All.id_of(event)?.to_string(),
+                        ..written(None, plan.times)
+                    });
+                }
+                let shown = if is_all {
+                    plan.times
+                } else {
+                    (draft.start, draft.end)
+                };
+                Ok(written(event.series.clone(), shown))
+            }
+            Anew::New(repeat) => {
+                // A date left out would be in the new one.
+                if repeat.is_some() {
+                    only_rule(&whole.item, &[])?;
+                }
+                let new = New {
+                    cut: event.original.ok_or(Refused::Rule)?,
+                    wanted: &wanted,
+                    times: plan.times,
+                    rule: repeat.as_ref().map(rule_of).transpose()?,
+                    asks_again: plan.is_moved || repeat.is_some(),
+                };
+                self.split(event, &whole, new)?;
+                let series = event.series.clone().filter(|_| repeat.is_some());
+                Ok(written(series, plan.times))
+            }
+        }
+    }
+
+    /// An event that is there once repeats from now on: the same one, for its guests too.
+    fn repeat_from_now(&self, event: &Event, draft: &Draft) -> Result<Event> {
+        let draft = &from_its_first(draft, Service::Google)?;
+        let repeat = draft.repeat.as_ref().ok_or(NotAllowed)?;
+        let rule = Rule::parse(&repeat.rule(draft.start, Service::Google))?;
+        let path = Self::event_path(&event.calendar, Times::This.id_of(event)?);
+        let now = self.0.get(&path, &[])?;
+        let known = self.again(event, &now)?;
+        let is_done = |now: &Value| {
+            let known = self.again(event, now);
+            has_rule(now, &rule) && known.is_ok_and(|known| series::has_all(event, draft, &known))
+        };
+        if !is_done(&now) {
+            if now["recurrence"].is_array() || draft.was != Some(Repeats::Once) {
+                return Err(super::Changed.into());
+            }
+            names_every_guest(&now)?;
+            knows_who_hears(event, &draft.guests, &known.guests)?;
+            let changes = Changes::between(event, draft, &known)?;
+            let mut body = self.changed(&event.calendar, &changes, &now)?;
+            // Its days are chosen here: it stays at its hour here all year.
+            let zone = zone();
+            body["start"] = time(draft.start, &zone);
+            body["end"] = time(draft.end, &zone);
+            body["recurrence"] = json!([format!("RRULE:{rule}")]);
+            let whole = Whole {
+                path,
+                item: now,
+                event: known.clone(),
+            };
+            self.change_whole(&whole, "all", &body, is_done)?;
+        }
+        let first = self.first_of(&event.calendar, &event.id, draft.start);
+        Ok(first.unwrap_or_else(|| Event {
+            title: draft.title.clone(),
+            start: draft.start,
+            end: draft.end,
+            place: draft.place.clone(),
+            notes: draft.notes.clone(),
+            guests: draft.guests.clone(),
+            reminder: draft.reminder,
+            color: draft.color,
+            series: Some(event.id.clone()),
+            ..known
+        }))
+    }
+
+    /// Makes what comes in place of `whole` from one of its times on, and ends it before that.
+    fn split(&self, event: &Event, whole: &Whole, new: New) -> Result<()> {
+        let New {
+            cut,
+            wanted,
+            times: (start, end),
+            rule,
+            asks_again,
+        } = new;
         // An out of office and the like say more than is copied here.
         let kind = &whole.item["eventType"];
         if !kind.is_null() && kind != "default" {
             return Err(Refused::Extras.into());
         }
-        let was = only_rule(&whole.item, &[])?;
-        let mut rule = was.from(whole.event.start, cut, zone)?;
-        let length = Shift::between(
-            (whole.event.start, whole.event.end),
-            (whole.event.start, whole.event.end),
-            zone,
-        )?;
-        let (start, end) = match shift {
-            Some(shift) => {
-                rule = rule.moved(cut, cut, shift)?;
-                shift.times(cut)?
-            }
-            None => length.times(cut)?,
-        };
+        let was = only_rule(&whole.item, &["EXDATE"])?;
         let changes = Changes::between(&whole.event, wanted, &whole.event)?;
         let times = Changes {
             times: Some((start, end)),
@@ -448,7 +623,7 @@ impl Google {
             body[name.as_str()] = value.clone();
         }
         // Asked for another time, everyone answers again.
-        if shift.is_some() {
+        if asks_again {
             let guests = body["attendees"].as_array_mut().into_iter().flatten();
             for guest in guests.filter(|guest| guest["self"] != true && guest["resource"] != true) {
                 guest["responseStatus"] = json!(status(Answer::Waiting));
@@ -456,7 +631,9 @@ impl Google {
         }
         let key = Draft::new_key();
         body["id"] = json!(key);
-        body["recurrence"] = json!([format!("RRULE:{rule}")]);
+        if let Some(rule) = rule {
+            body["recurrence"] = json!([format!("RRULE:{rule}")]);
+        }
         let new = Self::event_path(&event.calendar, &key);
         let made = twice(|| {
             self.0.ask(
@@ -520,6 +697,24 @@ impl Google {
             self.end_with(&whole, &was.ended_before(cut))?;
         }
         Ok(true)
+    }
+}
+
+/// What comes in place of a series from its time at `cut` on: another one, or one event.
+struct New<'a> {
+    cut: When,
+    wanted: &'a Draft,
+    times: (When, When),
+    rule: Option<Rule>,
+    /// It is at other times: everyone answers again.
+    asks_again: bool,
+}
+
+/// The time zone a series stays at its hours in. Whole days have none to be in.
+fn zone_of(whole: &Value, first: When) -> Result<chrono_tz::Tz> {
+    match first.is_day() {
+        true => Ok(chrono_tz::UTC),
+        false => series::zone(&text(&whole["start"]["timeZone"])),
     }
 }
 
@@ -784,7 +979,19 @@ impl Provider for Google {
         Ok(first.unwrap_or(event))
     }
 
+    fn repeats(&self, event: &Event) -> Result<Repeats> {
+        let whole = self.0.get(
+            &Self::event_path(&event.calendar, Times::All.id_of(event)?),
+            &[],
+        )?;
+        let known = self.there(&event.calendar, &whole)?;
+        Ok(self.repeats_of(&whole, known.start))
+    }
+
     fn update(&self, event: &Event, draft: &Draft, times: Times) -> Result<Event> {
+        if draft.was.is_some() {
+            return self.update_repeat(event, draft, times);
+        }
         if times != Times::This && event.series.is_some() {
             return self.update_series(event, draft, times);
         }
@@ -1262,6 +1469,7 @@ mod tests {
             reminder: Some(10),
             color: None,
             video: true,
+            was: None,
             agreed: 0,
         }
     }

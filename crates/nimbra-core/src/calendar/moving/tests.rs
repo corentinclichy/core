@@ -110,6 +110,9 @@ impl Provider for Told {
     ) -> Result<crate::calendar::search::Found> {
         unreachable!()
     }
+    fn repeats(&self, _: &Event) -> Result<crate::calendar::Repeats> {
+        unreachable!()
+    }
     fn update(&self, event: &Event, draft: &Draft, times: Times) -> Result<Event> {
         assert_eq!(times, Times::This);
         self.note("update");

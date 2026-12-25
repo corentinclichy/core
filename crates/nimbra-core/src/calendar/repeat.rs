@@ -1,4 +1,4 @@
-//! How a new event comes back: which days that is, and what each provider can keep of it.
+//! How an event comes back: which days that is, and what each provider can keep of it.
 //!
 //! The days are counted here as the provider counts them, so what the user reads before
 //! saving is what they get. What a provider has no words for is refused (`Repeat::fits`) and
@@ -21,7 +21,7 @@ pub const MOST_TIMES: u32 = 999;
 /// How long the next time is looked for: February 29 every 99 years is never.
 const FURTHEST: u32 = 366 * 100;
 
-/// How often an event being made comes back.
+/// How often an event comes back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repeat {
     /// Every one, every second one... of what `on` counts in, from 1 to `MOST_EVERY`.
@@ -100,6 +100,14 @@ impl Repeat {
             ends: Ends::Never,
             week_start: Weekday::Mon,
         }
+    }
+
+    /// Whether the two are on the same days: the day weeks start on only counts when some of
+    /// them are left out, and an event is on several of their days.
+    pub fn is_like(&self, other: &Repeat) -> bool {
+        let counts = self.every > 1 && matches!(&self.on, On::Weeks(days) if days.len() > 1);
+        (self.every, &self.on, self.ends) == (other.every, &other.on, other.ends)
+            && (!counts || self.week_start == other.week_start)
     }
 
     /// Whether `service` can keep it: Graph's pattern has one day a month, and Zoho documents
@@ -502,6 +510,7 @@ mod tests {
             notes: String::new(),
             guests: Vec::new(),
             repeat: Some(Repeat::new(1, On::Weeks(set(&[0])))),
+            was: None,
             reminder: None,
             color: None,
             video: false,

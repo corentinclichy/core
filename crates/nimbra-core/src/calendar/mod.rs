@@ -11,12 +11,14 @@
 //! - `busy`: when the people invited are busy, without what they do.
 //! - `planning`: which events overlap, and when everyone asked about is free.
 //! - `clocks`: the time zones a second column of hours can follow.
-//! - `repeat`: how a new event comes back, and on which days.
+//! - `repeat`: how an event comes back, and on which days.
+//! - `anew`: how one that exists does, read and changed.
 //!
 //! Invitations go out from the provider: an event saved with guests is sent to them by it,
 //! as are a change, a cancellation and an answer. Everything that asks the network blocks,
 //! so the app calls it from a background thread.
 
+pub mod anew;
 mod api;
 pub mod busy;
 pub mod clocks;
@@ -41,6 +43,7 @@ use anyhow::{Result, anyhow};
 use chrono::{DateTime, Days, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
+pub use anew::Repeats;
 pub use repeat::Repeat;
 pub use signin::{Account, Config, Service, SignIn, SignedIn, Tokens, ZohoRegion};
 
@@ -238,9 +241,11 @@ pub struct Draft {
     pub notes: String,
     /// Everyone invited, the user left out. Those already invited keep their answer.
     pub guests: Vec<Guest>,
-    /// `None` for an event that is there once. Only for a new event: one that exists keeps
-    /// how it repeats.
+    /// `None` for an event that is there once. One that exists keeps how it repeats, unless
+    /// `was` says what this takes the place of.
     pub repeat: Option<Repeat>,
+    /// How the event repeated when the user chose another way (`Provider::repeats`).
+    pub was: Option<Repeats>,
     pub reminder: Option<u32>,
     /// One of `colors::COLORS`, or `None` for its calendar's.
     pub color: Option<u32>,
@@ -267,6 +272,7 @@ impl Draft {
             notes: event.notes.clone(),
             guests: event.guests.clone(),
             repeat: None,
+            was: None,
             reminder: event.reminder,
             color: event.color,
             video: false,
@@ -483,8 +489,13 @@ pub trait Provider: Send + Sync {
     /// by then. Its guests are told. `Changed` when the same was changed elsewhere meanwhile,
     /// or when someone else is invited since. Of several times, `series::choices` says which
     /// can be asked for: `series::Refused` and `series::Loses` when nothing was changed for a
-    /// reason of the series' own, and `series::HalfDone` when only half of it could be.
+    /// reason of the series' own, and `series::HalfDone` when only half of it could be. With
+    /// `draft.was`, how it repeats changes too: an event that is there once becomes a series,
+    /// and one of a series that repeats no more is its last time, those before it staying.
     fn update(&self, event: &Event, draft: &Draft, times: Times) -> Result<Event>;
+
+    /// How `event` repeats, to show it and to change it (`Draft::was`).
+    fn repeats(&self, event: &Event) -> Result<Repeats>;
 
     /// The times of `event`'s series that were changed or cancelled one by one, as the series
     /// has them. `None` where the provider does not say.

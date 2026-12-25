@@ -16,8 +16,9 @@ use chrono::{
 use chrono_tz::Tz;
 use serde_json::Value;
 
+use super::repeat::Ends;
 use super::{Changed, Changes, Draft, Event, Gone, NotAllowed, Service, Times, Unsure, When};
-use super::{colors, same_address, zones};
+use super::{anew, colors, same_address, zones};
 use crate::mail::{Offline, RateLimited, SignedOut};
 
 /// Why a series is not changed as a whole: another way has to be taken.
@@ -100,11 +101,10 @@ pub fn choices(service: Service, event: &Event, draft: Option<&Draft>) -> &'stat
     if !event.mine {
         return ONE;
     }
-    let is_teams = event.join.as_ref().is_some_and(|link| {
-        let host = url::Url::parse(link).ok();
-        let host = host.as_ref().and_then(|url| url.host_str()).unwrap_or("");
-        ["teams.microsoft.com", "teams.live.com"].contains(&host)
-    });
+    if draft.was.is_some() {
+        return choices_anew(service, event, draft);
+    }
+    let is_teams = is_on_teams(event);
     let is_other_day = event.start.moment().date_naive() != draft.start.moment().date_naive();
     let is_all_but = |reminder, color| {
         Draft {
@@ -135,10 +135,44 @@ pub fn choices(service: Service, event: &Event, draft: Option<&Draft>) -> &'stat
     if can_follow { EVERY } else { NOT_FOLLOWING }
 }
 
+/// The same when how it repeats changes: never one time of it alone, which has no rule. One
+/// that repeats no more is the last of its series, whose times before it stay.
+fn choices_anew(service: Service, event: &Event, draft: &Draft) -> &'static [Times] {
+    const BOTH: &[Times] = &[Times::Following, Times::All];
+    const FOLLOWING: &[Times] = &[Times::Following];
+    const ALL: &[Times] = &[Times::All];
+    let Some(repeat) = &draft.repeat else {
+        return FOLLOWING;
+    };
+    // Zoho parts a series on one of its days: it does not say what a first day after it does.
+    let is_on_its_day = || {
+        let day = event.original.unwrap_or(event.start).moment().date_naive();
+        anew::planned(event, draft, Times::Following, service)
+            .is_some_and(|(repeat, from)| repeat.days(from, service).next() == Some(day))
+    };
+    match anew::is_only_its_end(event, draft) {
+        // Ten times in all, or ten more: any other end is the same one for both.
+        true if matches!(repeat.ends, Ends::After(_)) => BOTH,
+        true => ALL,
+        false if event.original.is_none() => ALL,
+        false if service == Service::Microsoft && is_on_teams(event) => ALL,
+        false if service == Service::Zoho && !is_on_its_day() => ALL,
+        false => BOTH,
+    }
+}
+
+fn is_on_teams(event: &Event) -> bool {
+    event.join.as_ref().is_some_and(|link| {
+        let host = url::Url::parse(link).ok();
+        let host = host.as_ref().and_then(|url| url.host_str()).unwrap_or("");
+        ["teams.microsoft.com", "teams.live.com"].contains(&host)
+    })
+}
+
 /// How many of the times changed `alone` go back to what the series has when `draft` is given
 /// to `times` of `event`: `None` when nobody knows. `Some(0)` when nothing is lost.
 pub fn lost(alone: Option<&[When]>, event: &Event, draft: &Draft, times: Times) -> Option<usize> {
-    let is_moved = (event.start, event.end) != (draft.start, draft.end);
+    let is_moved = (event.start, event.end) != (draft.start, draft.end) || draft.was.is_some();
     match times {
         Times::This => Some(0),
         // Each keeps what is its own while the series stays at its hours.
@@ -225,6 +259,13 @@ impl Shift {
                 When::At(there.ok_or(Refused::Rule)?.to_utc())
             }
         })
+    }
+
+    /// A start and end on `day`, at the hour the time at `start` gets.
+    pub fn on_day(&self, start: When, day: NaiveDate) -> Result<(When, When)> {
+        let hour = (clock(start, self.zone) + self.by).time();
+        let by = day.and_time(hour) - clock(start, self.zone);
+        Shift { by, ..*self }.times(start)
     }
 
     /// A start and end of it, moved.
@@ -333,7 +374,7 @@ impl On {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Rule(Vec<(String, String)>);
 
-const DAYS: [(&str, Weekday); 7] = [
+pub(super) const DAYS: [(&str, Weekday); 7] = [
     ("MO", Weekday::Mon),
     ("TU", Weekday::Tue),
     ("WE", Weekday::Wed),
@@ -363,7 +404,11 @@ impl Rule {
         }
     }
 
-    fn get(&self, name: &str) -> Option<&str> {
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(name, _)| name.as_str())
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
         let part = self.0.iter().find(|(known, _)| known == name);
         part.map(|(_, value)| value.as_str())
     }
@@ -517,7 +562,7 @@ impl std::fmt::Display for Rule {
     }
 }
 
-fn read_until(text: &str) -> Option<When> {
+pub(super) fn read_until(text: &str) -> Option<When> {
     match text.strip_suffix('Z') {
         Some(at) => NaiveDateTime::parse_from_str(at, "%Y%m%dT%H%M%S")
             .ok()

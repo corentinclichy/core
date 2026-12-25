@@ -1050,3 +1050,7 @@ fn a_change_to_one_time_is_one_to_the_whole_but_for_what_is_its_own() {
     );
     assert_eq!(wanted.guests, [zoe]);
 }
+
+/// Another way to repeat, at each provider.
+#[path = "repeats_tests.rs"]
+mod repeats;

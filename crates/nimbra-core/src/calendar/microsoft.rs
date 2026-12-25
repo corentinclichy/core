@@ -9,14 +9,15 @@ use serde_json::{Value, json};
 
 use super::api::{Api, MAX_PAGES, is_no, segment, text};
 use super::busy::{Seen, Span, by_groups};
-use super::repeat::{Ends, On, Repeat, from_its_first, week_of, weekday};
+use super::repeat::{Ends, LAST_WEEK, On, Repeat, from_its_first, week_of, weekday};
 use super::search::{Asked, Found, MOST_SERIES};
 use super::{
     Answer, Calendar, Changes, Draft, Event, Gone, Guest, MOST_GUESTS, MOST_NOTES, NotAllowed,
     Provider, Reminds, Service, Times, Unsure, When, series, stretch, twice, zones,
 };
+use super::{Repeats, anew, knows_who_hears, line, link, manage, one_line, same_address, short};
 use super::{around_first, color, colors, deleted, first, join_in, known_zone, knows_who_loses};
-use super::{line, link, manage, one_line, same_address, short};
+use anew::Anew;
 use series::{On as Every, Refused, Shift};
 
 /// Times in UTC and notes as text, whatever the mailbox is set to.
@@ -250,6 +251,12 @@ impl Whole {
         Ok(())
     }
 
+    fn is_over_before(&self, day: NaiveDate) -> bool {
+        let last = self.range()["endDate"].as_str().map(str::parse);
+        self.range()["type"] == "endDate"
+            && last.is_some_and(|last: Result<NaiveDate, _>| last.is_ok_and(|last| last < day))
+    }
+
     /// It stops before `day`.
     fn ended_before(&self, day: NaiveDate) -> Result<Value> {
         let mut range = self.kept_range()?;
@@ -306,6 +313,76 @@ impl Whole {
         Ok((only(pattern, &kept, None, &[])?, on))
     }
 
+    /// How it repeats, as far as that can be said here.
+    fn repeats(&self) -> Repeats {
+        let first = self.event.start;
+        let written = self.item["recurrence"].to_string();
+        let read = self
+            .repeat()
+            .filter(|_| anew::is_same_day_here(first, self.zone));
+        let series = anew::Series::new(read, first, written, Service::Microsoft);
+        Repeats::Series(series)
+    }
+
+    fn repeat(&self) -> Option<Repeat> {
+        let (pattern, days) = self.pattern().ok()?;
+        let range = self.kept_range().ok()?;
+        let first = self.day(self.event.start);
+        let every = u32::try_from(pattern["interval"].as_u64()?).ok()?;
+        let place = || match pattern["index"].as_str()? {
+            "first" => Some(1),
+            "second" => Some(2),
+            "third" => Some(3),
+            "fourth" => Some(4),
+            "last" => Some(LAST_WEEK),
+            _ => None,
+        };
+        // Of several, only the first that comes counts: that is not each of them.
+        let one = || {
+            let days = pattern["daysOfWeek"].as_array()?;
+            let [day] = days.as_slice() else {
+                return None;
+            };
+            Some(weekday_named(day)?.num_days_from_monday() as u8)
+        };
+        let on = match (pattern["type"].as_str()?, days) {
+            (_, Every::Days) => On::Days,
+            (_, Every::Weeks(days)) => {
+                let days = days.iter().map(|day| day.num_days_from_monday() as u8);
+                On::Weeks(days.collect())
+            }
+            (_, Every::Months(day)) => On::MonthDates([u8::try_from(day).ok()?].into()),
+            (_, Every::Years(month, day)) => {
+                let is_its = (month, day) == (first.month(), first.day());
+                is_its.then_some(On::YearDate)?
+            }
+            ("relativeMonthly", _) => On::MonthDays {
+                weeks: [place()?].into(),
+                days: [one()?].into(),
+            },
+            ("relativeYearly", _) => {
+                let its = (week_of(first), weekday(first), u64::from(first.month()));
+                let is_its = (place()?, one()?, pattern["month"].as_u64()?) == its;
+                is_its.then_some(On::YearDay)?
+            }
+            _ => return None,
+        };
+        let ends = match range["type"].as_str()? {
+            "endDate" => Ends::On(range["endDate"].as_str()?.parse().ok()?),
+            "numbered" => Ends::After(u32::try_from(range["numberOfOccurrences"].as_u64()?).ok()?),
+            _ => Ends::Never,
+        };
+        let week_start = weekday_named(&pattern["firstDayOfWeek"]).unwrap_or(Weekday::Sun);
+        anew::read(every, on, ends, week_start)
+    }
+
+    /// `repeat` for it, from its time on `day`.
+    fn recurrence(&self, repeat: &Repeat, day: NaiveDate) -> Result<Value> {
+        let mut recurrence = pattern(repeat, day, day)?;
+        recurrence["range"]["recurrenceTimeZone"] = json!(self.zone_name);
+        Ok(recurrence)
+    }
+
     /// Its pattern `days` later, for one that has a time on `from`.
     fn pattern_later(&self, from: NaiveDate, days: i64) -> Result<Value> {
         let (mut pattern, on) = self.pattern()?;
@@ -347,6 +424,35 @@ fn only(from: &Value, needed: &[&str], one_more: Option<&str>, can: &[&str]) -> 
 fn weekday_named(name: &Value) -> Option<Weekday> {
     let at = WEEK.iter().position(|day| name == day)?;
     Weekday::try_from(at as u8).ok()
+}
+
+/// What comes in place of a series from its time at `cut` on: another one, or one event.
+struct New<'a> {
+    cut: When,
+    wanted: &'a Draft,
+    times: (When, When),
+    recurrence: Option<Value>,
+}
+
+/// Neither its files nor its video call can be given to another event.
+fn can_be_copied(whole: &Whole) -> Result<()> {
+    match whole.item["isOnlineMeeting"] == true || whole.item["hasAttachments"] == true {
+        true => Err(Refused::Extras.into()),
+        false => Ok(()),
+    }
+}
+
+/// Whether `now` repeats as it was asked to, whatever else Graph says beside it.
+fn has_recurrence(now: &Value, asked: Option<&Value>) -> bool {
+    let now = &now["recurrence"];
+    let Some(asked) = asked else {
+        return now.is_null();
+    };
+    ["pattern", "range"].iter().all(|part| {
+        let fields = asked[*part].as_object().into_iter().flatten();
+        let mut fields = fields.filter(|(name, _)| *name != "recurrenceTimeZone");
+        fields.all(|(name, value)| now[*part][name.as_str()] == *value)
+    })
 }
 
 /// What a new series has as the one it comes from. The rest Graph makes by itself.
@@ -413,16 +519,25 @@ impl Microsoft {
         body: &Value,
         is_done: impl Fn(&Value) -> bool,
     ) -> Result<()> {
+        self.change_as_read(&whole.id, &whole.item, body, is_done)
+    }
+
+    fn change_as_read(
+        &self,
+        id: &str,
+        was: &Value,
+        body: &Value,
+        is_done: impl Fn(&Value) -> bool,
+    ) -> Result<()> {
         series::surely(
-            &whole.item,
+            was,
             |item| item["@odata.etag"].clone(),
-            || self.read_whole(&whole.id),
+            || self.read_whole(id),
             is_done,
             || {
                 let mut headers = READ.to_vec();
-                headers.extend(version(&whole.item));
-                self.0
-                    .ask("PATCH", &path(&whole.id), &[], &headers, Some(body))
+                headers.extend(version(was));
+                self.0.ask("PATCH", &path(id), &[], &headers, Some(body))
             },
         )
     }
@@ -479,7 +594,8 @@ impl Microsoft {
                 now.is_ok_and(|now| series::has_all(&whole.event, &wanted, &now))
             })?;
         } else {
-            self.split(event, &whole, original, &wanted, shift.as_ref())?;
+            let new = self.following(&whole, original, &wanted, shift.as_ref())?;
+            self.split(event, &whole, new)?;
         }
         Ok(Event {
             title: draft.title.clone(),
@@ -493,20 +609,15 @@ impl Microsoft {
         })
     }
 
-    /// Makes a new series of `whole` from its time at `cut` on, as `wanted`, and ends it
-    /// before that.
-    fn split(
+    /// The series that goes on as `whole` does from its time at `cut` on.
+    fn following<'a>(
         &self,
-        event: &Event,
         whole: &Whole,
         cut: When,
-        wanted: &Draft,
+        wanted: &'a Draft,
         shift: Option<&Shift>,
-    ) -> Result<()> {
-        // Neither its files nor its video call can be given to another event.
-        if whole.item["isOnlineMeeting"] == true || whole.item["hasAttachments"] == true {
-            return Err(Refused::Extras.into());
-        }
+    ) -> Result<New<'a>> {
+        can_be_copied(whole)?;
         let cut_day = whole.day(cut);
         let old = (whole.event.start, whole.event.end);
         let unmoved = Shift::between(old, old, whole.zone)?;
@@ -528,7 +639,24 @@ impl Microsoft {
             range["numberOfOccurrences"] = json!(left.ok_or(Refused::Rule)?);
         }
         let pattern = whole.pattern_later(cut_day, shift.days)?;
-        let ended = whole.ended_before(cut_day)?;
+        Ok(New {
+            cut,
+            wanted,
+            times: to,
+            recurrence: Some(json!({"pattern": pattern, "range": range})),
+        })
+    }
+
+    /// Makes what comes in place of `whole` from one of its times on, and ends it before that.
+    fn split(&self, event: &Event, whole: &Whole, new: New) -> Result<()> {
+        can_be_copied(whole)?;
+        let New {
+            cut,
+            wanted,
+            times: to,
+            recurrence,
+        } = new;
+        let ended = whole.ended_before(whole.day(cut))?;
         // As it is written, not as text: what is not changed stays as it is.
         let fields = COPIED.join(",");
         let as_written = self
@@ -561,7 +689,10 @@ impl Microsoft {
             .map(|guest| json!({"emailAddress": guest["emailAddress"], "type": guest["type"]}));
         body["attendees"] = everyone.collect();
         whole.times(&mut body, to)?;
-        body["recurrence"] = json!({"pattern": pattern, "range": range});
+        let is_series = recurrence.is_some();
+        if let Some(recurrence) = recurrence {
+            body["recurrence"] = recurrence;
+        }
         body["transactionId"] = json!(Draft::new_key());
         let made = twice(|| {
             self.0.ask(
@@ -574,9 +705,9 @@ impl Microsoft {
         });
         let made = match made {
             // Whether it was made is looked at: by its first time, in a series of its own.
-            Err(error) if error.is::<Unsure>() || error.is::<super::Changed>() => {
-                self.new_series(event, wanted, to).ok_or(Unsure.into())
-            }
+            Err(error) if error.is::<Unsure>() || error.is::<super::Changed>() => self
+                .new_event(event, wanted, to, is_series)
+                .ok_or(Unsure.into()),
             Err(error) => Err(error),
             Ok(made) => made["id"]
                 .as_str()
@@ -592,20 +723,174 @@ impl Microsoft {
         .map(drop)
     }
 
-    /// The series, other than `event`'s, that has its first time at these `times`.
-    fn new_series(&self, event: &Event, wanted: &Draft, times: (When, When)) -> Option<String> {
+    /// The series other than `event`'s, or the event that is there once, first at these
+    /// `times`.
+    fn new_event(
+        &self,
+        event: &Event,
+        wanted: &Draft,
+        times: (When, When),
+        is_series: bool,
+    ) -> Option<String> {
         let (from, to) = around_first(times.0);
         let events = self.events(&event.calendar, from, to).ok()?;
         let mut new = events.into_iter().filter(|found| {
             found.mine
                 && found.series != event.series
-                && found.original == Some(times.0)
+                && found.series.is_some() == is_series
+                && (!is_series || found.original == Some(times.0))
                 && (found.start, found.end) == times
                 && found.title == one_line(&wanted.title)
         });
         // Two would be one too many to know which.
-        let first = new.next()?.series;
-        new.next().is_none().then_some(first).flatten()
+        let first = new.next()?;
+        let id = first.series.unwrap_or(first.id);
+        new.next().is_none().then_some(id)
+    }
+
+    /// Changes how `event` repeats, with all else that `draft` changes.
+    fn update_repeat(&self, event: &Event, draft: &Draft, times: Times) -> Result<Event> {
+        if event.series.is_none() {
+            return self.repeat_from_now(event, draft);
+        }
+        let now = self.ask_for(Times::This.id_of(event)?)?;
+        let known = self.there(&event.calendar, &now)?;
+        if !series::choices(Service::Microsoft, event, Some(draft)).contains(&times) {
+            return Err(NotAllowed.into());
+        }
+        let whole = self.whole(event)?;
+        series::same_guests(&known, &whole.event)?;
+        let plan = anew::plan(
+            (event, draft, times),
+            (&known, &whole.event),
+            &whole.repeats(),
+            whole.zone,
+            Service::Microsoft,
+        )?;
+        if plan.anew == Anew::Done {
+            return Ok(known);
+        }
+        let alone = self.changed_alone(event)?;
+        let is_all = event.original == Some(whole.event.start);
+        let meant = if is_all { Times::All } else { times };
+        series::agrees(series::lost(alone.as_deref(), event, draft, meant), draft)?;
+        let mut wanted = series::for_whole(event, draft, &whole.event);
+        let written = |series: Option<String>, (start, end): (When, When)| Event {
+            title: draft.title.clone(),
+            start,
+            end,
+            place: draft.place.clone(),
+            notes: draft.notes.clone(),
+            guests: draft.guests.clone(),
+            reminder: draft.reminder,
+            original: known.original.filter(|_| series.is_some()),
+            series,
+            ..known.clone()
+        };
+        let day = whole.day(plan.times.0);
+        let recurrence_of = |repeat: &Repeat| whole.recurrence(repeat, day);
+        match &plan.anew {
+            Anew::Done => Ok(known),
+            Anew::EndsBefore(cut) => {
+                let after = match cut {
+                    When::At(_) => whole.day(*cut) + Days::new(1),
+                    When::Day(day) => *day,
+                };
+                if !whole.is_over_before(after) {
+                    self.end_with(&whole, &whole.ended_before(after)?)?;
+                }
+                Ok(known)
+            }
+            Anew::Whole(repeat) => {
+                (wanted.start, wanted.end) = plan.times;
+                let changes = Changes::between(&whole.event, &wanted, &whole.event)?;
+                // The notes of an online meeting hold what makes it one.
+                if changes.notes.is_some() && whole.item["isOnlineMeeting"] == true {
+                    return Err(NotAllowed.into());
+                }
+                let mut body = changed(&changes, &whole.item);
+                if changes.times.is_some() {
+                    whole.times(&mut body, plan.times)?;
+                }
+                let recurrence = repeat.as_ref().map(recurrence_of).transpose()?;
+                body["recurrence"] = json!(recurrence);
+                self.change_whole(&whole, &body, |now| {
+                    let known = self.there(&event.calendar, now);
+                    has_recurrence(now, recurrence.as_ref())
+                        && known.is_ok_and(|now| series::has_all(&whole.event, &wanted, &now))
+                })?;
+                if repeat.is_none() {
+                    return Ok(Event {
+                        id: whole.id.clone(),
+                        ..written(None, plan.times)
+                    });
+                }
+                let shown = if is_all {
+                    plan.times
+                } else {
+                    (draft.start, draft.end)
+                };
+                Ok(written(event.series.clone(), shown))
+            }
+            Anew::New(repeat) => {
+                let new = New {
+                    cut: event.original.ok_or(Refused::Rule)?,
+                    wanted: &wanted,
+                    times: plan.times,
+                    recurrence: repeat.as_ref().map(recurrence_of).transpose()?,
+                };
+                self.split(event, &whole, new)?;
+                let series = event.series.clone().filter(|_| repeat.is_some());
+                Ok(written(series, plan.times))
+            }
+        }
+    }
+
+    /// An event that is there once repeats from now on: the same one, for its guests too.
+    fn repeat_from_now(&self, event: &Event, draft: &Draft) -> Result<Event> {
+        let draft = &from_its_first(draft, Service::Microsoft)?;
+        let repeat = draft.repeat.as_ref().ok_or(NotAllowed)?;
+        // Its days are chosen here: it stays at its hour here all year.
+        let (start, end, day) = repeating_times(draft);
+        let recurrence = pattern(repeat, draft.start.moment().date_naive(), day)?;
+        let id = Times::This.id_of(event)?.to_string();
+        let now = self.read_whole(&id)?;
+        let known = self.there(&event.calendar, &now)?;
+        let is_done = |now: &Value| {
+            let known = self.there(&event.calendar, now);
+            has_recurrence(now, Some(&recurrence))
+                && known.is_ok_and(|known| series::has_all(event, draft, &known))
+        };
+        if !is_done(&now) {
+            let is_single = now["recurrence"].is_null() && known.series.is_none();
+            if !is_single || draft.was != Some(Repeats::Once) {
+                return Err(super::Changed.into());
+            }
+            names_guests(&now)?;
+            knows_who_hears(event, &draft.guests, &known.guests)?;
+            let changes = Changes::between(event, draft, &known)?;
+            if changes.notes.is_some() && now["isOnlineMeeting"] == true {
+                return Err(NotAllowed.into());
+            }
+            let mut body = changed(&changes, &now);
+            body["isAllDay"] = json!(draft.start.is_day());
+            body["start"] = start;
+            body["end"] = end;
+            body["recurrence"] = recurrence.clone();
+            self.change_as_read(&id, &now, &body, is_done)?;
+        }
+        let first = self.first_of(&event.calendar, &id, draft.start);
+        Ok(first.unwrap_or_else(|| Event {
+            title: draft.title.clone(),
+            start: draft.start,
+            end: draft.end,
+            place: draft.place.clone(),
+            notes: draft.notes.clone(),
+            guests: draft.guests.clone(),
+            reminder: draft.reminder,
+            series: Some(id),
+            ..known
+        }))
     }
 
     fn end_with(&self, whole: &Whole, ended: &Value) -> Result<()> {
@@ -633,10 +918,7 @@ impl Microsoft {
         }
         knows_who_loses(event, &whole.event.guests, Times::Following)?;
         let day = whole.day(cut);
-        let last = whole.range()["endDate"].as_str().map(str::parse);
-        let is_over = whole.range()["type"] == "endDate"
-            && last.is_some_and(|last: Result<NaiveDate, _>| last.is_ok_and(|last| last < day));
-        if !is_over {
+        if !whole.is_over_before(day) {
             self.end_with(&whole, &whole.ended_before(day)?)?;
         }
         Ok(true)
@@ -723,16 +1005,22 @@ fn path(id: &str) -> String {
     format!("/events/{}", segment(id))
 }
 
-/// A new event, as Graph takes it.
-fn made(draft: &Draft) -> Result<Value> {
+/// The start and end of `draft` for Graph, and the day it starts on in the zone they are said
+/// in: that is where its pattern counts from.
+fn repeating_times(draft: &Draft) -> (Value, Value, NaiveDate) {
     let zone = here();
     // Only what repeats has to stay at its hour when the clocks change.
     let zone_of_hours = zone.filter(|_| draft.repeat.is_some());
     let start = time(draft.start, zone, zone_of_hours);
-    // The day it starts on in the zone it is said in: that is where the pattern counts from.
     let day = start["dateTime"].as_str().and_then(|at| at.get(..10));
     let day = day.and_then(|day| day.parse::<NaiveDate>().ok());
     let day = day.unwrap_or_else(|| draft.start.moment().date_naive());
+    (start, time(draft.end, zone, zone_of_hours), day)
+}
+
+/// A new event, as Graph takes it.
+fn made(draft: &Draft) -> Result<Value> {
+    let (start, end, day) = repeating_times(draft);
     let mut body = json!({
         // Graph makes one event for one `transactionId`, however often it is asked.
         "transactionId": draft.key,
@@ -741,7 +1029,7 @@ fn made(draft: &Draft) -> Result<Value> {
         "body": {"contentType": "text", "content": draft.notes},
         "isAllDay": draft.start.is_day(),
         "start": start,
-        "end": time(draft.end, zone, zone_of_hours),
+        "end": end,
         "attendees": draft.guests.iter().map(guest).collect::<Vec<_>>(),
     });
     remind(&mut body, draft.reminder);
@@ -1008,11 +1296,30 @@ impl Provider for Microsoft {
         Ok(first.unwrap_or(event))
     }
 
+    fn repeats(&self, event: &Event) -> Result<Repeats> {
+        if event.series.is_none() {
+            return Ok(Repeats::Once);
+        }
+        match self.whole(event) {
+            Ok(whole) => Ok(whole.repeats()),
+            // Its zone or its first day is not understood: it is kept as it is.
+            Err(error) if error.is::<Refused>() => {
+                let first = event.original.unwrap_or(event.start);
+                let kept = anew::Series::new(None, first, String::new(), Service::Microsoft);
+                Ok(Repeats::Series(kept))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn update(&self, event: &Event, draft: &Draft, times: Times) -> Result<Event> {
         if event.color.is_some() || draft.color.is_some() {
             return colors::updated(event, draft, |event, draft| {
                 self.update(event, draft, times)
             });
+        }
+        if draft.was.is_some() {
+            return self.update_repeat(event, draft, times);
         }
         if times != Times::This && event.series.is_some() {
             return self.update_series(event, draft, times);

@@ -26,13 +26,15 @@ use super::repeat::from_its_first;
 use super::search::{Asked, Found, Scanned};
 use super::{
     Answer, Calendar, Changed, Changes, Draft, Event, Gone, Guest, MOST_GUESTS, MOST_NOTES,
-    NotAllowed, Provider, Reminds, Service, Times, Unsure, When, series, stretch, twice, zone,
+    NotAllowed, Provider, Reminds, Repeat, Repeats, Service, Times, Unsure, When, series, stretch,
+    twice, zone,
 };
 use super::{
-    color, colors, deleted, join_in, knows_who_hears, knows_who_loses, line, link, manage,
+    anew, color, colors, deleted, join_in, knows_who_hears, knows_who_loses, line, link, manage,
     one_line, same_address, short,
 };
 use crate::mail::RateLimited;
+use anew::Anew;
 use series::{Refused, Rule};
 
 /// The longest stretch of events Zoho gives at once.
@@ -469,6 +471,19 @@ fn asked_by(
     if changes.uninvited.is_empty() {
         return Ok("PATCH");
     }
+    let rule = (times == Times::All).then_some("rrule");
+    put_whole(data, now, known, times, rule)
+}
+
+/// Says in `data` all that the event is `now` and `data` does not say, `rule` with it when it
+/// goes on repeating so: it takes the place of the event.
+fn put_whole(
+    data: &mut Value,
+    now: &Value,
+    known: &Event,
+    times: Times,
+    rule: Option<&str>,
+) -> Result<&'static str> {
     let is_blank = super::moving::is_blank;
     let more = [
         "conference_data",
@@ -489,7 +504,7 @@ fn asked_by(
     let is_written = !data["description"].is_null();
     let kept = ["title", "location", "color", "isprivate", "url"];
     let kept = kept.into_iter().chain((!is_written).then_some(notes));
-    for name in kept.chain((times == Times::All).then_some("rrule")) {
+    for name in kept.chain(rule) {
         if data[name].is_null() && !now[name].is_null() {
             data[name] = now[name].clone();
         }
@@ -599,6 +614,236 @@ impl Zoho {
             guests: draft.guests.clone(),
             reminder: draft.reminder,
             ..known
+        })
+    }
+}
+
+/// How the series `item`, first at `first`, repeats.
+fn repeats_of(item: &Value, first: When) -> Repeats {
+    let written = text(&item["rrule"]);
+    let read = || {
+        let zone = zone_of(item, first).ok()?;
+        let read = anew::read_rule(&Rule::parse(&written).ok()?, first, zone)?;
+        // Said back, it would lose the day weeks start on where that counts.
+        let said = Repeat {
+            week_start: chrono::Weekday::Mon,
+            ..read.clone()
+        };
+        read.is_like(&said).then_some(said)
+    };
+    Repeats::Series(anew::Series::new(read(), first, written, Service::Zoho))
+}
+
+/// The time zone a series stays at its hours in. Whole days have none to be in.
+fn zone_of(item: &Value, first: When) -> Result<chrono_tz::Tz> {
+    match first.is_day() {
+        true => Ok(chrono_tz::UTC),
+        false => series::zone(&text(&item["dateandtime"]["timezone"])),
+    }
+}
+
+fn has_rule(item: &Value, rule: &Rule) -> bool {
+    Rule::parse(&text(&item["rrule"])).is_ok_and(|now| now.is_like(rule))
+}
+
+impl Zoho {
+    /// Changes how `event` repeats, with all else that `draft` changes.
+    fn update_repeat(&self, event: &Event, draft: &Draft, times: Times) -> Result<Event> {
+        let (known, now) = self.now(event, Some(draft.start))?;
+        if !series::choices(Service::Zoho, event, Some(draft)).contains(&times) {
+            return Err(NotAllowed.into());
+        }
+        let item = self.series(event)?;
+        let unreadable = || anyhow!("Zoho's answer was not readable");
+        let whole = self.read(&event.calendar, &item).ok_or_else(unreadable)?;
+        series::same_guests(&known, &whole)?;
+        let plan = anew::plan(
+            (event, draft, times),
+            (&known, &whole),
+            &repeats_of(&item, whole.start),
+            zone_of(&item, whole.start)?,
+            Service::Zoho,
+        )?;
+        if plan.anew == Anew::Done {
+            return Ok(known);
+        }
+        let is_all = event.original == Some(whole.start);
+        let meant = if is_all { Times::All } else { times };
+        series::agrees(series::lost(None, event, draft, meant), draft)?;
+        let was = Rule::parse(&text(&item["rrule"]))?;
+        let changes = Changes::between(event, draft, &known)?;
+        let (everyone, others) = self.everyone(event, &whole, draft, &changes, &item)?;
+        let is_heard = i32::from(!others.is_empty() || !changes.invited.is_empty());
+        let there = item["dateandtime"]["timezone"].as_str();
+        let there = there.map_or_else(zone, String::from);
+        let rule_of = |repeat: &Repeat, start| Rule::parse(&repeat.rule(start, Service::Zoho));
+        let path = Self::path(&event.calendar, &event.uid);
+        let etag = json!(number(&item["etag"]).ok_or(Changed)?);
+        let written = |series: Option<String>, (start, end): (When, When)| Event {
+            title: draft.title.clone(),
+            start,
+            end,
+            place: draft.place.clone(),
+            notes: draft.notes.clone(),
+            guests: draft.guests.clone(),
+            reminder: draft.reminder,
+            original: known.original.filter(|_| series.is_some()),
+            series,
+            ..known.clone()
+        };
+        // Changes all of it, and asks again only when that was surely not done.
+        let change_whole = |method: &str, data: &Value, rule: Option<&Rule>, wanted: &Draft| {
+            series::surely(
+                &item,
+                |item| json!(number(&item["etag"])),
+                || match rule {
+                    Some(_) => self.series(event),
+                    None => self.alone(event, None),
+                },
+                |now| {
+                    let read = self.read(&event.calendar, now);
+                    let is_so = match rule {
+                        Some(rule) => has_rule(now, rule),
+                        None => read.as_ref().is_some_and(|read| read.series.is_none()),
+                    };
+                    is_so && read.is_some_and(|read| series::has_all(&whole, wanted, &read))
+                },
+                || self.change(method, &path, data),
+            )
+        };
+        let mut wanted = series::for_whole(event, draft, &whole);
+        match &plan.anew {
+            Anew::Done => Ok(known),
+            Anew::EndsBefore(cut) => {
+                if was.is_over_before(*cut) {
+                    return Ok(known);
+                }
+                let ended = was.ended_before(*cut);
+                let mut data = Self::named(event, Times::All)?;
+                let same = Draft::of(&whole);
+                let nothing = Changes::between(&whole, &same, &whole)?;
+                write(&mut data, &nothing, &item, &everyone);
+                placed(&mut data, &whole, &item);
+                data["rrule"] = json!(ended.to_string());
+                data["notify_attendee"] = json!(is_heard);
+                data["etag"] = etag;
+                change_whole("PATCH", &data, Some(&ended), &same)?;
+                Ok(known)
+            }
+            Anew::Whole(repeat) => {
+                (wanted.start, wanted.end) = plan.times;
+                let changes = Changes::between(&whole, &wanted, &whole)?;
+                let mut data = Self::named(event, Times::All)?;
+                write(&mut data, &changes, &item, &everyone);
+                placed(&mut data, &whole, &item);
+                let rule = repeat.as_ref().map(|one| rule_of(one, plan.times.0));
+                let rule = rule.transpose()?;
+                let method = match &rule {
+                    Some(rule) => {
+                        data["rrule"] = json!(rule.to_string());
+                        asked_by(&changes, &mut data, &item, &whole, Times::All)?
+                    }
+                    // Put whole without its rule: that is how Zoho has it repeat no more.
+                    None => {
+                        if !changes.change_guests() && !everyone.is_empty() {
+                            data["attendees"] = json!(everyone);
+                        }
+                        data["isrep"] = json!(false);
+                        put_whole(&mut data, &item, &whole, Times::All, None)?
+                    }
+                };
+                data["notify_attendee"] = json!(is_heard);
+                data["etag"] = etag;
+                change_whole(method, &data, rule.as_ref(), &wanted)?;
+                if rule.is_none() {
+                    return Ok(Event {
+                        id: event.uid.clone(),
+                        ..written(None, plan.times)
+                    });
+                }
+                let shown = if is_all {
+                    plan.times
+                } else {
+                    (draft.start, draft.end)
+                };
+                Ok(written(event.series.clone(), shown))
+            }
+            Anew::New(repeat) => {
+                let zone = zone_of(&item, whole.start)?;
+                let day = |when| series::clock(when, zone).date();
+                let original = event.original.ok_or(Refused::Rule)?;
+                let mut data = Self::named(event, Times::Following)?;
+                write(&mut data, &changes, &now, &everyone);
+                data["isallday"] = json!(plan.times.0.is_day());
+                data["dateandtime"] = self::times(plan.times.0, plan.times.1, &there);
+                data["rrule"] = match repeat {
+                    Some(repeat) => {
+                        if day(plan.times.0) != day(original) {
+                            return Err(Refused::Rule.into());
+                        }
+                        json!(rule_of(repeat, plan.times.0)?.to_string())
+                    }
+                    // A part of a series has a rule: this one is there once.
+                    None => json!("FREQ=DAILY;INTERVAL=1;COUNT=1"),
+                };
+                asked_by(&changes, &mut data, &item, &whole, Times::Following)?;
+                data["notify_attendee"] = json!(is_heard);
+                data["etag"] = etag;
+                // Asked for twice, it could be parted twice.
+                self.change("PATCH", &path, &data)?;
+                Ok(written(event.series.clone(), plan.times))
+            }
+        }
+    }
+
+    /// An event that is there once repeats from now on: the same one, for its guests too.
+    fn repeat_from_now(&self, event: &Event, draft: &Draft) -> Result<Event> {
+        let draft = &from_its_first(draft, Service::Zoho)?;
+        let repeat = draft.repeat.as_ref().ok_or(NotAllowed)?;
+        let rule = Rule::parse(&repeat.rule(draft.start, Service::Zoho))?;
+        let alone = self.alone(event, None)?;
+        let is_done = |now: &Value| {
+            let read = self.read(&event.calendar, now);
+            has_rule(now, &rule) && read.is_some_and(|read| series::has_all(event, draft, &read))
+        };
+        if !is_done(&alone) {
+            let (known, now) = self.now(event, None)?;
+            let is_single = super::moving::is_blank(&alone["rrule"]) && known.series.is_none();
+            if !is_single || draft.was != Some(Repeats::Once) {
+                return Err(Changed.into());
+            }
+            let changes = Changes::between(event, draft, &known)?;
+            let (everyone, others) = self.everyone(event, &known, draft, &changes, &alone)?;
+            let mut data = Self::named(event, Times::All)?;
+            write(&mut data, &changes, &now, &everyone);
+            // Its days are chosen here: it stays at its hour here all year.
+            data["isallday"] = json!(draft.start.is_day());
+            data["dateandtime"] = times(draft.start, draft.end, &zone());
+            data["rrule"] = json!(rule.to_string());
+            let method = asked_by(&changes, &mut data, &alone, &known, Times::All)?;
+            let is_heard = !others.is_empty() || !changes.invited.is_empty();
+            data["notify_attendee"] = json!(i32::from(is_heard));
+            data["etag"] = json!(number(&alone["etag"]).ok_or(Changed)?);
+            series::surely(
+                &alone,
+                |item| json!(number(&item["etag"])),
+                || self.alone(event, None),
+                is_done,
+                || self.change(method, &Self::path(&event.calendar, &event.uid), &data),
+            )?;
+        }
+        Ok(Event {
+            id: format!("{}\n{}", event.uid, stamp(draft.start)),
+            title: draft.title.clone(),
+            start: draft.start,
+            end: draft.end,
+            place: draft.place.clone(),
+            notes: draft.notes.clone(),
+            guests: draft.guests.clone(),
+            reminder: draft.reminder,
+            series: Some(event.uid.clone()),
+            original: Some(draft.start),
+            ..event.clone()
         })
     }
 }
@@ -859,11 +1104,27 @@ impl Provider for Zoho {
         }
     }
 
+    fn repeats(&self, event: &Event) -> Result<Repeats> {
+        if event.series.is_none() {
+            return Ok(Repeats::Once);
+        }
+        let item = self.series(event)?;
+        let whole = self.read(&event.calendar, &item);
+        let whole = whole.ok_or_else(|| anyhow!("Zoho's answer was not readable"))?;
+        Ok(repeats_of(&item, whole.start))
+    }
+
     fn update(&self, event: &Event, draft: &Draft, times: Times) -> Result<Event> {
         if event.color.is_some() || draft.color.is_some() {
             return colors::updated(event, draft, |event, draft| {
                 self.update(event, draft, times)
             });
+        }
+        if draft.was.is_some() {
+            return match event.series {
+                Some(_) => self.update_repeat(event, draft, times),
+                None => self.repeat_from_now(event, draft),
+            };
         }
         if times != Times::This && event.series.is_some() {
             return self.update_series(event, draft, times);
