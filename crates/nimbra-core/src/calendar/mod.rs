@@ -18,10 +18,11 @@ mod microsoft;
 pub mod planning;
 pub mod signin;
 mod zoho;
+mod zones;
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use chrono::{DateTime, Days, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -247,39 +248,60 @@ impl<'a> Changes<'a> {
                 (true, false) => Err(Changed.into()),
             }
         }
+        // What was written reads back as the provider keeps it: that is no other change.
+        fn text_changed<'a>(
+            before: &str,
+            draft: &'a str,
+            now: &str,
+            read: impl Fn(&str) -> String,
+        ) -> Result<Option<&'a str>> {
+            match (draft != before && read(draft) != read(now), now == before) {
+                (false, _) => Ok(None),
+                (true, true) => Ok(Some(draft)),
+                (true, false) => Err(Changed.into()),
+            }
+        }
+        let lines = |text: &str| text.replace("\r\n", "\n").trim().to_string();
         let start_and_end = (draft.start, draft.end);
         let known = |guest: &Guest, among: &[Guest]| {
             among
                 .iter()
                 .any(|other| same_address(&other.email, &guest.email))
         };
+        let has = |guest: &Guest, among: &[Guest]| {
+            among.iter().any(|other| {
+                same_address(&other.email, &guest.email) && other.optional == guest.optional
+            })
+        };
         let changes = Changes {
-            title: changed(&before.title, &draft.title, &now.title)?.map(String::as_str),
+            title: text_changed(&before.title, &draft.title, &now.title, one_line)?,
             times: changed(
                 &(before.start, before.end),
                 &start_and_end,
                 &(now.start, now.end),
             )?
             .copied(),
-            place: changed(&before.place, &draft.place, &now.place)?.map(String::as_str),
-            notes: changed(&before.notes, &draft.notes, &now.notes)?.map(String::as_str),
+            place: text_changed(&before.place, &draft.place, &now.place, one_line)?,
+            notes: text_changed(&before.notes, &draft.notes, &now.notes, lines)?,
             reminder: changed(&before.reminder, &draft.reminder, &now.reminder)?.copied(),
+            // Those who are there by now were invited: by the user, whose change was made
+            // and its answer lost, or by someone else. Neither is told again.
             invited: draft
                 .guests
                 .iter()
-                .filter(|guest| {
-                    !before.guests.iter().any(|other| {
-                        same_address(&other.email, &guest.email) && other.optional == guest.optional
-                    })
-                })
+                .filter(|guest| !has(guest, &before.guests) && !has(guest, &now.guests))
                 .collect(),
             uninvited: before
                 .guests
                 .iter()
-                .filter(|guest| !known(guest, &draft.guests))
+                .filter(|guest| !known(guest, &draft.guests) && known(guest, &now.guests))
                 .map(|guest| guest.email.as_str())
                 .collect(),
         };
+        // Only their start was read: written back, it would take the place of the rest.
+        if changes.notes.is_some() && before.notes.chars().count() >= MOST_NOTES {
+            return Err(NotAllowed.into());
+        }
         if changes.concern_guests() {
             knows_who_hears(before, &draft.guests, &now.guests)?;
         }
@@ -350,7 +372,8 @@ fn knows_who_hears(event: &Event, inviting: &[Guest], now: &[Guest]) -> Result<(
 /// The same before deleting. A whole series tells everyone it has, who can be more than one
 /// of its times shows: only one that seemed to have nobody is refused.
 fn knows_who_loses(event: &Event, now: &[Guest], times: Times) -> Result<()> {
-    match times == Times::All && !event.guests.is_empty() {
+    let is_series = times == Times::All && event.series.is_some();
+    match is_series && !event.guests.is_empty() {
         true => Ok(()),
         false => knows_who_hears(event, &[], now),
     }
@@ -368,11 +391,15 @@ pub enum Times {
 }
 
 impl Times {
-    /// The provider's id for what is meant: this time of `event`, or its whole series.
-    fn id_of(self, event: &Event) -> &str {
+    /// The provider's id for what is meant: this time of `event`, or its whole series. An
+    /// error when only the series is known, which is never taken for one time of it.
+    fn id_of(self, event: &Event) -> Result<&str> {
         match (self, &event.series) {
-            (Times::All, Some(series)) => series,
-            _ => &event.id,
+            (Times::All, Some(series)) => Ok(series),
+            (Times::This, Some(series)) if *series == event.id => Err(anyhow!(
+                "The calendar has to be read again before one time of this event can be changed."
+            )),
+            _ => Ok(&event.id),
         }
     }
 }
@@ -386,7 +413,8 @@ pub trait Provider: Send + Sync {
     /// own. Cancelled ones are left out.
     fn events(&self, calendar: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Event>>;
 
-    /// Makes an event. Its guests get their invitation from the provider.
+    /// Makes an event. Its guests get their invitation from the provider. Of a repeating one,
+    /// its first time is returned.
     fn create(&self, calendar: &str, draft: &Draft) -> Result<Event>;
 
     /// Changes in `event` (this time of it) what `draft` has otherwise, in the event as it is
@@ -405,10 +433,16 @@ pub trait Provider: Send + Sync {
     fn answer(&self, event: &Event, answer: Answer, times: Times) -> Result<()>;
 }
 
-/// Asks again when no answer came: only for what is done once however often it is asked.
+/// Asks again when no answer came: only for what is done once however often it is asked. Not
+/// getting through the second time says nothing of the first, which may have been done.
 fn twice<T>(ask: impl Fn() -> Result<T>) -> Result<T> {
     match ask() {
-        Err(error) if error.is::<Unsure>() => ask(),
+        Err(error) if error.is::<Unsure>() => ask().map_err(|again| {
+            match again.is::<crate::mail::Offline>() || again.is::<crate::mail::RateLimited>() {
+                true => Unsure.into(),
+                false => again,
+            }
+        }),
         answered => answered,
     }
 }
@@ -488,7 +522,29 @@ const MOST_GUESTS: usize = 500;
 
 /// Text of one line from an answer: a name, an address, a title.
 fn line(value: &serde_json::Value) -> String {
-    short(api::text(value), MOST_IN_A_LINE)
+    short(one_line(&api::text(value)), MOST_IN_A_LINE)
+}
+
+/// Without what would break the line, or show it in another order than it is written: anyone
+/// who sends an invitation writes these.
+fn one_line(text: &str) -> String {
+    let shown = text.chars().filter(|c| !crate::mail::is_format(*c));
+    let line: String = shown
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    line.trim().to_string()
+}
+
+/// The first of the times a new repeating event has, read around its start.
+fn first(times: Vec<Event>) -> Option<Event> {
+    times.into_iter().min_by_key(|event| event.start.moment())
+}
+
+/// Where that first time is looked for: on a weekday, it can be days after the start.
+fn around_first(start: When) -> (DateTime<Utc>, DateTime<Utc>) {
+    let start = start.moment().to_utc();
+    let day = chrono::Duration::days(1);
+    (start - day, start + day * 8)
 }
 
 /// The start of `text`, up to `most` characters.
@@ -512,7 +568,21 @@ fn stretch(start: When, end: When) -> Option<(When, When)> {
 /// The name of the time zone here ("Europe/Paris"), which a repeating event needs to stay at
 /// its hour when the clocks change.
 pub(crate) fn zone() -> String {
-    iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into())
+    known_zone().unwrap_or_else(|| "UTC".into())
+}
+
+/// The same, `None` when the system does not say it. `TZ` goes first, as it does for the
+/// hours themselves (`chrono::Local`).
+fn known_zone() -> Option<String> {
+    #[cfg(unix)]
+    if let Ok(set) = std::env::var("TZ") {
+        let set = set.trim_start_matches(':');
+        // A file (`:/etc/localtime`) is the system's own. A rule (`CET-1CEST`) has no name.
+        if !set.starts_with('/') {
+            return zones::windows(set).map(|_| set.to_string());
+        }
+    }
+    iana_time_zone::get_timezone().ok()
 }
 
 /// `#rrggbb` as `0xRRGGBB`.
@@ -549,7 +619,7 @@ pub(crate) fn join_in(place: &str, notes: &str) -> Option<String> {
         "meeting.zoho.eu",
     ];
     [place, notes].into_iter().find_map(|text| {
-        text.split(|c: char| c.is_whitespace() || "<>\"'()".contains(c))
+        text.split(|c: char| c.is_whitespace() || "<>\"'()[]".contains(c))
             .filter(|word| word.starts_with("https://"))
             .filter_map(|word| link(word.trim_end_matches(['.', ',', ';'])))
             .find(|link| {
@@ -587,6 +657,15 @@ mod tests {
         ] {
             assert_eq!(join_in(other, ""), None, "{other}");
         }
+    }
+
+    #[test]
+    fn a_line_from_a_stranger_stays_one_line_in_its_order() {
+        let said = serde_json::json!(" Pay\nroll \u{202e}gpj.exe\u{202c} \u{200b}now ");
+        assert_eq!(line(&said), "Pay roll gpj.exe now");
+        // The joiners some scripts and emoji are spelled with stay.
+        let family = "\u{1f468}\u{200d}\u{1f469}";
+        assert_eq!(line(&serde_json::json!(family)), family);
     }
 
     #[test]

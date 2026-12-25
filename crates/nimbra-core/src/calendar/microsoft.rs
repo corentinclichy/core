@@ -2,15 +2,16 @@
 
 use anyhow::{Result, anyhow};
 use chrono::{
-    DateTime, Datelike as _, Local, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone as _, Utc,
+    DateTime, Datelike as _, Days, Local, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone as _,
+    Utc, Weekday,
 };
 use serde_json::{Value, json};
 
 use super::api::{Api, MAX_PAGES, segment, text};
 use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Repeat, Times, When};
-use super::{Gone, MOST_GUESTS, MOST_IN_A_LINE, MOST_NOTES, NotAllowed, Unsure};
-use super::{color, deleted, join_in, knows_who_loses, line, link, same_address, short};
-use super::{stretch, twice, zone};
+use super::{Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Unsure};
+use super::{around_first, color, deleted, first, join_in, known_zone, knows_who_loses};
+use super::{line, link, one_line, same_address, short, stretch, twice, zones};
 
 /// Times in UTC and notes as text, whatever the mailbox is set to.
 const READ: [(&str, &str); 2] = [
@@ -20,7 +21,7 @@ const READ: [(&str, &str); 2] = [
     ),
     ("Accept", "application/json"),
 ];
-const FIELDS: &str = "id,iCalUId,seriesMasterId,originalStart,subject,start,end,isAllDay,isCancelled,\
+const FIELDS: &str = "id,type,iCalUId,seriesMasterId,originalStart,subject,start,end,isAllDay,isCancelled,\
                       isOrganizer,organizer,attendees,location,body,isOnlineMeeting,\
                       onlineMeeting,onlineMeetingUrl,webLink,showAs,sensitivity,responseStatus,\
                       reminderMinutesBeforeStart,isReminderOn";
@@ -35,6 +36,8 @@ impl Microsoft {
         let day = item["isAllDay"] == true;
         let (start, end) = stretch(when(&item["start"], day)?, when(&item["end"], day)?)?;
         let mine = item["isOrganizer"] == true;
+        // The whole of a repeating event, and none of its times.
+        let whole = (item["type"] == "seriesMaster").then(|| item["id"].as_str());
         let organizer = item["organizer"]["emailAddress"]
             .is_object()
             .then(|| person(&item["organizer"]));
@@ -49,7 +52,7 @@ impl Microsoft {
             })
             .take(MOST_GUESTS)
             .collect();
-        let place = short(text(&item["location"]["displayName"]), MOST_IN_A_LINE);
+        let place = line(&item["location"]["displayName"]);
         let notes = short(
             text(&item["body"]["content"]).replace("\r\n", "\n"),
             MOST_NOTES,
@@ -62,8 +65,11 @@ impl Microsoft {
             id: item["id"].as_str()?.to_string(),
             account: self.0.account.clone(),
             calendar: calendar.to_string(),
-            uid: text(&item["iCalUId"]),
-            series: item["seriesMasterId"].as_str().map(String::from),
+            uid: uid(&text(&item["iCalUId"])),
+            series: item["seriesMasterId"]
+                .as_str()
+                .or(whole.flatten())
+                .map(String::from),
             original: item["originalStart"]
                 .as_str()
                 .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
@@ -71,7 +77,7 @@ impl Microsoft {
                     When::Day(_) => When::Day(at.date_naive()),
                     When::At(_) => When::At(at.to_utc()),
                 }),
-            title: short(text(&item["subject"]), MOST_IN_A_LINE),
+            title: line(&item["subject"]),
             start,
             end,
             join: video.or_else(|| join_in(&place, &notes)),
@@ -81,7 +87,7 @@ impl Microsoft {
             organizer,
             guests,
             mine,
-            can_change: mine,
+            can_change: mine && whole.is_none(),
             answer: (!mine).then(|| answer(&item["responseStatus"]["response"])),
             free: item["showAs"] == "free",
             private: item["sensitivity"] == "private" && !mine && item["subject"].is_null(),
@@ -110,6 +116,79 @@ impl Microsoft {
             false => self.readable(calendar, now),
         }
     }
+
+    /// The first time of the repeating event `id`, just made.
+    fn first_of(&self, calendar: &str, id: &str, start: When) -> Option<Event> {
+        let (from, to) = around_first(start);
+        let answer = self.0.ask(
+            "GET",
+            &format!("{}/instances", path(id)),
+            &[
+                ("startDateTime", &stamp(from)),
+                ("endDateTime", &stamp(to)),
+                ("$select", FIELDS),
+            ],
+            &READ,
+            None,
+        );
+        let answer = answer.ok()?;
+        let times = answer["value"].as_array()?.iter();
+        first(times.filter_map(|item| self.read(calendar, item)).collect())
+    }
+
+    /// The event `draft` was made into, when the answer that says so got lost.
+    fn made_from(&self, calendar: &str, draft: &Draft) -> Option<Event> {
+        let (from, to) = around_first(draft.start);
+        let events = self.events(calendar, from, to).ok()?;
+        let times = first_times(draft);
+        events.into_iter().find(|event| {
+            event.mine && event.title == one_line(&draft.title) && (event.start, event.end) == times
+        })
+    }
+}
+
+/// When `draft` is first: made on a weekend to be on every weekday, that is Monday.
+fn first_times(draft: &Draft) -> (When, When) {
+    let days = match draft.start.moment().weekday() {
+        Weekday::Sat if draft.repeat == Repeat::Weekdays => 2,
+        Weekday::Sun if draft.repeat == Repeat::Weekdays => 1,
+        _ => 0,
+    };
+    let later = |when: When| match when {
+        When::Day(day) => When::Day(day + Days::new(days)),
+        When::At(at) => When::At(at + Days::new(days)),
+    };
+    (later(draft.start), later(draft.end))
+}
+
+fn stamp(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// The `UID` an invitation's email carries, from Graph's `iCalUId`. Exchange names each time
+/// of a repeating event otherwise, by its day inside the id ([MS-OXOCAL] 2.2.1.27: 16 bytes
+/// that say what it is, the day in 4, then 16 more and the length of the rest): the series
+/// has none there. One made elsewhere has its own `UID` whole at the end.
+fn uid(known: &str) -> String {
+    const EXCHANGE: &str = "040000008200E00074C5B7101A82E008";
+    const FOREIGN: &[u8] = b"vCal-Uid\x01\0\0\0";
+    let is_hex = known.len().is_multiple_of(2) && known.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_hex || known.len() < 80 || !known[..32].eq_ignore_ascii_case(EXCHANGE) {
+        return known.to_string();
+    }
+    let data: Vec<u8> = (80..known.len())
+        .step_by(2)
+        .filter_map(|at| u8::from_str_radix(&known[at..at + 2], 16).ok())
+        .collect();
+    let foreign = data
+        .strip_prefix(FOREIGN)
+        .and_then(|uid| std::str::from_utf8(uid).ok())
+        .map(|uid| uid.trim_end_matches('\0'))
+        .filter(|uid| !uid.is_empty());
+    match foreign {
+        Some(uid) => uid.to_string(),
+        None => format!("{}00000000{}", &known[..32], &known[40..]),
+    }
 }
 
 fn path(id: &str) -> String {
@@ -118,7 +197,14 @@ fn path(id: &str) -> String {
 
 /// A new event, as Graph takes it.
 fn made(draft: &Draft) -> Value {
-    let zone = zone();
+    let zone = here();
+    // Only what repeats has to stay at its hour when the clocks change.
+    let zone_of_hours = zone.filter(|_| draft.repeat != Repeat::Never);
+    let start = time(draft.start, zone, zone_of_hours);
+    // The day it starts on in the zone it is said in: that is where the pattern counts from.
+    let day = start["dateTime"].as_str().and_then(|at| at.get(..10));
+    let day = day.and_then(|day| day.parse::<NaiveDate>().ok());
+    let day = day.unwrap_or_else(|| draft.start.moment().date_naive());
     let mut body = json!({
         // Graph makes one event for one `transactionId`, however often it is asked.
         "transactionId": draft.key,
@@ -126,12 +212,12 @@ fn made(draft: &Draft) -> Value {
         "location": {"displayName": draft.place},
         "body": {"contentType": "text", "content": draft.notes},
         "isAllDay": draft.start.is_day(),
-        "start": time(draft.start, &zone),
-        "end": time(draft.end, &zone),
+        "start": start,
+        "end": time(draft.end, zone, zone_of_hours),
         "attendees": draft.guests.iter().map(guest).collect::<Vec<_>>(),
     });
     remind(&mut body, draft.reminder);
-    if let Some(pattern) = pattern(draft.repeat, draft.start) {
+    if let Some(pattern) = pattern(draft.repeat, day) {
         body["recurrence"] = pattern;
     }
     if draft.video {
@@ -148,10 +234,10 @@ fn changed(changes: &Changes, now: &Value) -> Value {
         body["subject"] = json!(title);
     }
     if let Some((start, end)) = changes.times {
-        let zone = zone();
+        let zone = here();
         body["isAllDay"] = json!(start.is_day());
-        body["start"] = time(start, &zone);
-        body["end"] = time(end, &zone);
+        body["start"] = time(start, zone, None);
+        body["end"] = time(end, zone, None);
     }
     if let Some(place) = changes.place {
         body["location"] = json!({"displayName": place});
@@ -205,17 +291,19 @@ impl Provider for Microsoft {
                     .is_some_and(|provider| provider != "unknown");
                 // A colleague's, shared with the user, is among their calendars.
                 let owner = text(&item["owner"]["address"]);
-                let own = owner.is_empty() || same_address(&owner, &self.0.email);
+                // Someone's own can be under another of their addresses than they sign in by.
+                let primary = item["isDefaultCalendar"] == true;
+                let own = primary || owner.is_empty() || same_address(&owner, &self.0.email);
                 calendars.push(Calendar {
                     id: id.to_string(),
                     account: self.0.account.clone(),
-                    name: text(&item["name"]),
+                    name: line(&item["name"]),
                     color: item["hexColor"]
                         .as_str()
                         .and_then(color)
                         .or_else(|| item["color"].as_str().and_then(named)),
                     writable: item["canEdit"] == true,
-                    primary: item["isDefaultCalendar"] == true,
+                    primary,
                     shown: true,
                     video,
                     own,
@@ -231,7 +319,6 @@ impl Provider for Microsoft {
     }
 
     fn events(&self, calendar: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Event>> {
-        let stamp = |at: DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::Secs, true);
         let mut answer = self.0.ask(
             "GET",
             &format!("/calendars/{}/calendarView", segment(calendar)),
@@ -263,7 +350,7 @@ impl Provider for Microsoft {
 
     fn create(&self, calendar: &str, draft: &Draft) -> Result<Event> {
         let body = made(draft);
-        let answer = twice(|| {
+        let made = twice(|| {
             self.0.ask(
                 "POST",
                 &format!("/calendars/{}/events", segment(calendar)),
@@ -271,13 +358,29 @@ impl Provider for Microsoft {
                 &READ,
                 Some(&body),
             )
-        })?;
-        self.readable(calendar, &answer)
+        });
+        let answer = match made {
+            // Asked for again, or not answered twice: whether it was made is looked at. Told
+            // that it was not, the user would make it once more, and invite everyone again.
+            Err(error) if error.is::<Unsure>() || error.is::<super::Changed>() => {
+                let found = self.made_from(calendar, draft);
+                return found.ok_or_else(|| Unsure.into());
+            }
+            answer => answer?,
+        };
+        let event = self.readable(calendar, &answer)?;
+        if draft.repeat == Repeat::Never {
+            return Ok(event);
+        }
+        // What was made is the whole series: a change to it would be one to every time.
+        let first = self.first_of(calendar, &event.id, draft.start);
+        Ok(first.unwrap_or(event))
     }
 
     fn update(&self, event: &Event, draft: &Draft) -> Result<Event> {
+        let id = Times::This.id_of(event)?;
         twice(|| {
-            let now = self.ask_for(&event.id)?;
+            let now = self.ask_for(id)?;
             let known = self.there(&event.calendar, &now)?;
             let changes = Changes::between(event, draft, &known)?;
             if changes.is_none() {
@@ -294,7 +397,7 @@ impl Provider for Microsoft {
             headers.extend(version(&now));
             let answer = self.0.ask(
                 "PATCH",
-                &path(&event.id),
+                &path(id),
                 &[],
                 &headers,
                 Some(&changed(&changes, &now)),
@@ -304,7 +407,7 @@ impl Provider for Microsoft {
     }
 
     fn delete(&self, event: &Event, times: Times) -> Result<()> {
-        let id = times.id_of(event);
+        let id = times.id_of(event)?;
         deleted(twice(|| {
             let mut now = Value::Null;
             if event.mine {
@@ -324,7 +427,7 @@ impl Provider for Microsoft {
             Answer::No => "decline",
             Answer::Waiting => return Err(NotAllowed.into()),
         };
-        let id = times.id_of(event);
+        let id = times.id_of(event)?;
         let told = self.0.ask(
             "POST",
             &format!("{}/{action}", path(id)),
@@ -374,22 +477,29 @@ fn when(value: &Value, day: bool) -> Option<When> {
         .map(|at| When::At(at.and_utc()))
 }
 
-/// The hour it is in `zone`, this computer's: a repeating event stays at it when the clocks
-/// change. The hour that comes twice in autumn has to be said in UTC, as Graph takes no
-/// offset beside the zone.
-fn time(when: When, zone: &str) -> Value {
+/// The time zone here, by the name Graph takes it by.
+fn here() -> Option<&'static str> {
+    known_zone().and_then(|zone| zones::windows(&zone))
+}
+
+/// `when` for Graph: a day in the zone here, `days`, and a moment in UTC, or as the hour it is
+/// here when it has to stay at it (`hours`, this computer's zone). Without a zone known, all
+/// is in UTC. The hour that comes twice in autumn has to be said in UTC too, as Graph takes
+/// no offset beside the zone.
+fn time(when: When, days: Option<&str>, hours: Option<&str>) -> Value {
     const HOUR: &str = "%Y-%m-%dT%H:%M:%S";
     let (text, zone) = match when {
-        When::Day(day) => (format!("{day}T00:00:00"), zone),
+        When::Day(day) => (format!("{day}T00:00:00"), days),
         When::At(at) => {
             let here = at.with_timezone(&Local).naive_local();
-            match Local.from_local_datetime(&here).single() {
-                Some(_) => (here.format(HOUR).to_string(), zone),
-                None => (at.format(HOUR).to_string(), "UTC"),
+            let is_one = Local.from_local_datetime(&here).single().is_some();
+            match hours.filter(|_| is_one) {
+                Some(zone) => (here.format(HOUR).to_string(), Some(zone)),
+                None => (at.format(HOUR).to_string(), None),
             }
         }
     };
-    json!({"dateTime": text, "timeZone": zone})
+    json!({"dateTime": text, "timeZone": zone.unwrap_or("UTC")})
 }
 
 fn answer(response: &Value) -> Answer {
@@ -418,7 +528,7 @@ fn person(value: &Value) -> Guest {
     }
 }
 
-fn pattern(repeat: Repeat, start: When) -> Option<Value> {
+fn pattern(repeat: Repeat, day: NaiveDate) -> Option<Value> {
     const DAYS: [&str; 7] = [
         "monday",
         "tuesday",
@@ -428,7 +538,6 @@ fn pattern(repeat: Repeat, start: When) -> Option<Value> {
         "saturday",
         "sunday",
     ];
-    let day = start.moment().date_naive();
     let on = DAYS[day.weekday().num_days_from_monday() as usize];
     let pattern = match repeat {
         Repeat::Never => return None,
@@ -681,12 +790,151 @@ mod tests {
         draft.key = "0a1b2c3d".into();
         let lost = microsoft().create("cal", &draft).unwrap_err();
         assert!(lost.is::<Unsure>());
-        let names: Vec<Value> = server
-            .log()
+        let names: Vec<Value> = sent(&server)
             .iter()
             .map(|asked| asked.json()["transactionId"].clone())
             .collect();
         assert_eq!(names, ["0a1b2c3d", "0a1b2c3d"]);
+    }
+
+    #[test]
+    fn an_event_whose_answer_got_lost_is_found_and_not_said_to_have_failed() {
+        let server = Server::start(&["graph.microsoft.com"]);
+        let mut mine = invited();
+        mine["isOrganizer"] = json!(true);
+        let draft = Draft::of(&microsoft().read("cal", &mine).unwrap());
+        let asked_for = std::sync::atomic::AtomicBool::new(false);
+        server.handle(move |asked| {
+            let again =
+                asked.method == "POST" && asked_for.swap(true, std::sync::atomic::Ordering::SeqCst);
+            Some(match (asked.method.as_str(), again) {
+                ("POST", false) => Reply::status(504),
+                ("POST", true) => Reply::status(409),
+                _ => Reply::json(200, &json!({"value": [mine]})),
+            })
+        });
+        let made = microsoft().create("cal", &draft).unwrap();
+        assert_eq!(made.id, "AAMk/1=");
+        assert_eq!(sent(&server).len(), 2);
+        let mut weekend = draft.clone();
+        weekend.start = When::Day("2026-12-26".parse().unwrap());
+        weekend.end = When::Day("2026-12-27".parse().unwrap());
+        assert_eq!(first_times(&weekend), (weekend.start, weekend.end));
+        weekend.repeat = Repeat::Weekdays;
+        let monday = "2026-12-28".parse().unwrap();
+        assert_eq!(first_times(&weekend).0, When::Day(monday));
+        let mut other = draft.clone();
+        other.title = "Another".into();
+        let unknown = microsoft().create("cal", &other).unwrap_err();
+        assert!(unknown.is::<Unsure>());
+    }
+
+    #[test]
+    fn a_new_repeating_event_is_its_first_time_and_never_the_whole() {
+        for is_read in [true, false] {
+            let server = Server::start(&["graph.microsoft.com"]);
+            server.handle(move |asked| {
+                let mut whole = invited();
+                whole["id"] = json!("master");
+                whole["type"] = json!("seriesMaster");
+                whole["isOrganizer"] = json!(true);
+                let mut one = invited();
+                one["seriesMasterId"] = json!("master");
+                Some(match (asked.path.contains("/instances"), is_read) {
+                    (true, true) => Reply::json(200, &json!({"value": [one]})),
+                    (true, false) => Reply::status(500),
+                    _ => Reply::json(200, &whole),
+                })
+            });
+            let mut draft = Draft::of(&microsoft().read("cal", &invited()).unwrap());
+            draft.repeat = Repeat::Weekly;
+            let event = microsoft().create("cal", &draft).unwrap();
+            assert_eq!(event.series.as_deref(), Some("master"));
+            if is_read {
+                assert_eq!(event.id, "AAMk/1=");
+                continue;
+            }
+            assert!(!event.can_change);
+            draft.title = "Moved".into();
+            assert!(microsoft().update(&event, &draft).is_err());
+            assert!(microsoft().delete(&event, Times::This).is_err());
+            assert_eq!(sent(&server).len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_guest_invited_by_a_change_whose_reply_got_lost_is_invited_once() {
+        let server = Server::start(&["graph.microsoft.com"]);
+        let event = microsoft().read("cal", &invited()).unwrap();
+        let mut draft = Draft::of(&event);
+        draft.guests.push(Guest {
+            email: "pat@example.com".into(),
+            ..Guest::default()
+        });
+        let now = std::sync::Mutex::new(invited());
+        server.handle(move |asked| {
+            let mut now = now.lock().unwrap();
+            if asked.method != "PATCH" {
+                return Some(Reply::json(200, &now));
+            }
+            now["attendees"] = asked.json()["attendees"].clone();
+            Some(Reply::status(504))
+        });
+        assert_eq!(microsoft().update(&event, &draft).unwrap().guests.len(), 2);
+        assert_eq!(sent(&server).len(), 1);
+    }
+
+    #[test]
+    fn every_time_of_a_series_has_the_uid_its_invitation_has() {
+        let id = |day: &str, data: &str| {
+            format!(
+                "040000008200E00074C5B7101A82E008{day}80E5A2D1F0C9DC01000000000000000010000000{data}"
+            )
+        };
+        let series = id("00000000", "A1B2C3D4E5F60718293A4B5C6D7E8F90");
+        assert_eq!(
+            uid(&id("07EA0C16", "A1B2C3D4E5F60718293A4B5C6D7E8F90")),
+            series
+        );
+        assert_eq!(uid(&series), series);
+        // `e1@google.com`, as Exchange keeps what was made elsewhere.
+        let foreign = "7643616C2D55696401000000653140676F6F676C652E636F6D00";
+        assert_eq!(uid(&id("07EA0C16", foreign)), "e1@google.com");
+        for other in ["", "0400", "e1@google.com", "é".repeat(60).as_str()] {
+            assert_eq!(uid(other), other);
+        }
+    }
+
+    #[test]
+    fn a_moment_is_in_utc_unless_it_has_to_stay_at_its_hour() {
+        let at: DateTime<Utc> = "2026-12-22T09:00:00Z".parse().unwrap();
+        let utc = json!({"dateTime": "2026-12-22T09:00:00", "timeZone": "UTC"});
+        assert_eq!(time(When::At(at), Some("Romance Standard Time"), None), utc);
+        assert_eq!(time(When::At(at), None, None), utc);
+        let here = at.with_timezone(&Local).format("%Y-%m-%dT%H:%M:%S");
+        assert_eq!(
+            time(When::At(at), None, Some("Romance Standard Time")),
+            json!({"dateTime": here.to_string(), "timeZone": "Romance Standard Time"})
+        );
+        let day = When::Day("2026-12-24".parse().unwrap());
+        assert_eq!(
+            time(day, Some("Romance Standard Time"), None),
+            json!({"dateTime": "2026-12-24T00:00:00", "timeZone": "Romance Standard Time"})
+        );
+    }
+
+    #[test]
+    fn the_users_calendar_is_theirs_under_another_address_too() {
+        let server = Server::start(&["graph.microsoft.com"]);
+        let owner = |address: &str| json!({"address": address});
+        let calendars = json!({"value": [
+            {"id": "a", "isDefaultCalendar": true, "owner": owner("outlook_1@outlook.com")},
+            {"id": "b", "owner": owner("leo@example.com")},
+        ]});
+        server.handle(move |_| Some(Reply::json(200, &calendars)));
+        let calendars = microsoft().calendars().unwrap();
+        let what: Vec<_> = calendars.iter().map(|c| (c.own, c.answers)).collect();
+        assert_eq!(what, [(true, true), (false, false)]);
     }
 
     #[test]
@@ -745,7 +993,7 @@ mod tests {
 
     #[test]
     fn a_repeat_is_graphs_pattern_from_the_first_day() {
-        let start = When::Day("2026-12-22".parse().unwrap());
+        let start = "2026-12-22".parse().unwrap();
         assert_eq!(pattern(Repeat::Never, start), None);
         let weekly = pattern(Repeat::Weekly, start).unwrap();
         assert_eq!(weekly["pattern"]["daysOfWeek"], json!(["tuesday"]));

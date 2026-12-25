@@ -153,8 +153,10 @@ impl Api {
                 .take(MAX_ANSWER)
                 .read_to_string(&mut text)
                 .map_err(|_| lost(reads))?;
-            let slower = matches!(status, 429 | 503)
-                || (status == 403 && reason(&text).to_ascii_lowercase().contains("ratelimit"));
+            // A 503 says nothing of whether a change was made: it is lost, as any other 5xx.
+            let slower = status == 429
+                || (status == 503 && reads)
+                || (status == 403 && is_limit(&reason(&text)));
             return match status {
                 200..300 if text.trim().is_empty() => Ok(Value::Null),
                 200..300 => serde_json::from_str(&text)
@@ -175,6 +177,7 @@ impl Api {
                 401 => bail!("{name} refused a sign-in it had just renewed"),
                 403 => Err(NotAllowed.into()),
                 404 | 410 => Err(Gone.into()),
+                408 => Err(lost(reads)),
                 409 | 412 => Err(Changed.into()),
                 500.. => Err(lost(reads).context(format!("{name} failed ({status})"))),
                 _ => bail!("{name} refused the request ({status} {})", reason(&text)),
@@ -198,6 +201,14 @@ fn reason(text: &str) -> String {
     .find_map(Value::as_str)
     .map(code)
     .unwrap_or_default()
+}
+
+/// Whether a refusal is about how much was asked, which passes, and not about who asks.
+fn is_limit(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    ["ratelimit", "quotaexceeded", "limitexceeded"]
+        .iter()
+        .any(|limit| reason.contains(limit))
 }
 
 /// A refusal's code, as it may be shown or logged: a word of letters. Anything else
@@ -277,6 +288,16 @@ mod tests {
         let asked = server.requests();
         assert!(api.get("/x", &[]).unwrap_err().is::<RateLimited>());
         assert_eq!(server.requests(), asked);
+        for limit in ["quotaExceeded", "dailyLimitExceeded"] {
+            let api = self::api(Service::Google);
+            let mut spent = Reply::json(403, &json!({"error": {"errors": [{"reason": limit}]}}));
+            spent.headers.push(("Retry-After".into(), "600".into()));
+            server.reply(path, spent);
+            assert!(
+                api.get("/x", &[]).unwrap_err().is::<RateLimited>(),
+                "{limit}"
+            );
+        }
         let api = self::api(Service::Google);
         server.reply(path, Reply::json(403, &json!({})));
         assert!(api.get("/x", &[]).unwrap_err().is::<NotAllowed>());
@@ -300,6 +321,10 @@ mod tests {
         let ask = |method| api.ask(method, "/x", &[], &[], None).unwrap_err();
         assert!(ask("POST").is::<Unsure>());
         assert!(ask("GET").is::<Offline>());
+        for status in [408, 503] {
+            server.reply("/calendar/v3/x", Reply::status(status));
+            assert!(ask("PATCH").is::<Unsure>(), "{status}");
+        }
     }
 
     #[test]

@@ -2,15 +2,20 @@
 
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Local, NaiveDate, SecondsFormat, Utc};
+use html2text::render::RichAnnotation;
 use serde_json::{Value, json};
 
 use super::api::{Api, MAX_PAGES, segment, text};
 use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Repeat, Times, When};
-use super::{Gone, MOST_GUESTS, MOST_IN_A_LINE, MOST_NOTES, NotAllowed, Unsure};
-use super::{color, deleted, join_in, knows_who_loses, line, link, same_address, short};
+use super::{Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Unsure};
+use super::{around_first, color, deleted, first, join_in, knows_who_loses, line, link};
+use super::{same_address, short};
 use super::{stretch, twice, zone};
 
 pub(super) struct Google(pub Api);
+
+/// The most HTML read of an event's notes: far more than `MOST_NOTES` of text needs.
+const MOST_HTML: usize = 256 * 1024;
 
 /// How the id of a calendar made besides someone's own ends. Their own has their address.
 const MADE: &str = "@group.calendar.google.com";
@@ -36,8 +41,10 @@ impl Google {
             .collect();
         let own = own(item);
         let mine = item["organizer"]["self"] == true;
+        // The whole of a repeating event, and none of its times.
+        let whole = item["recurrence"].is_array().then(|| item["id"].as_str());
         let private = item["summary"].is_null() && item["visibility"] == "private";
-        let place = short(text(&item["location"]), MOST_IN_A_LINE);
+        let place = line(&item["location"]);
         let notes = short(plain(&text(&item["description"])), MOST_NOTES);
         let video = item["conferenceData"]["entryPoints"]
             .as_array()
@@ -52,9 +59,12 @@ impl Google {
             account: self.0.account.clone(),
             calendar: calendar.to_string(),
             uid: text(&item["iCalUID"]),
-            series: item["recurringEventId"].as_str().map(String::from),
+            series: item["recurringEventId"]
+                .as_str()
+                .or(whole.flatten())
+                .map(String::from),
             original: when(&item["originalStartTime"]),
-            title: short(text(&item["summary"]), MOST_IN_A_LINE),
+            title: line(&item["summary"]),
             start,
             end,
             join: video.or_else(|| join_in(&place, &notes)),
@@ -66,19 +76,13 @@ impl Google {
                 .then(|| person(&item["organizer"])),
             guests,
             mine,
-            can_change: mine || item["guestsCanModify"] == true,
+            can_change: whole.is_none() && (mine || item["guestsCanModify"] == true),
             answer: own
                 .filter(|_| !mine)
                 .map(|own| answer(&own["responseStatus"])),
             free: item["transparency"] == "transparent",
             private,
-            reminder: item["reminders"]["overrides"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|reminder| reminder["minutes"].as_u64())
-                .min()
-                .and_then(|minutes| u32::try_from(minutes).ok()),
+            reminder: soonest(&item["reminders"]["overrides"]),
         })
     }
 
@@ -123,7 +127,8 @@ impl Google {
                 .as_str()
                 .map_or_else(zone, String::from);
             body["start"] = time(start, &zone);
-            body["end"] = time(end, &zone);
+            let zone = now["end"]["timeZone"].as_str().unwrap_or(&zone);
+            body["end"] = time(end, zone);
         }
         if let Some(place) = changes.place {
             body["location"] = json!(place);
@@ -132,7 +137,7 @@ impl Google {
             body["description"] = json!(notes);
         }
         if let Some(reminder) = changes.reminder {
-            body["reminders"] = reminders(reminder);
+            body["reminders"] = reminded(reminder, &now["reminders"]);
         }
         if changes.change_guests() {
             let mut guests = changes.invite(
@@ -176,6 +181,46 @@ impl Google {
             false => self.readable(calendar, now),
         }
     }
+
+    /// `event` as it is by now. One reminded as its calendar's others are does not say when
+    /// that is: it is what it was.
+    fn again(&self, event: &Event, now: &Value) -> Result<Event> {
+        let mut known = self.there(&event.calendar, now)?;
+        if as_the_others(now) {
+            known.reminder = event.reminder;
+        }
+        Ok(known)
+    }
+
+    /// The first time of the repeating event `id`, just made.
+    fn first_of(&self, calendar: &str, id: &str, start: When) -> Option<Event> {
+        let (from, to) = around_first(start);
+        let answer = self.0.get(
+            &format!("{}/instances", Self::event_path(calendar, id)),
+            &[("timeMin", &stamp(from)), ("timeMax", &stamp(to))],
+        );
+        let answer = answer.ok()?;
+        let times = answer["items"].as_array()?.iter();
+        first(times.filter_map(|item| self.read(calendar, item)).collect())
+    }
+}
+
+fn stamp(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// Its reminders are the ones its calendar has for every event.
+fn as_the_others(item: &Value) -> bool {
+    item["reminders"]["useDefault"] == true
+}
+
+/// How long before the event the last of its reminders is.
+fn soonest(reminders: &Value) -> Option<u32> {
+    let reminders = reminders.as_array().into_iter().flatten();
+    let minutes = reminders.filter_map(|reminder| reminder["minutes"].as_u64());
+    minutes
+        .min()
+        .and_then(|minutes| u32::try_from(minutes).ok())
 }
 
 impl Provider for Google {
@@ -200,11 +245,11 @@ impl Provider for Google {
                 calendars.push(Calendar {
                     id: id.to_string(),
                     account: self.0.account.clone(),
-                    name: item["summaryOverride"]
-                        .as_str()
-                        .or_else(|| item["summary"].as_str())
-                        .unwrap_or(id)
-                        .to_string(),
+                    name: [&item["summaryOverride"], &item["summary"], &item["id"]]
+                        .into_iter()
+                        .map(line)
+                        .find(|name| !name.is_empty())
+                        .unwrap_or_default(),
                     color: item["backgroundColor"].as_str().and_then(color),
                     writable: role == "owner" || role.starts_with("writer"),
                     primary,
@@ -226,7 +271,6 @@ impl Provider for Google {
 
     fn events(&self, calendar: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Event>> {
         let path = format!("/calendars/{}/events", segment(calendar));
-        let stamp = |at: DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::Secs, true);
         let (from, to) = (stamp(from), stamp(to));
         let mut events = Vec::new();
         let mut page = String::new();
@@ -247,13 +291,16 @@ impl Provider for Google {
                 query.push(("pageToken", &page));
             }
             let answer = self.0.get(&path, &query)?;
-            events.extend(
-                answer["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|item| self.read(calendar, item)),
-            );
+            let usual = soonest(&answer["defaultReminders"]);
+            for item in answer["items"].as_array().into_iter().flatten() {
+                let Some(mut event) = self.read(calendar, item) else {
+                    continue;
+                };
+                if as_the_others(item) {
+                    event.reminder = usual;
+                }
+                events.push(event);
+            }
             page = text(&answer["nextPageToken"]);
             if page.is_empty() {
                 return Ok(events);
@@ -274,20 +321,28 @@ impl Provider for Google {
             )
         });
         let answer = match made {
-            // Its id is taken: the first answer got lost, and the event was made.
-            Err(error) if error.is::<super::Changed>() => {
-                self.0.get(&Self::event_path(calendar, &draft.key), &[])?
-            }
+            // Its id is taken, or no answer came twice: it is there by that id if it was made.
+            // Told that it was not, the user would make it once more.
+            Err(error) if error.is::<Unsure>() || error.is::<super::Changed>() => self
+                .0
+                .get(&Self::event_path(calendar, &draft.key), &[])
+                .map_err(|_| Unsure)?,
             answer => answer?,
         };
-        self.readable(calendar, &answer)
+        let event = self.readable(calendar, &answer)?;
+        if draft.repeat == Repeat::Never {
+            return Ok(event);
+        }
+        // What was made is the whole series: a change to it would be one to every time.
+        let first = self.first_of(calendar, &event.id, draft.start);
+        Ok(first.unwrap_or(event))
     }
 
     fn update(&self, event: &Event, draft: &Draft) -> Result<Event> {
-        let path = Self::event_path(&event.calendar, &event.id);
+        let path = Self::event_path(&event.calendar, Times::This.id_of(event)?);
         twice(|| {
             let now = self.0.get(&path, &[])?;
-            let known = self.there(&event.calendar, &now)?;
+            let known = self.again(event, &now)?;
             let changes = Changes::between(event, draft, &known)?;
             if changes.is_none() {
                 return Ok(known);
@@ -307,12 +362,12 @@ impl Provider for Google {
                 &version(&now),
                 Some(&self.changed(&event.calendar, &changes, &now)),
             )?;
-            self.readable(&event.calendar, &answer)
+            self.again(event, &answer)
         })
     }
 
     fn delete(&self, event: &Event, times: Times) -> Result<()> {
-        let path = Self::event_path(&event.calendar, times.id_of(event));
+        let path = Self::event_path(&event.calendar, times.id_of(event)?);
         deleted(twice(|| {
             let mut now = Value::Null;
             if event.mine {
@@ -330,7 +385,7 @@ impl Provider for Google {
         if !self.is_own(&event.calendar) {
             return Err(NotAllowed.into());
         }
-        let path = Self::event_path(&event.calendar, times.id_of(event));
+        let path = Self::event_path(&event.calendar, times.id_of(event)?);
         // Invited by another of their addresses, the user answers for that one.
         let now = self.0.get(&path, &[])?;
         let before = own(&now).cloned().ok_or(NotAllowed)?;
@@ -392,6 +447,27 @@ fn reminders(reminder: Option<u32>) -> Value {
         .into_iter()
         .collect();
     json!({"useDefault": false, "overrides": overrides})
+}
+
+/// `reminder` in place of the one that was shown, the soonest of those there are `now`. Those
+/// before it (an email the day before) stay, unless there is to be none.
+fn reminded(reminder: Option<u32>, now: &Value) -> Value {
+    let mut all = reminders(reminder);
+    if let (Some(minutes), false) = (reminder, now["useDefault"] == true)
+        && let Some(list) = all["overrides"].as_array_mut()
+    {
+        let shown = soonest(&now["overrides"]).map(u64::from);
+        let before = now["overrides"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|one| {
+                let its = one["minutes"].as_u64();
+                its > Some(minutes.into()) && its != shown
+            });
+        list.extend(before.cloned());
+    }
+    all
 }
 
 fn when(value: &Value) -> Option<When> {
@@ -508,22 +584,67 @@ fn is_html(notes: &str) -> bool {
     })
 }
 
-/// Notes that may be HTML, as text.
+/// Notes that may be HTML, as text. A link keeps its address, after its text when that is
+/// another: `Join (https://...)`.
 pub(super) fn plain(notes: &str) -> String {
+    let notes = crate::mail::prefix(notes, MOST_HTML);
     if !is_html(notes) {
         return notes.to_string();
     }
-    html2text::config::plain_no_decorate()
-        .string_from_read(notes.as_bytes(), 10_000)
-        .map(|text| text.trim().to_string())
-        .unwrap_or_default()
+    // Written as text with a tag in it, its lines are what the user sees at the provider.
+    let has_lines = ["<br", "<p", "<div", "<li", "<h", "<pre"]
+        .iter()
+        .any(|tag| notes.to_ascii_lowercase().contains(tag));
+    let broken = (!has_lines).then(|| notes.replace('\n', "<br>"));
+    let lines = html2text::config::rich()
+        .lines_from_read(broken.as_deref().unwrap_or(notes).as_bytes(), 10_000)
+        .unwrap_or_default();
+    let mut text = String::new();
+    for line in &lines {
+        // The link being written, and where its text starts.
+        let mut open: Option<(&str, usize)> = None;
+        for part in line.tagged_strings() {
+            let link = part.tag.iter().find_map(|tag| match tag {
+                RichAnnotation::Link(url) => Some(url.as_str()),
+                _ => None,
+            });
+            if open.map(|(url, _)| url) != link {
+                close(&mut text, open);
+                open = link.map(|url| (url, text.len()));
+            }
+            text.push_str(&part.s);
+        }
+        close(&mut text, open);
+        text.push('\n');
+    }
+    text.trim().to_string()
+}
+
+/// Ends a link in `text`: its address goes after it, unless it is what the link says.
+fn close(text: &mut String, open: Option<(&str, usize)>) {
+    let Some((url, from)) = open else {
+        return;
+    };
+    let said = text[from..].trim();
+    let bare = |url: &str| url.trim_end_matches('/').to_string();
+    let is_said = bare(said) == bare(url) || url.strip_prefix("mailto:") == Some(said);
+    let is_address = ["https://", "http://", "mailto:"]
+        .iter()
+        .any(|scheme| url.starts_with(scheme));
+    if is_said || !is_address {
+        return;
+    }
+    match said.is_empty() {
+        true => text.push_str(url),
+        false => text.push_str(&format!(" ({url})")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::calendar::Service;
     use crate::calendar::api::for_tests;
+    use crate::calendar::{MOST_IN_A_LINE, Service};
     use crate::fetching::serve::{Reply, Server};
 
     const EVENTS: &str = "/calendar/v3/calendars/ana%40example.com/events";
@@ -709,10 +830,39 @@ mod tests {
         let event = google().create("ana@example.com", &draft()).unwrap();
         assert_eq!(event.title, "Roadmap");
         let log = server.log();
-        assert_eq!(log.len(), 3);
+        assert_eq!(log.len(), 4);
         assert_eq!(log[0].json()["id"], "0a1b2c3d");
         assert_eq!(log[1].json()["id"], "0a1b2c3d");
         assert!(log[2].path.ends_with("/0a1b2c3d"));
+        assert!(log[3].path.contains("/instances?"));
+    }
+
+    #[test]
+    fn a_new_event_whose_answer_got_lost_is_never_said_not_to_be_made() {
+        // Asked for again, Google is busy, or it is there and cannot be read.
+        for (again, there) in [(429, 200), (429, 500), (409, 500), (409, 429), (502, 200)] {
+            let server = Server::start(&["www.googleapis.com"]);
+            let posts = std::sync::atomic::AtomicUsize::new(0);
+            server.handle(move |asked| {
+                let mut one = invited();
+                one["id"] = json!("0a1b2c3d");
+                let status = match asked.method.as_str() {
+                    "POST" if posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => 502,
+                    "POST" => again,
+                    _ if there == 200 => return Some(Reply::json(200, &one)),
+                    _ => there,
+                };
+                let mut reply = Reply::status(status);
+                reply.headers.push(("Retry-After".into(), "600".into()));
+                Some(reply)
+            });
+            let mut once = draft();
+            once.repeat = Repeat::Never;
+            match google().create("ana@example.com", &once) {
+                Ok(event) => assert_eq!((event.id.as_str(), there), ("0a1b2c3d", 200)),
+                Err(error) => assert!(error.is::<Unsure>() && there != 200, "{again} {there}"),
+            }
+        }
     }
 
     #[test]
@@ -787,6 +937,150 @@ mod tests {
         draft.reminder = Some(5);
         google().update(&event, &draft).unwrap();
         assert!(sent(&server)[0].path.ends_with("sendUpdates=none"));
+    }
+
+    #[test]
+    fn a_reminder_is_the_calendars_own_until_it_is_changed_and_the_others_stay() {
+        let server = Server::start(&["www.googleapis.com"]);
+        let mut item = invited();
+        item["reminders"] = json!({"useDefault": true});
+        let now = item.clone();
+        server.handle(move |asked| {
+            let one = asked.path.contains("/events/");
+            Some(Reply::json(
+                200,
+                &match one {
+                    true => now.clone(),
+                    false => json!({"items": [now], "defaultReminders": [
+                    {"method": "email", "minutes": 60}, {"method": "popup", "minutes": 30}]}),
+                },
+            ))
+        });
+        let at = "2026-12-22T00:00:00Z".parse().unwrap();
+        let event = google()
+            .events("ana@example.com", at, at)
+            .unwrap()
+            .remove(0);
+        assert_eq!(event.reminder, Some(30));
+        let mut draft = Draft::of(&event);
+        draft.title = "Plans".into();
+        google().update(&event, &draft).unwrap();
+        assert_eq!(sent(&server)[0].json(), json!({"summary": "Plans"}));
+        draft = Draft::of(&event);
+        draft.reminder = Some(5);
+        google().update(&event, &draft).unwrap();
+        let popup = json!({"method": "popup", "minutes": 5});
+        assert_eq!(
+            sent(&server)[1].json()["reminders"],
+            json!({"useDefault": false, "overrides": [popup]})
+        );
+        let email = json!({"method": "email", "minutes": 1440});
+        let there = json!({"overrides": [{"method": "popup", "minutes": 10}, email]});
+        assert_eq!(
+            reminded(Some(5), &there)["overrides"],
+            json!([popup, email])
+        );
+        assert_eq!(reminded(None, &there)["overrides"], json!([]));
+        // What is chosen is the soonest there is: it is what is shown then.
+        let two = reminded(Some(2000), &there);
+        assert_eq!(soonest(&two["overrides"]), Some(2000));
+    }
+
+    #[test]
+    fn a_change_whose_reply_got_lost_is_not_made_twice() {
+        let mut mine = invited();
+        mine["organizer"] = json!({"email": "ana@example.com", "self": true});
+        let event = google().read("ana@example.com", &mine).unwrap();
+        let mut draft = Draft::of(&event);
+        draft.title = "Plans ".into();
+        draft.notes = "Bring notes\n".into();
+        draft.guests[0].email = "zoe@example.com".into();
+        let server = Server::start(&["www.googleapis.com"]);
+        let now = std::sync::Mutex::new(mine);
+        server.handle(move |asked| {
+            let mut now = now.lock().unwrap();
+            if asked.method != "PATCH" {
+                return Some(Reply::json(200, &now));
+            }
+            for (field, value) in asked.json().as_object().unwrap() {
+                now[field] = value.clone();
+            }
+            Some(Reply::status(502))
+        });
+        let changed = google().update(&event, &draft).unwrap();
+        assert_eq!(changed.title, "Plans");
+        assert_eq!(changed.guests[0].email, "zoe@example.com");
+        let sent = sent(&server);
+        assert_eq!(sent.len(), 1, "the guests hear of it once");
+        assert_eq!(sent[0].json()["attendees"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_new_repeating_event_is_its_first_time_and_never_the_whole() {
+        for is_read in [true, false] {
+            let server = Server::start(&["www.googleapis.com"]);
+            server.handle(move |asked| {
+                let mut whole = invited();
+                whole["id"] = json!("e1");
+                whole["organizer"] = json!({"email": "ana@example.com", "self": true});
+                whole["recurringEventId"] = json!(null);
+                whole["recurrence"] = json!(["RRULE:FREQ=WEEKLY"]);
+                let mut second = invited();
+                second["id"] = json!("e1_20261229T090000Z");
+                second["start"]["dateTime"] = json!("2026-12-29T10:00:00+01:00");
+                second["end"]["dateTime"] = json!("2026-12-29T11:00:00+01:00");
+                Some(match (asked.path.contains("/instances"), is_read) {
+                    (true, true) => Reply::json(200, &json!({"items": [second, invited()]})),
+                    (true, false) => Reply::status(500),
+                    _ => Reply::json(200, &whole),
+                })
+            });
+            let event = google().create("ana@example.com", &draft()).unwrap();
+            assert_eq!(event.series.as_deref(), Some("e1"));
+            let mut moved = Draft::of(&event);
+            moved.title = "Moved".into();
+            let before = sent(&server).len();
+            if is_read {
+                assert_eq!(event.id, "e1_20261222T090000Z");
+                continue;
+            }
+            // Only the series is known: one time of it cannot be meant.
+            assert!(!event.can_change);
+            assert!(google().update(&event, &moved).is_err());
+            assert!(google().delete(&event, Times::This).is_err());
+            assert_eq!(sent(&server).len(), before);
+        }
+    }
+
+    #[test]
+    fn notes_too_long_to_be_read_whole_are_not_written_over() {
+        let server = Server::start(&["www.googleapis.com"]);
+        let mut item = invited();
+        item["description"] = json!("a".repeat(MOST_NOTES + 5));
+        let event = google().read("ana@example.com", &item).unwrap();
+        server.handle(move |_| Some(Reply::json(200, &item)));
+        let mut draft = Draft::of(&event);
+        draft.notes = "Short".into();
+        let refused = google().update(&event, &draft).unwrap_err();
+        assert!(refused.is::<NotAllowed>());
+        assert!(sent(&server).is_empty());
+    }
+
+    #[test]
+    fn someone_invited_since_to_a_single_meeting_does_not_hear_it_is_deleted() {
+        let server = Server::start(&["www.googleapis.com"]);
+        let mut mine = invited();
+        mine["organizer"] = json!({"email": "ana@example.com", "self": true});
+        mine["recurringEventId"] = json!(null);
+        let event = google().read("ana@example.com", &mine).unwrap();
+        mine["attendees"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"email": "eve@example.com"}));
+        server.handle(move |_| Some(Reply::json(200, &mine)));
+        let refused = google().delete(&event, Times::All).unwrap_err();
+        assert!(refused.is::<crate::calendar::Changed>());
+        assert!(sent(&server).is_empty());
     }
 
     #[test]
@@ -1033,6 +1327,28 @@ mod tests {
         ] {
             assert_eq!(plain(text), text);
         }
+    }
+
+    #[test]
+    fn a_link_in_the_notes_keeps_its_address() {
+        let url = "https://us02web.zoom.us/j/1?pwd=x";
+        let said = format!("Join: <a href=\"{url}\">{url}</a><br>Bye");
+        assert_eq!(plain(&said), format!("Join: {url}\nBye"));
+        let named = format!("<p><a href=\"{url}\">Join <b>Zoom</b></a> now</p>");
+        assert_eq!(plain(&named), format!("Join Zoom ({url}) now"));
+        for notes in [said, named] {
+            let mut item = invited();
+            item["conferenceData"] = json!(null);
+            item["description"] = json!(notes);
+            let event = google().read("ana@example.com", &item).unwrap();
+            assert_eq!(event.join.as_deref(), Some(url));
+        }
+        assert_eq!(
+            plain("<a href=\"mailto:leo@example.com\">leo@example.com</a>"),
+            "leo@example.com"
+        );
+        assert_eq!(plain("<a href=\"javascript:x()\">Open</a>"), "Open");
+        assert_eq!(plain("One\n<b>Two</b>\nThree"), "One\nTwo\nThree");
     }
 
     #[test]

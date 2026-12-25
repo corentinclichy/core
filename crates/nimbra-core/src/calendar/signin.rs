@@ -2,8 +2,9 @@
 //! random `state`, back to a listener on this computer alone (127.0.0.1 and ::1).
 //!
 //! It is apart from the mail's sign-in: it asks for the calendar and nothing else, an account
-//! may have one without the other, and taking one back leaves the other. The refresh token is
-//! in the system keychain under the account's id; access tokens stay in memory; neither is
+//! may have one without the other, and forgetting one here leaves the other. (Microsoft knows
+//! both as one app, unless the calendar has a client of its own: consent withdrawn there ends
+//! both.) The refresh token is in the system keychain under the account's id; access tokens stay in memory; neither is
 //! ever logged or put in an error.
 //!
 //! Google and Zoho give a desktop app a "secret" anyone can read from it: it protects
@@ -758,15 +759,22 @@ impl SignIn {
             Service::Zoho => Some(ZohoRegion::of(callback)?),
             _ => None,
         };
-        let reply = self.config.ask(
-            region,
-            &[
-                ("grant_type", "authorization_code"),
-                ("code", code),
-                ("redirect_uri", &self.redirect_uri),
-                ("code_verifier", &self.verifier),
-            ],
-        )?;
+        let reply = self
+            .config
+            .ask(
+                region,
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("code", code),
+                    ("redirect_uri", &self.redirect_uri),
+                    ("code_verifier", &self.verifier),
+                ],
+            )
+            // Nothing was signed in yet that could be signed out.
+            .map_err(|error| match error.is::<SignedOut>() {
+                true => anyhow!("{name} did not accept the sign-in. Please try again."),
+                false => error,
+            })?;
         if self.config.service == Service::Google && !allows(reply.scope.as_deref()) {
             bail!("Google did not give access to the calendar. Sign in again and tick every box.");
         }
@@ -789,6 +797,7 @@ impl SignIn {
     /// The address that signed in, and the provider's own name for it.
     fn who(&self, reply: &Reply, region: Option<ZohoRegion>) -> Result<(String, Option<String>)> {
         let token = &reply.access_token;
+        let service = self.config.service.name();
         let get = |url: &str, authorization: String| -> Result<serde_json::Value> {
             crate::http::direct()
                 .get(url)
@@ -796,7 +805,12 @@ impl SignIn {
                 .set("Accept", "application/json")
                 .set("Authorization", &authorization)
                 .call()
-                .map_err(|_| anyhow!(Offline))?
+                .map_err(|error| match error {
+                    crate::http::Error::Status(status @ 400..500, _) => {
+                        anyhow!("{service} did not let Nimbra see the calendar ({status}).")
+                    }
+                    _ => anyhow!(Offline),
+                })?
                 .into_json()
                 .map_err(|_| anyhow!(Offline))
         };

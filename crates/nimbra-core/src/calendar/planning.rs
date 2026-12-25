@@ -1,6 +1,8 @@
 //! When the user is taken and when they are free, from every calendar at once: an event of a
 //! hidden calendar takes its time all the same.
 
+use std::collections::HashSet;
+
 use chrono::{
     DateTime, Datelike as _, Duration, Local, NaiveDate, NaiveTime, TimeZone as _, Weekday,
 };
@@ -37,7 +39,8 @@ pub fn clashes<'a>(
         .filter(|event| event.start.moment() < end && event.end.moment() > start)
         .collect();
     found.sort_by_key(|event| (event.start.is_day(), event.start.moment()));
-    found.dedup_by(|a, b| !a.uid.is_empty() && a.uid == b.uid && a.start == b.start);
+    let mut seen = HashSet::new();
+    found.retain(|event| event.uid.is_empty() || seen.insert((&event.uid, event.start)));
     found
 }
 
@@ -107,6 +110,18 @@ fn steps(day: NaiveDate, length: Duration) -> Vec<(DateTime<Local>, DateTime<Loc
 mod tests {
     use super::*;
     use crate::calendar::Answer;
+
+    #[test]
+    fn a_meeting_in_two_calendars_clashes_once_whatever_is_between() {
+        let (start, end) = (at(22, 10, 0), at(22, 11, 0));
+        let mut copy = event("a", start, end);
+        copy.calendar = "other".into();
+        let events = [event("a", start, end), event("b", start, end), copy];
+        let (from, to) = (When::At(start.to_utc()), When::At(end.to_utc()));
+        let found = clashes(&events, None, from, to);
+        let found: Vec<&str> = found.iter().map(|event| event.uid.as_str()).collect();
+        assert_eq!(found, ["a", "b"]);
+    }
 
     fn at(day: u32, hour: u32, minute: u32) -> DateTime<Local> {
         Local

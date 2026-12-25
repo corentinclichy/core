@@ -4,8 +4,12 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+- `microsoft::SignedIn` has a new public field, `subject`: the account's lasting name at Microsoft. One built by hand needs it.
+- `signin_page::Outcome` has a new case, `Failed`: the page of a sign-in that did not work out. An exhaustive `match` needs it.
+
 ### Added
-- `calendar`: read and change Google Calendar, Microsoft 365 and Outlook.com, and Zoho Calendar, each straight from this computer. `calendar::SignIn` signs in through the browser, apart from the mail (the token is kept in the keychain), `calendar::Provider` lists calendars and events and makes, changes, deletes and answers them (the provider sends the invitations), `calendar::kept` keeps a copy in the encrypted store for opening at once and offline, and `calendar::planning` finds overlaps and free times. A change asks for what changed and nothing else, and is refused when the same was changed elsewhere meanwhile. An invitation in a Zoho calendar is answered at Zoho (`Calendar::answers`). `sending::Job::was_sent` says whether a message really left, `microsoft::SignedIn` has the account's lasting `subject` (one built by hand needs the new field), and `signin_page::Outcome::Failed` is the page of a sign-in that did not work out. Only the Rust crate has the calendars for now. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- `calendar`: read and change Google Calendar, Microsoft 365 and Outlook.com, and Zoho Calendar, each straight from this computer. `calendar::SignIn` signs in through the browser, apart from the mail (the token is kept in the keychain), `calendar::Provider` lists calendars and events and makes, changes, deletes and answers them (the provider sends the invitations), `calendar::kept` keeps a copy in the encrypted store for opening at once and offline, and `calendar::planning` finds overlaps and free times. A change asks for what changed and nothing else, and is refused when the same was changed elsewhere meanwhile. An invitation in a Zoho calendar is answered at Zoho (`Calendar::answers`). `sending::Job::was_sent` says whether a message really left. Only the Rust crate has the calendars for now. Thanks, [corentinclichy](https://github.com/corentinclichy).
 
 ## [0.1.125] - 2026-12-24
 

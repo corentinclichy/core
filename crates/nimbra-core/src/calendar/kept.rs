@@ -1,12 +1,12 @@
 //! The copy of the calendars in the encrypted store: it opens at once, and offline. Events are
-//! kept by month (UTC), which is how they are asked for.
+//! kept by month, as months go here, which is how they are asked for.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use chrono::{DateTime, Datelike as _, Months, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Datelike as _, Months, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{Account, Calendar, Event, Provider, Service};
@@ -57,8 +57,10 @@ impl Month {
         months
     }
 
+    /// From its first moment here to the next month's: one that starts late on its last day is
+    /// in it, wherever the user is.
     fn bounds(self) -> (DateTime<Utc>, DateTime<Utc>) {
-        let start = |month: Month| month.0.and_time(NaiveTime::MIN).and_utc();
+        let start = |month: Month| super::midnight(month.0).to_utc();
         (start(self), start(self.next()))
     }
 
@@ -324,6 +326,8 @@ mod tests {
         for month in months {
             let (from, to) = month.bounds();
             assert!(to - from <= chrono::Duration::days(31));
+            assert_eq!(from, crate::calendar::midnight(month.first_day()));
+            assert_eq!(to, crate::calendar::midnight(month.next().first_day()));
         }
     }
 

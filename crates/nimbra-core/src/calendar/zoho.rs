@@ -12,14 +12,18 @@ use serde_json::{Value, json};
 use super::api::{Api, segment, text};
 use super::google::{plain, rule};
 use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Times, When};
-use super::{Changed, MOST_GUESTS, MOST_IN_A_LINE, MOST_NOTES, NotAllowed, Unsure};
+use super::{Changed, Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Unsure};
 use super::{
-    color, deleted, join_in, knows_who_hears, knows_who_loses, line, link, same_address, short,
+    color, deleted, join_in, knows_who_hears, knows_who_loses, line, link, one_line, same_address,
+    short,
 };
 use super::{stretch, twice, zone};
 
 /// The longest stretch of events Zoho gives at once.
 const RANGE: Duration = Duration::days(31);
+/// The longest event sent. A longer address is refused before it leaves, and nothing would
+/// tell that from an answer that got lost.
+const LONGEST: usize = 60_000;
 /// Asks for the notes too.
 const WITH_NOTES: [(&str, &str); 1] = [("Accept", "application/json+large")];
 
@@ -31,7 +35,7 @@ impl Zoho {
     }
 
     fn read(&self, calendar: &str, item: &Value) -> Option<Event> {
-        if item["estatus"] == "deleted" || item["estatus"] == "CANCELLED" {
+        if is_deleted(item) {
             return None;
         }
         let uid = item["uid"].as_str()?.to_string();
@@ -83,7 +87,7 @@ impl Zoho {
         };
         let original =
             when(&json!(recurrence), day).filter(|at| repeats && at.is_day() == start.is_day());
-        let place = short(text(&item["location"]), MOST_IN_A_LINE);
+        let place = line(&item["location"]);
         let notes = short(plain(&text(&item["description"])), MOST_NOTES);
         Some(Event {
             // Zoho names every time of a repeating event by the same `uid`: which time it is
@@ -98,7 +102,7 @@ impl Zoho {
             series: repeats.then(|| uid.clone()),
             uid,
             original,
-            title: short(text(&item["title"]), MOST_IN_A_LINE),
+            title: line(&item["title"]),
             start,
             end,
             join: [
@@ -157,26 +161,43 @@ impl Zoho {
     }
 
     /// `event` as it is by now, read the way it was first: a time of a repeating event has
-    /// its own start only there. `Changed` when it is not where it was, `Gone` when it is
-    /// nowhere.
-    fn now(&self, event: &Event) -> Result<(Event, Value)> {
-        let start = event.start.moment().to_utc();
-        let around = self.between(
-            &event.calendar,
-            start - Duration::days(1),
-            start + Duration::days(1),
-        )?;
-        let found = around.into_iter().find_map(|item| {
-            let known = self.read(&event.calendar, &item)?;
-            (known.id == event.id).then_some((known, item))
-        });
-        match found {
-            Some(found) => Ok(found),
-            None => {
-                self.0.get(&Self::path(&event.calendar, &event.uid), &[])?;
-                Err(Changed.into())
+    /// its own start only there. It is looked for where it was, then where it is `moved` to.
+    /// `Changed` when it is in neither, `Gone` when it is nowhere.
+    fn now(&self, event: &Event, moved: Option<When>) -> Result<(Event, Value)> {
+        let places = [Some(event.start), moved.filter(|to| *to != event.start)];
+        for place in places.into_iter().flatten() {
+            let start = place.moment().to_utc();
+            let around = self.between(
+                &event.calendar,
+                start - Duration::days(1),
+                start + Duration::days(1),
+            )?;
+            let found = around.into_iter().find_map(|item| {
+                let known = self.read(&event.calendar, &item)?;
+                (known.id == event.id).then_some((known, item))
+            });
+            if let Some(found) = found {
+                return Ok(found);
             }
         }
+        let alone = self.alone(event, event.original)?;
+        match is_deleted(&alone) {
+            true => Err(Gone.into()),
+            false => Err(Changed.into()),
+        }
+    }
+
+    /// The event asked for by itself: one `time` of it, or the whole of it.
+    fn alone(&self, event: &Event, time: Option<When>) -> Result<Value> {
+        let time = time.map(stamp);
+        let query: Vec<(&str, &str)> = time
+            .iter()
+            .map(|time| ("recurrenceid", time.as_str()))
+            .collect();
+        let mut answer = self
+            .0
+            .get(&Self::path(&event.calendar, &event.uid), &query)?;
+        Ok(answer["events"][0].take())
     }
 
     /// Everyone invited, with what each is allowed: only the event asked for alone says it.
@@ -184,15 +205,8 @@ impl Zoho {
     /// does not would be left out of what is written, and one the user has not seen would
     /// hear of it (`inviting` being those they invite).
     fn everyone(&self, event: &Event, known: &Event, inviting: &[Guest]) -> Result<Vec<Value>> {
-        let time = event.original.map(stamp);
-        let query: Vec<(&str, &str)> = time
-            .iter()
-            .map(|time| ("recurrenceid", time.as_str()))
-            .collect();
-        let answer = self
-            .0
-            .get(&Self::path(&event.calendar, &event.uid), &query)?;
-        let everyone = answer["events"][0]["attendees"].as_array();
+        let alone = self.alone(event, event.original)?;
+        let everyone = alone["attendees"].as_array();
         let everyone: Vec<Value> = everyone.into_iter().flatten().map(kept_guest).collect();
         let others = self.others(everyone.iter());
         let is_there = |guest: &Guest| {
@@ -229,9 +243,14 @@ impl Zoho {
         Ok(data)
     }
 
+    /// Zoho takes an event in the address it is asked by, which cannot be of any length.
     fn change(&self, method: &str, path: &str, data: &Value) -> Result<Value> {
-        self.0
-            .ask(method, path, &[("eventdata", &data.to_string())], &[], None)
+        let data = data.to_string();
+        let escaped: String = url::form_urlencoded::byte_serialize(data.as_bytes()).collect();
+        if escaped.len() > LONGEST {
+            return Err(anyhow!("This event is too long for Zoho."));
+        }
+        self.0.ask(method, path, &[("eventdata", &data)], &[], None)
     }
 
     fn changed(&self, calendar: &str, answer: &Value) -> Result<Event> {
@@ -242,6 +261,10 @@ impl Zoho {
             .find_map(|item| self.read(calendar, item))
             .ok_or_else(|| anyhow!("Zoho's answer was not readable"))
     }
+}
+
+fn is_deleted(item: &Value) -> bool {
+    item["estatus"] == "deleted" || item["estatus"] == "CANCELLED"
 }
 
 /// A new event, as Zoho takes it.
@@ -327,7 +350,7 @@ impl Provider for Zoho {
                 Some(Calendar {
                     id: item["uid"].as_str()?.to_string(),
                     account: self.0.account.clone(),
-                    name: text(&item["name"]),
+                    name: line(&item["name"]),
                     color: item["color"].as_str().and_then(color),
                     writable: matches!(privilege.as_str(), "owner" | "edit" | "delegate"),
                     primary: item["isdefault"] == true,
@@ -374,7 +397,7 @@ impl Provider for Zoho {
                 .filter_map(|item| self.read(calendar, item))
                 .find(|event| {
                     event.mine
-                        && event.title == draft.title
+                        && event.title == one_line(&draft.title)
                         && (event.start, event.end) == (draft.start, draft.end)
                 })
                 .ok_or(error)
@@ -385,7 +408,7 @@ impl Provider for Zoho {
 
     fn update(&self, event: &Event, draft: &Draft) -> Result<Event> {
         twice(|| {
-            let (known, now) = self.now(event)?;
+            let (known, now) = self.now(event, Some(draft.start))?;
             let changes = Changes::between(event, draft, &known)?;
             if changes.is_none() {
                 return Ok(known);
@@ -431,16 +454,27 @@ impl Provider for Zoho {
     }
 
     fn delete(&self, event: &Event, times: Times) -> Result<()> {
+        let asked = std::cell::Cell::new(false);
         deleted(twice(|| {
             let mut data = Self::named(event, times)?;
-            let (known, now) = self.now(event)?;
+            let (known, now) = match self.now(event, None) {
+                // It was there a moment ago: the answer that it is deleted got lost.
+                Err(error) if asked.get() && error.is::<Changed>() => return Ok(Value::Null),
+                now => now?,
+            };
             if event.mine {
                 knows_who_loses(event, &known.guests, times)?;
+                // Those only the event alone names would hear of it as well.
+                let time = event.original.filter(|_| times == Times::This);
+                let alone = self.alone(event, time)?;
+                let invited = alone["attendees"].as_array().into_iter().flatten();
+                knows_who_loses(event, &self.others(invited), times)?;
             }
             data["etag"] = json!(number(&now["etag"]).ok_or(Changed)?);
             if event.mine && !event.guests.is_empty() {
                 data["notify_attendee"] = json!(1);
             }
+            asked.set(true);
             self.change("DELETE", &Self::path(&event.calendar, &event.uid), &data)
         }))
     }
@@ -757,6 +791,140 @@ mod tests {
             assert!(refused.is::<Changed>());
         }
         assert!(sent(&server).is_empty());
+    }
+
+    #[test]
+    fn a_guest_only_the_event_alone_names_does_not_hear_it_is_deleted() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        let mut mine = repeating();
+        mine["role"] = json!("organizer");
+        let there = mine.clone();
+        server.handle(move |asked| {
+            let mut item = there.clone();
+            if !asked.path.contains("range=") {
+                let eve = json!({"email": "eve@example.com", "status": "NEEDS-ACTION"});
+                item["attendees"].as_array_mut().unwrap().push(eve);
+            }
+            Some(Reply::json(200, &json!({"events": [item]})))
+        });
+        let event = zoho().read("c", &mine).unwrap();
+        assert!(event.mine);
+        let refused = zoho().delete(&event, Times::This).unwrap_err();
+        assert!(refused.is::<Changed>());
+        // A series that seemed to have nobody.
+        let mut nobody = event.clone();
+        nobody.guests.clear();
+        assert!(zoho().delete(&nobody, Times::All).is_err());
+        assert!(sent(&server).is_empty());
+        // Seen, everyone is told.
+        let mut seen = event.clone();
+        seen.guests.push(Guest {
+            email: "eve@example.com".into(),
+            ..Guest::default()
+        });
+        zoho().delete(&seen, Times::This).unwrap();
+        assert_eq!(sent(&server)[0].1["notify_attendee"], 1);
+    }
+
+    #[test]
+    fn a_time_already_deleted_is_deleted() {
+        let event = zoho().read("c", &repeating()).unwrap();
+        // By this, its answer lost, then by someone else before, then moved by them.
+        for (lost, status, is_done) in [
+            (true, "", true),
+            (false, "deleted", true),
+            (false, "", false),
+        ] {
+            let server = Server::start(&["calendar.zoho.com"]);
+            let there = std::sync::atomic::AtomicBool::new(lost);
+            server.handle(move |asked| {
+                let is_there = there.load(std::sync::atomic::Ordering::SeqCst);
+                if asked.method == "DELETE" {
+                    there.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return Some(Reply::status(504));
+                }
+                let mut item = repeating();
+                item["estatus"] = json!(status);
+                let listed = asked.path.contains("range=");
+                Some(Reply::json(
+                    200,
+                    &match listed && !is_there {
+                        true => json!({"events": []}),
+                        false => json!({"events": [item]}),
+                    },
+                ))
+            });
+            assert_eq!(zoho().delete(&event, Times::This).is_ok(), is_done);
+            assert_eq!(sent(&server).len(), usize::from(lost));
+        }
+    }
+
+    #[test]
+    fn a_change_whose_reply_got_lost_is_not_made_twice() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        let event = zoho().read("c", &repeating()).unwrap();
+        let mut draft = Draft::of(&event);
+        draft.start = When::At("2026-12-30T09:00:00Z".parse().unwrap());
+        draft.end = When::At("2026-12-30T09:15:00Z".parse().unwrap());
+        draft.guests.push(Guest {
+            email: "pat@example.com".into(),
+            ..Guest::default()
+        });
+        let now = std::sync::Mutex::new(repeating());
+        server.handle(move |asked| {
+            let mut now = now.lock().unwrap();
+            if asked.method == "PATCH" {
+                let data = eventdata(asked);
+                now["dateandtime"] = data["dateandtime"].clone();
+                now["attendees"] = data["attendees"].clone();
+                return Some(Reply::status(504));
+            }
+            // Only a stretch it is in has it.
+            let day = now["dateandtime"]["start"].as_str().unwrap()[..8].to_string();
+            let other = if day == "20261222" {
+                "20261229"
+            } else {
+                "20261221"
+            };
+            Some(Reply::json(
+                200,
+                &match asked.path.contains(other) {
+                    true => json!({"events": []}),
+                    false => json!({"events": [*now]}),
+                },
+            ))
+        });
+        let changed = zoho().update(&event, &draft).unwrap();
+        assert_eq!(changed.start, draft.start);
+        assert_eq!(sent(&server).len(), 1, "the guests hear of it once");
+    }
+
+    #[test]
+    fn an_event_too_long_to_be_sent_is_not_said_to_be_perhaps_made() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        let mut draft = Draft::of(&zoho().read("c", &repeating()).unwrap());
+        draft.notes = "\u{4f1a}".repeat(8_000);
+        assert!(!zoho().create("c", &draft).unwrap_err().is::<Unsure>());
+        assert_eq!(server.requests(), 0);
+    }
+
+    #[test]
+    fn a_new_event_is_sent_with_its_last_day_its_rule_and_its_guests() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        server.handle(|_| Some(Reply::json(200, &json!({"events": [repeating()]}))));
+        let mut draft = Draft::of(&zoho().read("c", &repeating()).unwrap());
+        draft.start = When::Day("2026-12-24".parse().unwrap());
+        draft.end = When::Day("2026-12-26".parse().unwrap());
+        draft.repeat = crate::calendar::Repeat::Yearly;
+        zoho().create("c", &draft).unwrap();
+        let (method, data) = sent(&server).remove(0);
+        assert_eq!(method, "POST");
+        assert_eq!(data["isallday"], true);
+        assert_eq!(data["dateandtime"]["start"], "20261224");
+        assert_eq!(data["dateandtime"]["end"], "20261225");
+        assert_eq!(data["rrule"], "FREQ=YEARLY;INTERVAL=1");
+        assert_eq!(data["notify_attendee"], 1);
+        assert_eq!(data["attendees"][0]["email"], "zoe@example.com");
     }
 
     #[test]
