@@ -7,6 +7,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Changed
 
 - **A JMAP check that brings nothing new writes nothing to disk.** It wrote the account's whole index each time. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **The people learnt from mail received are saved every 10 seconds at most**, not two or three times for each message. Someone the user writes to is still saved at once. In a full book, a new stranger no longer has the inbox's mail sorted again. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.129] - 2026-12-25
 
