@@ -2777,7 +2777,10 @@ fn a_search_reads_only_the_newest_rows_it_answers() {
     .unwrap();
     let steps = |c: &Connection, sql: &str| -> Result<Vec<String>> {
         Ok(c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
-            .query_map(params!["Subject*", 5, mail::SHARED], |r| r.get(3))?
+            .query_map(
+                params!["Subject*", 5, mail::SHARED, 0, i64::MAX, i64::MAX],
+                |r| r.get(3),
+            )?
             .collect::<rusqlite::Result<_>>()?)
     };
     for messages in [false, true] {
@@ -2788,15 +2791,17 @@ fn a_search_reads_only_the_newest_rows_it_answers() {
              LEFT JOIN contents c ON c.thread = t.rowid
              WHERE search MATCH ?1 AND {}
                AND NOT EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?3)
-             ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2",
+               AND (t.timestamp_ms, t.rowid) < (?5, ?6)
+             ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2 OFFSET ?4",
             rows_of(messages)
         );
         db.read(|c| {
             let found = |sql: &str, count: i64| -> Result<Vec<(String, Option<Vec<u8>>)>> {
                 Ok(c.prepare(sql)?
-                    .query_map(params!["Subject*", count, mail::SHARED], |r| {
-                        Ok((r.get(1)?, r.get(19)?))
-                    })?
+                    .query_map(
+                        params!["Subject*", count, mail::SHARED, 0, i64::MAX, i64::MAX],
+                        |r| Ok((r.get(1)?, r.get(19)?)),
+                    )?
                     .collect::<rusqlite::Result<_>>()?)
             };
             for count in [0, 1, 5, 38, 39, 100] {
@@ -3643,5 +3648,64 @@ fn a_tag_put_on_here_lists_the_thread_in_its_mailbox_and_leaves_it_where_it_is()
     db.relabel("a", &[], &[tag]).unwrap();
     assert!(list(View::Label(0), Some(tag)).is_empty());
     assert_eq!(list(View::Inbox, None), ["a", "b"]);
+    remove_db(&db);
+}
+
+#[test]
+fn a_search_narrowed_past_its_words_finds_older_matches_too() {
+    let db = MailStore::temp();
+    let fake = Fake::new("me@example.com");
+    let now = now_ms();
+    for n in 0..200 {
+        let labels: &[&str] = if n >= 197 {
+            &["INBOX", "STARRED"]
+        } else {
+            &["INBOX"]
+        };
+        fake.add(Fake::thread(
+            &format!("t{n}"),
+            labels,
+            now - n as i64 * 60_000,
+        ));
+    }
+    page(&*fake, &db, View::Inbox, None, None, 200).unwrap();
+    let query = Query::parse("snippet is:starred").unwrap();
+    assert!(answers_whole(&query));
+    let found = db.search(&query, 30, |_| None).unwrap();
+    assert_eq!(ids(&found), ["t197", "t198", "t199"]);
+    remove_db(&db);
+}
+
+#[test]
+fn a_long_search_answer_pages_from_the_kept_mail() {
+    let db = MailStore::temp();
+    let fake = Fake::new("me@example.com");
+    let now = now_ms();
+    for n in 0..75 {
+        let labels: &[&str] = if n % 3 == 0 { &["TRASH"] } else { &["INBOX"] };
+        fake.add(Fake::thread(
+            &format!("t{n}"),
+            labels,
+            now - n as i64 * 60_000,
+        ));
+    }
+    page(&*fake, &db, View::Inbox, None, None, 100).unwrap();
+    page(&*fake, &db, View::Trash, None, None, 100).unwrap();
+    let query = Query::parse("snippet -in:trash").unwrap();
+    let mut seen = ids(&db.search(&query, 20, |_| None).unwrap());
+    assert_eq!(seen.len(), 20);
+    loop {
+        let last = seen.last().unwrap().clone();
+        let next = ids(&db.search_after(&query, 20, |_| None, &last).unwrap());
+        if next.is_empty() {
+            break;
+        }
+        seen.extend(next);
+    }
+    let every: Vec<String> = (0..75)
+        .filter(|n| n % 3 != 0)
+        .map(|n| format!("t{n}"))
+        .collect();
+    assert_eq!(seen, every);
     remove_db(&db);
 }

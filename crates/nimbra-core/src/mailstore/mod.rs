@@ -738,7 +738,20 @@ impl MailStore {
         count: usize,
         label: impl Fn(&str) -> Option<String>,
     ) -> Result<Vec<Row>> {
-        self.search_rows(query, count, label, false)
+        self.search_rows(query, count, label, false, None)
+    }
+
+    /// `search`'s next page: the threads it finds listed after the kept thread `after`
+    /// (the last row of the page before), so a long answer is paged from the kept mail too.
+    /// Nothing when that thread is no longer kept. Blocking (disk).
+    pub fn search_after(
+        &self,
+        query: &Query,
+        count: usize,
+        label: impl Fn(&str) -> Option<String>,
+        after: &str,
+    ) -> Result<Vec<Row>> {
+        self.search_rows(query, count, label, false, Some(after))
     }
 
     /// `search` of the messages kept one by one (`mail::message_row_id`), for a list of
@@ -750,7 +763,7 @@ impl MailStore {
         count: usize,
         label: impl Fn(&str) -> Option<String>,
     ) -> Result<Vec<Row>> {
-        self.search_rows(query, count, label, true)
+        self.search_rows(query, count, label, true, None)
     }
 
     /// `search` of the conversations, or of the `messages` kept one by one.
@@ -760,36 +773,74 @@ impl MailStore {
         count: usize,
         label: impl Fn(&str) -> Option<String>,
         messages: bool,
+        after: Option<&str>,
     ) -> Result<Vec<Row>> {
         let Some((matching, rest)) = fts_query(query) else {
             return Ok(Vec::new());
         };
+        // Where the page before ended, in the order rows are listed.
+        let past: (i64, i64) = match after {
+            Some(id) => {
+                let id = id.to_string();
+                let place = self.read(move |db| {
+                    Ok(db
+                        .prepare_cached("SELECT timestamp_ms, rowid FROM threads WHERE id = ?1")?
+                        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()?)
+                })?;
+                match place {
+                    Some(place) => place,
+                    None => return Ok(Vec::new()),
+                }
+            }
+            None => (i64::MAX, i64::MAX),
+        };
         // More than asked for when each row is still to be settled: some may not be found
-        // in the end.
+        // in the end. Too few settled while the index had more: the next as many after
+        // them, so older matches are found too, and only a batch is held at a time.
         let asked = if rest.is_empty() {
             count
         } else {
             count.saturating_mul(4)
         };
-        let rows = self.read(move |db| {
-            let mut statement = db.prepare_cached(&search_sql(messages))?;
-            let rows = statement
-                .query_map(params![matching, asked as i64, mail::SHARED], |row| {
-                    read_row(row, false, None)
-                })?
-                .map(|row| row.map(|(_, row)| row))
-                .collect::<rusqlite::Result<Vec<Row>>>()?;
-            Ok(rows)
-        })?;
         let today = crate::query::today();
-        Ok(rows
-            .into_iter()
-            .filter(|row| {
-                rest.is_empty()
-                    || rest.matches(row, &crate::query::haystack(row), today, &label) == Some(true)
-            })
-            .take(count)
-            .collect())
+        let mut found = Vec::new();
+        let mut skipped = 0;
+        loop {
+            let matching = matching.clone();
+            let rows = self.read(move |db| {
+                let mut statement = db.prepare_cached(&search_sql(messages))?;
+                let rows = statement
+                    .query_map(
+                        params![
+                            matching,
+                            asked as i64,
+                            mail::SHARED,
+                            skipped as i64,
+                            past.0,
+                            past.1
+                        ],
+                        |row| read_row(row, false, None),
+                    )?
+                    .map(|row| row.map(|(_, row)| row))
+                    .collect::<rusqlite::Result<Vec<Row>>>()?;
+                Ok(rows)
+            })?;
+            let all = rows.len() < asked;
+            skipped += rows.len();
+            found.extend(
+                rows.into_iter()
+                    .filter(|row| {
+                        rest.is_empty()
+                            || rest.matches(row, &crate::query::haystack(row), today, &label)
+                                == Some(true)
+                    })
+                    .take(count - found.len()),
+            );
+            if all || found.len() == count {
+                return Ok(found);
+            }
+        }
     }
 
     /// How many threads are kept, and how many with their messages. Blocking (disk).
@@ -2287,7 +2338,7 @@ const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain
     t.received_ms";
 
 /// The newest rows the index finds (`MailStore::search`), with their contents: of `?1` (an
-/// FTS5 query), `?2` at most, none labelled `?3`. They are picked first and only those are
+/// FTS5 query), `?2` at most past the newest `?4`, none labelled `?3`. They are picked first and only those are
 /// read: a common word is in most of the mail kept, which would all be read to keep a few.
 fn search_sql(messages: bool) -> String {
     let kind = rows_of(messages);
@@ -2296,7 +2347,8 @@ fn search_sql(messages: bool) -> String {
            SELECT t.rowid AS found FROM search s JOIN threads t ON t.rowid = s.rowid
            WHERE search MATCH ?1 AND {kind}
              AND NOT EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?3)
-           ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2)
+             AND (t.timestamp_ms, t.rowid) < (?5, ?6)
+           ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2 OFFSET ?4)
          JOIN threads t ON t.rowid = found LEFT JOIN contents c ON c.thread = t.rowid
          ORDER BY t.timestamp_ms DESC, t.rowid DESC"
     )
