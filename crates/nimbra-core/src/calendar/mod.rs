@@ -5,6 +5,7 @@
 //! - `signin`: the sign-in in the browser, apart from the mail's own, and its tokens.
 //! - `google`, `microsoft`, `zoho`: each provider's calls, as a `Provider`.
 //! - `kept`: the copy in the encrypted store that opens at once and works offline.
+//! - `moving`: an event put on another calendar.
 //! - `planning`: which events overlap, and when everyone asked about is free.
 //!
 //! Invitations go out from the provider: an event saved with guests is sent to them by it,
@@ -15,6 +16,7 @@ mod api;
 mod google;
 pub mod kept;
 mod microsoft;
+pub mod moving;
 pub mod planning;
 pub mod signin;
 mod zoho;
@@ -431,6 +433,25 @@ pub trait Provider: Send + Sync {
     /// organizer gets the answer from the provider. `NotAllowed` where that cannot be done
     /// from here (`Calendar::answers`).
     fn answer(&self, event: &Event, answer: Answer, times: Times) -> Result<()>;
+
+    /// Whether `event` can go to another calendar, as it is by now: moved there by its
+    /// provider, or copied without losing anything of it. `Changed` when it is not as the user
+    /// saw it, and `Gone` when it is not there anymore.
+    fn ways(&self, _event: &Event) -> Result<moving::Ways> {
+        Err(NotAllowed.into())
+    }
+
+    /// Moves `event`, every time of a repeating one, to another `calendar` of the account.
+    /// Nobody is told (`moving::relocate`, which asks `ways` first).
+    fn move_to(&self, _event: &Event, _calendar: &str) -> Result<Event> {
+        Err(NotAllowed.into())
+    }
+
+    /// Makes `draft` in `calendar` in place of `event`, which is deleted after: `Unsure`
+    /// unless it is certain that it is there, whatever else looks the same.
+    fn copy(&self, _event: &Event, _calendar: &str, _draft: &Draft) -> Result<Event> {
+        Err(NotAllowed.into())
+    }
 }
 
 /// Asks again when no answer came: only for what is done once however often it is asked. Not

@@ -12,6 +12,8 @@ use super::{around_first, color, deleted, first, join_in, knows_who_loses, line,
 use super::{same_address, short};
 use super::{stretch, twice, zone};
 
+mod moving;
+
 pub(super) struct Google(pub Api);
 
 /// The most HTML read of an event's notes: far more than `MOST_NOTES` of text needs.
@@ -414,6 +416,18 @@ impl Provider for Google {
             }
             told => told.map(drop),
         }
+    }
+
+    fn ways(&self, event: &Event) -> Result<super::moving::Ways> {
+        self.ways_of(event)
+    }
+
+    fn move_to(&self, event: &Event, calendar: &str) -> Result<Event> {
+        self.moved(event, calendar)
+    }
+
+    fn copy(&self, event: &Event, calendar: &str, draft: &Draft) -> Result<Event> {
+        self.copied(event, calendar, draft)
     }
 }
 

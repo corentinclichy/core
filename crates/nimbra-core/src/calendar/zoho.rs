@@ -30,6 +30,8 @@ const LONGEST: usize = 60_000;
 /// Asks for the notes too.
 const WITH_NOTES: [(&str, &str); 1] = [("Accept", "application/json+large")];
 
+mod moving;
+
 pub(super) struct Zoho(pub Api);
 
 impl Zoho {
@@ -203,7 +205,8 @@ impl Zoho {
         let mut answer = self
             .0
             .get(&Self::path(&event.calendar, &event.uid), &query)?;
-        Ok(answer["events"][0].take())
+        let found = answer["events"].get_mut(0);
+        Ok(found.map(Value::take).unwrap_or_default())
     }
 
     /// Everyone invited, with what each is allowed: only the event asked for alone says it.
@@ -535,6 +538,18 @@ impl Provider for Zoho {
 
     fn answer(&self, _: &Event, _: Answer, _: Times) -> Result<()> {
         Err(NotAllowed.into())
+    }
+
+    fn ways(&self, event: &Event) -> Result<super::moving::Ways> {
+        self.ways_of(event)
+    }
+
+    fn move_to(&self, event: &Event, calendar: &str) -> Result<Event> {
+        self.moved(event, calendar)
+    }
+
+    fn copy(&self, event: &Event, calendar: &str, draft: &Draft) -> Result<Event> {
+        self.copied(event, calendar, draft)
     }
 }
 

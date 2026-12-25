@@ -26,6 +26,8 @@ const FIELDS: &str = "id,type,iCalUId,seriesMasterId,originalStart,originalStart
                       location,body,isOnlineMeeting,onlineMeeting,onlineMeetingUrl,webLink,\
                       showAs,sensitivity,responseStatus,reminderMinutesBeforeStart,isReminderOn";
 
+mod moving;
+
 pub(super) struct Microsoft(pub Api);
 
 impl Microsoft {
@@ -449,6 +451,14 @@ impl Provider for Microsoft {
             }
             told => told.map(drop),
         }
+    }
+
+    fn ways(&self, event: &Event) -> Result<super::moving::Ways> {
+        self.ways_of(event)
+    }
+
+    fn copy(&self, event: &Event, calendar: &str, draft: &Draft) -> Result<Event> {
+        self.copied(event, calendar, draft)
     }
 }
 
