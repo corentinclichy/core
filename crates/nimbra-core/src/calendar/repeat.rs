@@ -504,6 +504,7 @@ mod tests {
             repeat: Some(Repeat::new(1, On::Weeks(set(&[0])))),
             reminder: None,
             video: false,
+            agreed: 0,
         };
         let moved = from_its_first(&draft, Service::Google).unwrap();
         let (from, to) = (moved.start.moment(), moved.end.moment());

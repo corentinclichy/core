@@ -10,6 +10,12 @@ pub(super) fn windows(name: &str) -> Option<&'static str> {
         .map(|(windows, _)| *windows)
 }
 
+/// A name others know for the time zone Windows calls `windows`: they all keep one clock.
+pub(super) fn known(windows: &str) -> Option<&'static str> {
+    let zone = ZONES.iter().find(|(name, _)| *name == windows)?;
+    zone.1.split(' ').next()
+}
+
 #[rustfmt::skip]
 const ZONES: &[(&str, &str)] = &[
     ("AUS Central Standard Time", "Australia/Darwin Australia/North"),

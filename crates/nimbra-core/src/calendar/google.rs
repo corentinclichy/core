@@ -11,11 +11,11 @@ use super::repeat::from_its_first;
 use super::search::{Asked, Found, MOST_SERIES};
 use super::{
     Answer, Calendar, Changes, Draft, Event, Gone, Guest, MOST_GUESTS, MOST_NOTES, NotAllowed,
-    Provider, Reminds, Service, Times, Unsure, When,
+    Provider, Reminds, Service, Times, Unsure, When, series, stretch, twice, zone,
 };
 use super::{around_first, color, deleted, first, join_in, knows_who_loses, line, link};
 use super::{same_address, short};
-use super::{stretch, twice, zone};
+use series::{Refused, Rule, Shift};
 
 pub(super) struct Google(pub Api);
 
@@ -39,7 +39,7 @@ impl Google {
         format!("/calendars/{}/events/{}", segment(calendar), segment(id))
     }
 
-    fn read(&self, calendar: &str, item: &Value) -> Option<Event> {
+    pub(super) fn read(&self, calendar: &str, item: &Value) -> Option<Event> {
         if item["status"] == "cancelled" {
             return None;
         }
@@ -284,6 +284,280 @@ impl Google {
     }
 }
 
+/// The whole of a repeating event, as it is by now.
+struct Whole {
+    path: String,
+    item: Value,
+    event: Event,
+}
+
+impl Google {
+    fn whole(&self, event: &Event) -> Result<Whole> {
+        let path = Self::event_path(&event.calendar, Times::All.id_of(event)?);
+        let item = self.0.get(&path, &[])?;
+        let known = self.again(event, &item)?;
+        names_every_guest(&item)?;
+        Ok(Whole {
+            path,
+            item,
+            event: known,
+        })
+    }
+
+    /// Changes `whole` by `body`, once, and only as it was read. `is_done` says whether a
+    /// change whose answer got lost was made.
+    fn change_whole(
+        &self,
+        whole: &Whole,
+        tell: &str,
+        body: &Value,
+        is_done: impl Fn(&Value) -> bool,
+    ) -> Result<()> {
+        series::surely(
+            &whole.item,
+            |item| item["etag"].clone(),
+            || self.0.get(&whole.path, &[]),
+            is_done,
+            || {
+                let (tell, version) = ([("sendUpdates", tell)], version(&whole.item));
+                self.0
+                    .ask("PATCH", &whole.path, &tell, &version, Some(body))
+            },
+        )
+    }
+
+    fn update_series(&self, event: &Event, draft: &Draft, times: Times) -> Result<Event> {
+        // As the user saw it, or changed elsewhere since.
+        let one = Self::event_path(&event.calendar, Times::This.id_of(event)?);
+        let known = self.again(event, &self.0.get(&one, &[])?)?;
+        if Changes::between(event, draft, &known)?.is_none() {
+            return Ok(known);
+        }
+        if !series::choices(Service::Google, event, Some(draft)).contains(&times) {
+            return Err(NotAllowed.into());
+        }
+        let whole = self.whole(event)?;
+        series::same_guests(&known, &whole.event)?;
+        let original = event.original.ok_or(Refused::Rule)?;
+        let zone_name = text(&whole.item["start"]["timeZone"]);
+        // Whole days have no zone to be in.
+        let zone = match original.is_day() {
+            true => chrono_tz::UTC,
+            false => series::zone(&zone_name)?,
+        };
+        let shift = series::shift(event, draft, &known, zone)?;
+        // From its first time on, that is all of it.
+        let is_all = times == Times::All || original == whole.event.start;
+        let meant = if is_all { Times::All } else { Times::Following };
+        let alone = match series::lost(None, event, draft, meant) {
+            Some(0) => None,
+            _ => self.changed_alone(event)?,
+        };
+        series::agrees(series::lost(alone.as_deref(), event, draft, meant), draft)?;
+        let mut wanted = series::for_whole(event, draft, &whole.event);
+        if is_all {
+            let mut rule = None;
+            if let Some(shift) = &shift {
+                (wanted.start, wanted.end) = shift.times(whole.event.start)?;
+                let was = only_rule(&whole.item, &[])?;
+                let is = was.moved(whole.event.start, original, shift)?;
+                rule = (is != was).then_some(is);
+            }
+            let changes = Changes::between(&whole.event, &wanted, &whole.event)?;
+            let mut body = self.changed(&event.calendar, &changes, &whole.item)?;
+            if let Some(rule) = &rule {
+                body["recurrence"] = json!([format!("RRULE:{rule}")]);
+            }
+            self.change_whole(&whole, tell(&changes), &body, |now| {
+                self.again(event, now)
+                    .is_ok_and(|now| series::has_all(&whole.event, &wanted, &now))
+                    && rule.as_ref().is_none_or(|rule| has_rule(now, rule))
+            })?;
+        } else {
+            self.split(event, &whole, (original, &wanted, shift.as_ref(), zone))?;
+        }
+        Ok(Event {
+            title: draft.title.clone(),
+            start: draft.start,
+            end: draft.end,
+            place: draft.place.clone(),
+            notes: draft.notes.clone(),
+            guests: draft.guests.clone(),
+            reminder: draft.reminder,
+            ..known
+        })
+    }
+
+    /// Makes a new series of `whole` from its time at `cut` on, as `wanted`, and ends it
+    /// before that.
+    fn split(
+        &self,
+        event: &Event,
+        whole: &Whole,
+        (cut, wanted, shift, zone): (When, &Draft, Option<&Shift>, chrono_tz::Tz),
+    ) -> Result<()> {
+        // An out of office and the like say more than is copied here.
+        let kind = &whole.item["eventType"];
+        if !kind.is_null() && kind != "default" {
+            return Err(Refused::Extras.into());
+        }
+        let was = only_rule(&whole.item, &[])?;
+        let mut rule = was.from(whole.event.start, cut, zone)?;
+        let length = Shift::between(
+            (whole.event.start, whole.event.end),
+            (whole.event.start, whole.event.end),
+            zone,
+        )?;
+        let (start, end) = match shift {
+            Some(shift) => {
+                rule = rule.moved(cut, cut, shift)?;
+                shift.times(cut)?
+            }
+            None => length.times(cut)?,
+        };
+        let changes = Changes::between(&whole.event, wanted, &whole.event)?;
+        let times = Changes {
+            times: Some((start, end)),
+            ..Changes::default()
+        };
+        let mut body = self.changed(&event.calendar, &times, &whole.item)?;
+        for name in COPIED {
+            if !whole.item[name].is_null() {
+                body[name] = whole.item[name].clone();
+            }
+        }
+        let changed = self.changed(&event.calendar, &changes, &whole.item)?;
+        for (name, value) in changed.as_object().into_iter().flatten() {
+            body[name.as_str()] = value.clone();
+        }
+        // Asked for another time, everyone answers again.
+        if shift.is_some() {
+            let guests = body["attendees"].as_array_mut().into_iter().flatten();
+            for guest in guests.filter(|guest| guest["self"] != true && guest["resource"] != true) {
+                guest["responseStatus"] = json!(status(Answer::Waiting));
+            }
+        }
+        let key = Draft::new_key();
+        body["id"] = json!(key);
+        body["recurrence"] = json!([format!("RRULE:{rule}")]);
+        let new = Self::event_path(&event.calendar, &key);
+        let made = twice(|| {
+            self.0.ask(
+                "POST",
+                &format!("/calendars/{}/events", segment(&event.calendar)),
+                &[
+                    ("sendUpdates", "all"),
+                    ("conferenceDataVersion", "1"),
+                    ("supportsAttachments", "true"),
+                ],
+                &[],
+                Some(&body),
+            )
+        });
+        let made = match made {
+            // By that id, it is there if it was made.
+            Err(error) if error.is::<Unsure>() || error.is::<super::Changed>() => {
+                self.0.get(&new, &[]).map_err(|_| Unsure.into())
+            }
+            made => made,
+        };
+        let ended = was.ended_before(cut);
+        series::split(
+            made,
+            !wanted.guests.is_empty() || !whole.event.guests.is_empty(),
+            || self.end_with(whole, &ended),
+            |_| {
+                let tell = [("sendUpdates", "all")];
+                deleted(twice(|| self.0.ask("DELETE", &new, &tell, &[], None)))
+            },
+        )
+        .map(drop)
+    }
+
+    fn end_with(&self, whole: &Whole, ended: &Rule) -> Result<()> {
+        let mut lines = vec![json!(format!("RRULE:{ended}"))];
+        let others = whole.item["recurrence"].as_array().into_iter().flatten();
+        lines.extend(others.filter(|line| !is_rule(line)).cloned());
+        let body = json!({"recurrence": lines});
+        self.change_whole(whole, "all", &body, |now| has_rule(now, ended))
+    }
+
+    /// Ends `event`'s series before this time of it. `false` when it has none before: all of
+    /// it goes.
+    fn ends_series(&self, event: &Event) -> Result<bool> {
+        let whole = match self.whole(event) {
+            Err(error) if error.is::<Gone>() => return Ok(true),
+            whole => whole?,
+        };
+        let cut = event.original.ok_or(Refused::Rule)?;
+        if !event.mine {
+            return Err(NotAllowed.into());
+        }
+        if cut == whole.event.start {
+            return Ok(false);
+        }
+        knows_who_loses(event, &whole.event.guests, Times::Following)?;
+        // Days left out of it stay so.
+        let was = only_rule(&whole.item, &["EXDATE"])?;
+        if !was.is_over_before(cut) {
+            self.end_with(&whole, &was.ended_before(cut))?;
+        }
+        Ok(true)
+    }
+}
+
+/// What a new series has as the one it comes from. Google keeps the rest by itself.
+const COPIED: [&str; 16] = [
+    "summary",
+    "description",
+    "location",
+    "colorId",
+    "visibility",
+    "transparency",
+    "reminders",
+    "attendees",
+    "guestsCanInviteOthers",
+    "guestsCanModify",
+    "guestsCanSeeOtherGuests",
+    "anyoneCanAddSelf",
+    "conferenceData",
+    "attachments",
+    "extendedProperties",
+    "source",
+];
+
+fn is_rule(line: &Value) -> bool {
+    line.as_str().is_some_and(|line| line.starts_with("RRULE"))
+}
+
+/// The one rule of a series. Refused with a second one, or days added to it or left out, but
+/// for the lines that are `allowed`.
+fn only_rule(item: &Value, allowed: &[&str]) -> Result<Rule> {
+    let lines = item["recurrence"].as_array().into_iter().flatten();
+    let (rules, others): (Vec<&Value>, Vec<&Value>) = lines.partition(|line| is_rule(line));
+    let is_allowed = |line: &&Value| {
+        let line = line.as_str().unwrap_or_default();
+        allowed.iter().any(|name| line.starts_with(name))
+    };
+    match rules.as_slice() {
+        [rule] if others.iter().all(is_allowed) => Rule::parse(rule.as_str().unwrap_or_default()),
+        _ => Err(Refused::Rule.into()),
+    }
+}
+
+fn has_rule(item: &Value, rule: &Rule) -> bool {
+    only_rule(item, &["EXDATE"]).is_ok_and(|now| now.is_like(rule))
+}
+
+/// Whether the guests hear of `changes`.
+fn tell(changes: &Changes) -> &'static str {
+    if changes.concern_guests() {
+        "all"
+    } else {
+        "none"
+    }
+}
+
 fn stamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
@@ -461,7 +735,10 @@ impl Provider for Google {
         Ok(first.unwrap_or(event))
     }
 
-    fn update(&self, event: &Event, draft: &Draft) -> Result<Event> {
+    fn update(&self, event: &Event, draft: &Draft, times: Times) -> Result<Event> {
+        if times != Times::This && event.series.is_some() {
+            return self.update_series(event, draft, times);
+        }
         let path = Self::event_path(&event.calendar, Times::This.id_of(event)?);
         twice(|| {
             let now = self.0.get(&path, &[])?;
@@ -477,15 +754,10 @@ impl Provider for Google {
             if changes.concern_guests() {
                 names_every_guest(&now)?;
             }
-            let tell = if changes.concern_guests() {
-                "all"
-            } else {
-                "none"
-            };
             let answer = self.0.ask(
                 "PATCH",
                 &path,
-                &[("sendUpdates", tell)],
+                &[("sendUpdates", tell(&changes))],
                 &version(&now),
                 Some(&self.changed(&event.calendar, &changes, &now)?),
             )?;
@@ -493,7 +765,39 @@ impl Provider for Google {
         })
     }
 
+    fn changed_alone(&self, event: &Event) -> Result<Option<Vec<When>>> {
+        let series = Times::All.id_of(event)?;
+        let path = format!("/calendars/{}/events", segment(&event.calendar));
+        let mut alone = Vec::new();
+        let mut page = String::new();
+        for _ in 0..MAX_PAGES {
+            // Not each time on its own: only those that are not as the series has them.
+            let mut query = vec![
+                ("iCalUID", event.uid.as_str()),
+                ("showDeleted", "true"),
+                ("maxResults", "2500"),
+            ];
+            if !page.is_empty() {
+                query.push(("pageToken", &page));
+            }
+            let answer = self.0.get(&path, &query)?;
+            let items = answer["items"].as_array().into_iter().flatten();
+            for item in items.filter(|item| item["recurringEventId"] == series) {
+                let at = when(&item["originalStartTime"]);
+                alone.push(at.ok_or_else(|| anyhow!("Google's answer was not readable"))?);
+            }
+            page = text(&answer["nextPageToken"]);
+            if page.is_empty() {
+                return Ok(Some(alone));
+            }
+        }
+        Err(self.0.too_long())
+    }
+
     fn delete(&self, event: &Event, times: Times) -> Result<()> {
+        if times == Times::Following && event.series.is_some() && self.ends_series(event)? {
+            return Ok(());
+        }
         let path = Self::event_path(&event.calendar, times.id_of(event)?);
         deleted(twice(|| {
             let mut now = Value::Null;
@@ -733,10 +1037,10 @@ fn close(text: &mut String, open: Option<(&str, usize)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calendar::MOST_IN_A_LINE;
     use crate::calendar::api::for_tests;
     use crate::calendar::repeat::{On, Repeat};
     use crate::calendar::search::Words;
-    use crate::calendar::{MOST_IN_A_LINE, Service};
     use crate::fetching::serve::{Reply, Server};
 
     const EVENTS: &str = "/calendar/v3/calendars/ana%40example.com/events";
@@ -877,6 +1181,7 @@ mod tests {
             repeat: Some(Repeat::new(1, On::Weeks([1].into()))),
             reminder: Some(10),
             video: true,
+            agreed: 0,
         }
     }
 
@@ -968,7 +1273,7 @@ mod tests {
         let mut draft = Draft::of(&event);
         draft.start = When::At("2026-12-22T13:00:00Z".parse().unwrap());
         draft.end = When::At("2026-12-22T14:00:00Z".parse().unwrap());
-        google().update(&event, &draft).unwrap();
+        google().update(&event, &draft, Times::This).unwrap();
         let asked = &sent(&server)[0];
         assert_eq!(asked.method, "PATCH");
         assert_eq!(asked.header("if-match"), Some("\"7\""));
@@ -989,12 +1294,12 @@ mod tests {
         let event = google().read("ana@example.com", &invited()).unwrap();
         let mut renamed = Draft::of(&event);
         renamed.title = "Plans".into();
-        google().update(&event, &renamed).unwrap();
+        google().update(&event, &renamed, Times::This).unwrap();
         assert_eq!(sent(&server)[0].json(), json!({"summary": "Plans"}));
         let mut later = Draft::of(&event);
         later.start = When::At("2026-12-22T13:00:00Z".parse().unwrap());
         later.end = When::At("2026-12-22T14:00:00Z".parse().unwrap());
-        let refused = google().update(&event, &later).unwrap_err();
+        let refused = google().update(&event, &later, Times::This).unwrap_err();
         assert!(refused.is::<crate::calendar::Changed>());
         assert_eq!(sent(&server).len(), 1);
     }
@@ -1010,13 +1315,13 @@ mod tests {
             email: "zoe@example.com".into(),
             ..Guest::default()
         });
-        google().update(&event, &draft).unwrap();
+        google().update(&event, &draft, Times::This).unwrap();
         let mut everyone = invited()["attendees"].as_array().unwrap().clone();
         everyone.push(json!({
             "email": "zoe@example.com", "optional": false, "responseStatus": "needsAction"}));
         assert_eq!(sent(&server)[0].json(), json!({"attendees": everyone}));
         draft.guests.remove(0);
-        google().update(&event, &draft).unwrap();
+        google().update(&event, &draft, Times::This).unwrap();
         everyone.remove(0);
         assert_eq!(sent(&server)[1].json(), json!({"attendees": everyone}));
     }
@@ -1027,10 +1332,10 @@ mod tests {
         server.handle(|_| Some(Reply::json(200, &invited())));
         let event = google().read("ana@example.com", &invited()).unwrap();
         let mut draft = Draft::of(&event);
-        google().update(&event, &draft).unwrap();
+        google().update(&event, &draft, Times::This).unwrap();
         assert!(sent(&server).is_empty());
         draft.reminder = Some(5);
-        google().update(&event, &draft).unwrap();
+        google().update(&event, &draft, Times::This).unwrap();
         assert!(sent(&server)[0].path.ends_with("sendUpdates=none"));
     }
 
@@ -1059,11 +1364,11 @@ mod tests {
         assert_eq!(event.reminder, Some(30));
         let mut draft = Draft::of(&event);
         draft.title = "Plans".into();
-        google().update(&event, &draft).unwrap();
+        google().update(&event, &draft, Times::This).unwrap();
         assert_eq!(sent(&server)[0].json(), json!({"summary": "Plans"}));
         draft = Draft::of(&event);
         draft.reminder = Some(5);
-        google().update(&event, &draft).unwrap();
+        google().update(&event, &draft, Times::This).unwrap();
         let popup = json!({"method": "popup", "minutes": 5});
         let email = json!({"method": "email", "minutes": 60});
         assert_eq!(
@@ -1112,7 +1417,7 @@ mod tests {
         });
         let mut draft = Draft::of(&event);
         draft.reminder = Some(1440);
-        google().update(&event, &draft).unwrap();
+        google().update(&event, &draft, Times::This).unwrap();
         assert_eq!(sent(&server).len(), 1);
     }
 
@@ -1185,7 +1490,7 @@ mod tests {
             }
             Some(Reply::status(502))
         });
-        let changed = google().update(&event, &draft).unwrap();
+        let changed = google().update(&event, &draft, Times::This).unwrap();
         assert_eq!(changed.title, "Plans");
         assert_eq!(changed.guests[0].email, "zoe@example.com");
         let sent = sent(&server);
@@ -1224,7 +1529,7 @@ mod tests {
             }
             // Only the series is known: one time of it cannot be meant.
             assert!(!event.can_change);
-            assert!(google().update(&event, &moved).is_err());
+            assert!(google().update(&event, &moved, Times::This).is_err());
             assert!(google().delete(&event, Times::This).is_err());
             assert_eq!(sent(&server).len(), before);
         }
@@ -1239,7 +1544,7 @@ mod tests {
         server.handle(move |_| Some(Reply::json(200, &item)));
         let mut draft = Draft::of(&event);
         draft.notes = "Short".into();
-        let refused = google().update(&event, &draft).unwrap_err();
+        let refused = google().update(&event, &draft, Times::This).unwrap_err();
         assert!(refused.is::<NotAllowed>());
         assert!(sent(&server).is_empty());
     }
@@ -1355,12 +1660,12 @@ mod tests {
             server.handle(move |_| Some(Reply::json(200, &now)));
             let mut draft = Draft::of(&event);
             draft.title = "Raises".into();
-            assert!(google().update(&event, &draft).is_err());
+            assert!(google().update(&event, &draft, Times::This).is_err());
             draft.guests.push(Guest {
                 email: "pat@example.com".into(),
                 ..Guest::default()
             });
-            assert!(google().update(&event, &draft).is_err());
+            assert!(google().update(&event, &draft, Times::This).is_err());
             assert!(google().delete(&event, Times::This).is_err());
             assert!(sent(&server).is_empty());
         }
@@ -1381,7 +1686,7 @@ mod tests {
             email: "pat@example.com".into(),
             ..Guest::default()
         });
-        google().update(&event, &draft).unwrap();
+        google().update(&event, &draft, Times::This).unwrap();
         assert_eq!(sent(&server)[0].json()["summary"], "Raises");
     }
 
@@ -1396,7 +1701,7 @@ mod tests {
         server.handle(move |_| Some(Reply::json(200, &mine)));
         let mut draft = Draft::of(&event);
         draft.title = "Raises".into();
-        let renamed = google().update(&event, &draft).unwrap_err();
+        let renamed = google().update(&event, &draft, Times::This).unwrap_err();
         let deleted = google().delete(&event, Times::This).unwrap_err();
         for refused in [renamed, deleted] {
             assert!(refused.is::<NotAllowed>());
@@ -1443,7 +1748,7 @@ mod tests {
         let event = google().read("ana@example.com", &mine).unwrap();
         let mut draft = Draft::of(&event);
         draft.title = "Raises".into();
-        let renamed = google().update(&event, &draft).unwrap_err();
+        let renamed = google().update(&event, &draft, Times::This).unwrap_err();
         let deleted = google().delete(&event, Times::This).unwrap_err();
         for refused in [renamed, deleted] {
             assert!(refused.is::<crate::calendar::Changed>());
@@ -1451,7 +1756,7 @@ mod tests {
         assert!(sent(&server).is_empty());
         draft = Draft::of(&event);
         draft.reminder = Some(5);
-        google().update(&event, &draft).unwrap();
+        google().update(&event, &draft, Times::This).unwrap();
         assert!(sent(&server)[0].path.ends_with("sendUpdates=none"));
     }
 
