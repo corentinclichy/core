@@ -58,10 +58,14 @@ pub enum ZohoRegion {
     Ca,
     Sa,
     Uk,
+    Ae,
+    Sg,
+    /// Its second region in India (`zohohq.in`).
+    Inec,
 }
 
 impl ZohoRegion {
-    const ALL: [ZohoRegion; 8] = [
+    const ALL: [ZohoRegion; 11] = [
         ZohoRegion::Us,
         ZohoRegion::Eu,
         ZohoRegion::In,
@@ -70,6 +74,9 @@ impl ZohoRegion {
         ZohoRegion::Ca,
         ZohoRegion::Sa,
         ZohoRegion::Uk,
+        ZohoRegion::Ae,
+        ZohoRegion::Sg,
+        ZohoRegion::Inec,
     ];
 
     /// As the redirect names it (`location`).
@@ -83,6 +90,9 @@ impl ZohoRegion {
             ZohoRegion::Ca => "ca",
             ZohoRegion::Sa => "sa",
             ZohoRegion::Uk => "uk",
+            ZohoRegion::Ae => "ae",
+            ZohoRegion::Sg => "sg",
+            ZohoRegion::Inec => "inec",
         }
     }
 
@@ -96,6 +106,9 @@ impl ZohoRegion {
             ZohoRegion::Ca => "accounts.zohocloud.ca",
             ZohoRegion::Sa => "accounts.zoho.sa",
             ZohoRegion::Uk => "accounts.zoho.uk",
+            ZohoRegion::Ae => "accounts.zoho.ae",
+            ZohoRegion::Sg => "accounts.zoho.sg",
+            ZohoRegion::Inec => "accounts.zohohq.in",
         }
     }
 
@@ -109,6 +122,9 @@ impl ZohoRegion {
             ZohoRegion::Ca => "calendar.zohocloud.ca",
             ZohoRegion::Sa => "calendar.zoho.sa",
             ZohoRegion::Uk => "calendar.zoho.uk",
+            ZohoRegion::Ae => "calendar.zoho.ae",
+            ZohoRegion::Sg => "calendar.zoho.sg",
+            ZohoRegion::Inec => "calendar.zohohq.in",
         }
     }
 
@@ -999,6 +1015,12 @@ mod tests {
         );
         assert_eq!(region("&location=in").unwrap(), ZohoRegion::In);
         assert_eq!(region("").unwrap(), ZohoRegion::Us);
+        assert_eq!(
+            region(&format!("&location=ae{server}.ae")).unwrap(),
+            ZohoRegion::Ae
+        );
+        assert_eq!(region(&format!("{server}.sg")).unwrap(), ZohoRegion::Sg);
+        assert_eq!(region("&location=inec").unwrap(), ZohoRegion::Inec);
         assert!(region(&format!("&location=in{server}.eu")).is_err());
         assert!(region(&format!("{server}.eu.evil.com")).is_err());
         assert!(region("&accounts-server=https%3A%2F%2Fevil.com").is_err());

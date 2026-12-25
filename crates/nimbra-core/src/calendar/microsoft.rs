@@ -2,8 +2,8 @@
 
 use anyhow::{Result, anyhow};
 use chrono::{
-    DateTime, Datelike as _, Days, Local, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone as _,
-    Utc, Weekday,
+    DateTime, Datelike as _, Days, Duration, Local, NaiveDate, NaiveDateTime, SecondsFormat,
+    TimeZone as _, Utc, Weekday,
 };
 use serde_json::{Value, json};
 
@@ -21,10 +21,10 @@ const READ: [(&str, &str); 2] = [
     ),
     ("Accept", "application/json"),
 ];
-const FIELDS: &str = "id,type,iCalUId,seriesMasterId,originalStart,subject,start,end,isAllDay,isCancelled,\
-                      isOrganizer,organizer,attendees,location,body,isOnlineMeeting,\
-                      onlineMeeting,onlineMeetingUrl,webLink,showAs,sensitivity,responseStatus,\
-                      reminderMinutesBeforeStart,isReminderOn";
+const FIELDS: &str = "id,type,iCalUId,seriesMasterId,originalStart,originalStartTimeZone,\
+                      subject,start,end,isAllDay,isCancelled,isOrganizer,organizer,attendees,\
+                      location,body,isOnlineMeeting,onlineMeeting,onlineMeetingUrl,webLink,\
+                      showAs,sensitivity,responseStatus,reminderMinutesBeforeStart,isReminderOn";
 
 pub(super) struct Microsoft(pub Api);
 
@@ -74,7 +74,9 @@ impl Microsoft {
                 .as_str()
                 .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
                 .map(|at| match start {
-                    When::Day(_) => When::Day(at.date_naive()),
+                    When::Day(_) => {
+                        When::Day(day_of(at.to_utc(), &text(&item["originalStartTimeZone"])))
+                    }
                     When::At(_) => When::At(at.to_utc()),
                 }),
             title: line(&item["subject"]),
@@ -477,6 +479,30 @@ fn when(value: &Value, day: bool) -> Option<When> {
         .map(|at| When::At(at.and_utc()))
 }
 
+/// The day that starts at `midnight` in `zone`, as Graph says a day of a series: in UTC, where
+/// it is still the day before anywhere east of it. Half a day later, it is that day in every
+/// zone but those more than twelve hours ahead.
+fn day_of(midnight: DateTime<Utc>, zone: &str) -> NaiveDate {
+    const FAR_EAST: [&str; 14] = [
+        "New Zealand Standard Time",
+        "Chatham Islands Standard Time",
+        "Tonga Standard Time",
+        "Samoa Standard Time",
+        "Line Islands Standard Time",
+        "UTC+13",
+        "Pacific/Auckland",
+        "Antarctica/McMurdo",
+        "Pacific/Chatham",
+        "Pacific/Tongatapu",
+        "Pacific/Apia",
+        "Pacific/Fakaofo",
+        "Pacific/Kanton",
+        "Pacific/Kiritimati",
+    ];
+    let hours = if FAR_EAST.contains(&zone) { 14 } else { 12 };
+    (midnight + Duration::hours(hours)).date_naive()
+}
+
 /// The time zone here, by the name Graph takes it by.
 fn here() -> Option<&'static str> {
     known_zone().and_then(|zone| zones::windows(&zone))
@@ -650,6 +676,39 @@ mod tests {
         let event = microsoft().read("cal", &item).unwrap();
         assert_eq!(event.start, When::Day("2026-12-24".parse().unwrap()));
         assert_eq!(event.end, When::Day("2026-12-25".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_day_of_a_series_is_the_one_it_is_where_it_was_made() {
+        let mut item = invited();
+        item["isAllDay"] = json!(true);
+        for (at, zone) in [
+            ("2026-12-23T23:00:00Z", "Romance Standard Time"),
+            ("2026-12-24T00:00:00Z", "UTC"),
+            ("2026-12-24T08:00:00Z", "Pacific Standard Time"),
+            ("2026-12-24T10:00:00Z", "Hawaiian Standard Time"),
+            ("2026-12-23T15:00:00Z", "Tokyo Standard Time"),
+            ("2026-12-23T11:00:00Z", "New Zealand Standard Time"),
+            ("2026-06-23T12:00:00Z", "New Zealand Standard Time"),
+            ("2026-12-23T10:00:00Z", "Pacific/Kiritimati"),
+        ] {
+            item["originalStart"] = json!(at);
+            item["originalStartTimeZone"] = json!(zone);
+            // Moved since: what the series had is not where it is now.
+            item["start"]["dateTime"] = json!("2026-12-28T00:00:00.0000000");
+            item["end"]["dateTime"] = json!("2026-12-29T00:00:00.0000000");
+            let event = microsoft().read("cal", &item).unwrap();
+            let day = if at.starts_with("2026-06") {
+                "2026-06-24"
+            } else {
+                "2026-12-24"
+            };
+            assert_eq!(
+                event.original,
+                Some(When::Day(day.parse().unwrap())),
+                "{zone}"
+            );
+        }
     }
 
     #[test]

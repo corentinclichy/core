@@ -4,6 +4,9 @@
 //!
 //! An invitation is not answered from here: what Zoho documents for it writes to every
 //! guest, and does not say whether the organizer hears.
+//!
+//! A group invited as one is apart from the guests, with its members. They are guests here:
+//! they hear of a change like the others.
 
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
@@ -58,14 +61,17 @@ impl Zoho {
             (_, end) => end,
         };
         let (start, end) = stretch(start, end)?;
-        let everyone: Vec<Guest> = item["attendees"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(person)
-            .filter(|guest| !guest.email.is_empty())
-            .take(MOST_GUESTS)
-            .collect();
+        let mut everyone: Vec<Guest> = Vec::new();
+        let invited = item["attendees"].as_array().into_iter().flatten();
+        for guest in invited.chain(in_groups(item)).map(person) {
+            let is_there = |known: &Guest| same_address(&known.email, &guest.email);
+            if !guest.email.is_empty()
+                && everyone.len() < MOST_GUESTS
+                && !everyone.iter().any(is_there)
+            {
+                everyone.push(guest);
+            }
+        }
         let organizer = text(&item["organizer"]);
         let own = |email: &str| email.eq_ignore_ascii_case(&self.0.email);
         let mine = item["role"] == "organizer" || organizer.is_empty() || own(&organizer);
@@ -203,12 +209,26 @@ impl Zoho {
     /// Everyone invited, with what each is allowed: only the event asked for alone says it.
     /// `known` is the same event as the calendar has it: a guest it names and this answer
     /// does not would be left out of what is written, and one the user has not seen would
-    /// hear of it (`inviting` being those they invite).
-    fn everyone(&self, event: &Event, known: &Event, inviting: &[Guest]) -> Result<Vec<Value>> {
+    /// hear of it. With those of them, and of the groups, who would hear.
+    fn everyone(
+        &self,
+        event: &Event,
+        known: &Event,
+        draft: &Draft,
+        changes: &Changes,
+    ) -> Result<(Vec<Value>, Vec<Guest>)> {
         let alone = self.alone(event, event.original)?;
+        names_groups(&alone)?;
         let everyone = alone["attendees"].as_array();
         let everyone: Vec<Value> = everyone.into_iter().flatten().map(kept_guest).collect();
-        let others = self.others(everyone.iter());
+        // Nobody is taken out of a group from here.
+        if in_groups(&alone).any(|member| {
+            let mut gone = changes.uninvited.iter();
+            gone.any(|gone| same_address(gone, &text(&member["email"])))
+        }) {
+            return Err(NotAllowed.into());
+        }
+        let others = self.others(everyone.iter().chain(in_groups(&alone)));
         let is_there = |guest: &Guest| {
             let mut others = others.iter();
             others.any(|other| same_address(&other.email, &guest.email))
@@ -216,8 +236,8 @@ impl Zoho {
         if !known.guests.iter().all(is_there) {
             return Err(anyhow!("Zoho did not say who is invited"));
         }
-        knows_who_hears(event, inviting, &others)?;
-        Ok(everyone)
+        knows_who_hears(event, &draft.guests, &others)?;
+        Ok((everyone, others))
     }
 
     /// The guests among an event's attendees, who can have the user among them.
@@ -265,6 +285,39 @@ impl Zoho {
 
 fn is_deleted(item: &Value) -> bool {
     item["estatus"] == "deleted" || item["estatus"] == "CANCELLED"
+}
+
+/// Those of the groups invited, `{"<group>": [guests]}`.
+fn in_groups(item: &Value) -> impl Iterator<Item = &Value> {
+    item["group_attendees"]
+        .as_object()
+        .into_iter()
+        .flat_map(|groups| groups.values())
+        .filter_map(Value::as_array)
+        .flatten()
+}
+
+/// Without the members of each group invited, nobody knows who would hear of a change.
+fn names_groups(item: &Value) -> Result<()> {
+    let groups = &item["group_attendees"];
+    let is_named = |id: &str| groups[id].as_array().is_some_and(|all| !all.is_empty());
+    let listed = item["group_list"].as_array().into_iter().flatten();
+    let are_listed_named = listed
+        .map(|group| match &group["id"] {
+            Value::String(id) => id.clone(),
+            id => id.to_string(),
+        })
+        .all(|id| is_named(&id));
+    let are_named = match groups {
+        Value::Null => true,
+        Value::Object(groups) => groups.keys().all(|id| is_named(id)),
+        Value::Array(groups) => groups.is_empty(),
+        _ => false,
+    };
+    match are_listed_named && are_named {
+        true => Ok(()),
+        false => Err(anyhow!("Zoho did not say who is in a group invited")),
+    }
 }
 
 /// A new event, as Zoho takes it.
@@ -413,9 +466,9 @@ impl Provider for Zoho {
             if changes.is_none() {
                 return Ok(known);
             }
-            let everyone = match changes.concern_guests() {
-                true => self.everyone(event, &known, &draft.guests)?,
-                false => Vec::new(),
+            let (everyone, others) = match changes.concern_guests() {
+                true => self.everyone(event, &known, draft, &changes)?,
+                false => Default::default(),
             };
             let mut data = Self::named(event, Times::This)?;
             if let Some(title) = changes.title {
@@ -445,7 +498,6 @@ impl Provider for Zoho {
                     new_guest,
                 ));
             }
-            let others = self.others(everyone.iter());
             let is_heard = !others.is_empty() || !changes.invited.is_empty();
             data["notify_attendee"] = json!(i32::from(is_heard));
             let answer = self.change("PATCH", &Self::path(&event.calendar, &event.uid), &data)?;
@@ -467,7 +519,9 @@ impl Provider for Zoho {
                 // Those only the event alone names would hear of it as well.
                 let time = event.original.filter(|_| times == Times::This);
                 let alone = self.alone(event, time)?;
+                names_groups(&alone)?;
                 let invited = alone["attendees"].as_array().into_iter().flatten();
+                let invited = invited.chain(in_groups(&alone));
                 knows_who_loses(event, &self.others(invited), times)?;
             }
             data["etag"] = json!(number(&now["etag"]).ok_or(Changed)?);
@@ -789,6 +843,85 @@ mod tests {
         let invited = zoho().update(&event, &draft).unwrap_err();
         for refused in [renamed, invited] {
             assert!(refused.is::<Changed>());
+        }
+        assert!(sent(&server).is_empty());
+    }
+
+    /// The user's own meeting with one group, as Zoho's documentation shows it.
+    fn with_group() -> Value {
+        let mut item = repeating();
+        item["role"] = json!("organizer");
+        item["organizer"] = json!("ana@example.com");
+        item["attendees"] = json!([{"email": "ana@example.com", "status": "ACCEPTED"}]);
+        item["group_list"] = json!([{"name": "Studio", "id": 11_523_030}]);
+        item["group_attendees"] = json!({"11523030": [
+            {"email": "kim@example.com", "status": "TENTATIVE"},
+            {"email": "Ana@example.com", "status": "ACCEPTED"},
+        ]});
+        item
+    }
+
+    #[test]
+    fn those_of_a_group_are_guests_and_hear_of_a_change() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        server.handle(|_| Some(Reply::json(200, &json!({"events": [with_group()]}))));
+        let event = zoho().read("c", &with_group()).unwrap();
+        assert_eq!(event.guests.len(), 1);
+        assert_eq!(event.guests[0].email, "kim@example.com");
+        assert_eq!(event.guests[0].answer, Answer::Maybe);
+        let mut draft = Draft::of(&event);
+        draft.title = "Later".into();
+        zoho().update(&event, &draft).unwrap();
+        zoho().delete(&event, Times::This).unwrap();
+        for (_, data) in sent(&server) {
+            assert_eq!(data["notify_attendee"], 1);
+            assert!(data["attendees"].is_null());
+        }
+        // Invited too, someone else is; the group's stay the group's.
+        draft.guests.push(Guest {
+            email: "pat@example.com".into(),
+            ..Guest::default()
+        });
+        zoho().update(&event, &draft).unwrap();
+        let invited = sent(&server).pop().unwrap().1["attendees"].clone();
+        let emails: Vec<&Value> = invited
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|guest| &guest["email"])
+            .collect();
+        assert_eq!(emails, ["ana@example.com", "pat@example.com"]);
+    }
+
+    #[test]
+    fn nobody_is_taken_out_of_a_group() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        server.handle(|_| Some(Reply::json(200, &json!({"events": [with_group()]}))));
+        let event = zoho().read("c", &with_group()).unwrap();
+        let mut draft = Draft::of(&event);
+        draft.guests.clear();
+        let refused = zoho().update(&event, &draft).unwrap_err();
+        assert!(refused.is::<NotAllowed>());
+        assert!(sent(&server).is_empty());
+    }
+
+    #[test]
+    fn a_group_whose_members_are_not_named_hears_of_nothing() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        for members in [
+            json!(null),
+            json!({"11523030": []}),
+            json!([{"zid": "11523030"}]),
+        ] {
+            let mut item = with_group();
+            item["group_attendees"] = members;
+            let there = item.clone();
+            server.handle(move |_| Some(Reply::json(200, &json!({"events": [there]}))));
+            let event = zoho().read("c", &item).unwrap();
+            let mut draft = Draft::of(&event);
+            draft.title = "Later".into();
+            assert!(zoho().update(&event, &draft).is_err());
+            assert!(zoho().delete(&event, Times::This).is_err());
         }
         assert!(sent(&server).is_empty());
     }
