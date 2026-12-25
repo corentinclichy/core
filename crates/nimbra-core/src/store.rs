@@ -1011,6 +1011,13 @@ impl Store {
         self.path(name).ok()?.metadata().ok()?.modified().ok()
     }
 
+    /// When a record was last written, and its size: another one than was written here has
+    /// another.
+    pub(crate) fn stamp(&self, name: &str) -> Option<(std::time::SystemTime, u64)> {
+        let file = self.path(name).ok()?.metadata().ok()?;
+        Some((file.modified().ok()?, file.len()))
+    }
+
     fn path(&self, name: &str) -> Result<PathBuf> {
         record_path(&self.dir, name)
     }

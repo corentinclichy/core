@@ -4,6 +4,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Changed
+
+- **A JMAP check that brings nothing new writes nothing to disk.** It wrote the account's whole index each time. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.129] - 2026-12-25
 
 ### Breaking
