@@ -4790,7 +4790,8 @@ impl Client {
         if view == View::Search {
             // A search indexes what it finds that the index has not (`search_folder`).
             *indexed = true;
-            let rows = self.search(connection, label_id.unwrap_or_default(), messages)?;
+            let further = after.is_some();
+            let rows = self.search(connection, label_id.unwrap_or_default(), messages, further)?;
             return Ok(rows
                 .into_iter()
                 .filter(|row| after.is_none_or(|after| row_key(row, view) < after))
@@ -5042,12 +5043,15 @@ impl Client {
     /// Search with IMAP SEARCH (`imap_criteria`) in the folders its `in:` words name, or
     /// every folder but Trash, Spam and Drafts (`search_places`). Gmail's servers (an app
     /// password) are asked in Gmail's own words, all of its search with them.
-    /// With `messages`, the messages found, each a row (`message_summaries`).
+    /// With `messages`, the messages found, each a row (`message_summaries`). `further`, for
+    /// a page after the first: each folder's matches past those listed are taken too
+    /// (`search_folder`).
     fn search(
         &self,
         connection: &mut Connection,
         query: &str,
         messages: bool,
+        further: bool,
     ) -> Result<Vec<Summary>> {
         let query = Query::parse(query)?;
         // Listed first, for a folder's name to win over a tag's (`tag_named`).
@@ -5066,7 +5070,7 @@ impl Client {
             }
         }
         let asked = Asked::new(&query, criteria, self.servers.is_gmail());
-        let (found, matches) = self.search_folders(connection, &folders, &asked)?;
+        let (found, matches) = self.search_folders(connection, &folders, &asked, further)?;
         // What the index alone found is not the search's total (`search_count`).
         if !self.words_ignored(&asked) {
             self.remember_total(query.to_string(), matches);
@@ -5304,9 +5308,10 @@ impl Client {
         connection: &mut Connection,
         folders: &[Folder],
         asked: &Asked,
+        further: bool,
     ) -> Result<(HashSet<(String, String)>, usize)> {
         let found = self.each_folder(connection, folders, |connection, folder| {
-            self.search_folder(connection, folder, asked)
+            self.search_folder(connection, folder, asked, further)
         })?;
         let matches = found.iter().map(|(_, matches)| matches).sum();
         let messages = found
@@ -5420,6 +5425,9 @@ impl Client {
 
     /// The threads of a folder's messages that match `asked`: its newest 200 matches,
     /// fetched for the index when it does not have them yet; and how many matched in all.
+    /// With `further` (a later page), every match the index has (no command for them) and
+    /// the next 200 it does not, newest first: each page reaches further back, and the
+    /// first costs what it did.
     /// A SELECT and a SEARCH, and a FETCH only for matches the index has not seen; an
     /// empty folder is not searched. Where the server ignores the words (`search_asked`),
     /// what the index has that matches them (`entry_matches`).
@@ -5428,6 +5436,7 @@ impl Client {
         connection: &mut Connection,
         folder: &Folder,
         asked: &Asked,
+        further: bool,
     ) -> Result<(Vec<(String, String)>, usize)> {
         loop {
             crate::quota::go_on()?;
@@ -5462,7 +5471,28 @@ impl Client {
             }
             let mut found: Vec<u32> = found.into_iter().collect();
             found.sort_unstable();
-            let found = &found[found.len().saturating_sub(SEARCH_MATCHES)..];
+            let found = match further {
+                false => found[found.len().saturating_sub(SEARCH_MATCHES)..].to_vec(),
+                true => {
+                    let state = self.state.lock().unwrap();
+                    let known = state.folders.get(&folder.name);
+                    let indexed = |uid: &u32| known.is_some_and(|k| k.messages.contains_key(uid));
+                    let mut next = Vec::new();
+                    let mut fetched = 0;
+                    for uid in found.iter().rev() {
+                        if !indexed(uid) {
+                            if fetched == SEARCH_MATCHES {
+                                break;
+                            }
+                            fetched += 1;
+                        }
+                        next.push(*uid);
+                    }
+                    next.reverse();
+                    next
+                }
+            };
+            let found = &found[..];
             let missing: Vec<u32> = {
                 let state = self.state.lock().unwrap();
                 let known = state.folders.get(&folder.name);
@@ -7416,7 +7446,7 @@ impl Provider for Client {
             let folders = self.folders(connection)?;
             let gmail = self.gmail_way(&folders).is_some();
             for group in find_places(&folders, gmail) {
-                let (found, _) = self.search_folders(connection, &group, &asked)?;
+                let (found, _) = self.search_folders(connection, &group, &asked, false)?;
                 if let Some((thread, _)) = found.into_iter().next() {
                     return Ok(Some(thread));
                 }
@@ -21561,6 +21591,36 @@ mod live {
         assert!(found("in:nowhere").is_empty());
         assert!(found("before:2020 invoice").is_empty());
         assert_eq!(found("after:2020 in:inbox"), ["Invoice March", "Lunch"]);
+    }
+
+    /// A search with more matches in a folder than a page takes from it at once
+    /// (`SEARCH_MATCHES`) lists them all as the list pages down.
+    #[test]
+    #[ignore]
+    fn live_a_search_pages_past_a_folders_first_matches() {
+        let user = format!("m{}@example.org", std::process::id());
+        let c = client(&user);
+        let total = SEARCH_MATCHES + 30;
+        for n in 0..total {
+            let raw = mail(&format!("<m{n}@x>"), &format!("Needle {n}"), "", "Found.")
+                .replace("10:00:00", &format!("{:02}:{:02}:00", n / 60, n % 60));
+            put(&c, "INBOX", &raw, true);
+        }
+        let mut seen = HashSet::new();
+        let mut page = None;
+        loop {
+            let (rows, next) = c
+                .threads_page(View::Search, Some("needle"), 50, page.as_deref())
+                .unwrap();
+            for row in rows {
+                assert!(seen.insert(row.subject), "listed once");
+            }
+            match next {
+                Some(next) => page = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(seen.len(), total);
     }
 
     #[test]
