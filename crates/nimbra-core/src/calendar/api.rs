@@ -1,6 +1,7 @@
 //! One request to a calendar provider: signed in, to its host alone (no redirect followed),
 //! capped, and its refusals told apart. Neither the token nor an address is put in an error.
 
+use std::collections::VecDeque;
 use std::io::Read as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,6 +22,8 @@ pub(super) const MAX_PAGES: usize = 20;
 /// waits for that.
 const RESTS: u32 = 3;
 const LONGEST_REST: Duration = Duration::from_secs(10);
+/// How far back the reads are counted.
+const LATELY: Duration = Duration::from_secs(5 * 60);
 
 pub(super) struct Api {
     pub account: String,
@@ -30,6 +33,7 @@ pub(super) struct Api {
     tokens: Arc<Tokens>,
     /// Asked to slow down: nothing is read before.
     rested: Mutex<Option<Instant>>,
+    reads: Mutex<VecDeque<Instant>>,
 }
 
 impl Api {
@@ -49,6 +53,7 @@ impl Api {
             root,
             tokens,
             rested: Mutex::new(None),
+            reads: Mutex::default(),
         }
     }
 
@@ -82,6 +87,15 @@ impl Api {
         rests < RESTS && pause <= LONGEST_REST
     }
 
+    /// How many reads were asked for these last minutes.
+    pub fn read_lately(&self) -> usize {
+        let mut reads = self.reads.lock().unwrap();
+        while reads.front().is_some_and(|at| at.elapsed() >= LATELY) {
+            reads.pop_front();
+        }
+        reads.len()
+    }
+
     pub fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
         self.ask("GET", path, query, &[], None)
     }
@@ -97,8 +111,8 @@ impl Api {
     }
 
     /// Asks `path` (its segments already escaped, see `segment`). `Value::Null` for an empty
-    /// answer. A read is asked again when the provider says to slow down. A change is not,
-    /// and is `Unsure` when its answer got lost.
+    /// answer. A read is asked again when the provider says to slow down. A change is only
+    /// where that is sure to mean it was not made, and is `Unsure` when its answer got lost.
     pub fn ask(
         &self,
         method: &str,
@@ -111,8 +125,10 @@ impl Api {
         let reads = method == "GET";
         let (mut renewed, mut rests) = (false, 0);
         loop {
-            if reads {
+            if reads || rests > 0 {
                 self.rest()?;
+                self.read_lately(); // Forgets the older ones.
+                self.reads.lock().unwrap().push_back(Instant::now());
             }
             let token = self.tokens.access()?;
             let authorization = match self.service {
@@ -153,9 +169,12 @@ impl Api {
                 .take(MAX_ANSWER)
                 .read_to_string(&mut text)
                 .map_err(|_| lost(reads))?;
+            // Zoho's own way to say it, now and then once much was asked: the next is taken.
+            let is_shut_out = status == 400 && is_limit(&reason(&text));
             // A 503 says nothing of whether a change was made: it is lost, as any other 5xx.
             let slower = status == 429
                 || (status == 503 && reads)
+                || is_shut_out
                 || (status == 403 && is_limit(&reason(&text)));
             return match status {
                 200..300 if text.trim().is_empty() => Ok(Value::Null),
@@ -171,7 +190,7 @@ impl Api {
                     continue;
                 }
                 _ if slower => {
-                    if reads && self.slow_down(asked, rests) {
+                    if (reads || is_shut_out) && self.slow_down(asked, rests) {
                         rests += 1;
                         continue;
                     }
@@ -211,7 +230,7 @@ fn reason(text: &str) -> String {
 
 /// Whether a refusal is about how much was asked, which passes, and not about who asks.
 fn is_limit(reason: &str) -> bool {
-    let reason = reason.to_ascii_lowercase();
+    let reason = reason.to_ascii_lowercase().replace('_', "");
     ["ratelimit", "quotaexceeded", "limitexceeded"]
         .iter()
         .any(|limit| reason.contains(limit))
@@ -380,6 +399,26 @@ mod tests {
         let changed = api.ask("POST", "/events", &[], &[], None);
         assert!(changed.unwrap_err().is::<RateLimited>());
         assert_eq!(server.requests(), 5);
+    }
+
+    #[test]
+    fn what_zoho_throttles_is_asked_again() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        let api = api(Service::Zoho);
+        let limit = json!({"error": [{"message": "URL_ROLLING_THROTTLES_LIMIT_EXCEEDED"}]});
+        let busy = Mutex::new(false);
+        server.handle(move |_| {
+            let mut busy = busy.lock().unwrap();
+            *busy = !*busy;
+            Some(match *busy {
+                true => Reply::json(400, &limit),
+                false => Reply::json(200, &json!({"ok": true})),
+            })
+        });
+        assert_eq!(api.get("/calendars", &[]).unwrap()["ok"], true);
+        let changed = api.ask("PATCH", "/events", &[], &[], None);
+        assert_eq!(changed.unwrap()["ok"], true);
+        assert_eq!(server.requests(), 4);
     }
 
     #[test]

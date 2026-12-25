@@ -131,7 +131,13 @@ pub fn search(
                         Ok(found) => {
                             all.events.extend(found.events);
                             all.limits.titles_only |= found.limits.titles_only;
-                            all.limits.between = all.limits.between.or(found.limits.between);
+                            all.limits.between = match (all.limits.between, found.limits.between) {
+                                // Where all of them were searched.
+                                (Some(one), Some(other)) => {
+                                    Some((one.0.max(other.0), one.1.min(other.1)))
+                                }
+                                (one, other) => one.or(other),
+                            };
                             all.limits.more |= found.limits.more;
                         }
                         // Gone since the list was read, or refused for good.
@@ -183,6 +189,13 @@ impl Scanned {
         let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         known.insert(key, (Instant::now(), events));
         Ok(answer)
+    }
+
+    /// Whether `read` would ask for nothing.
+    pub fn knows(&self, calendar: &str, stretch: i64) -> bool {
+        let known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = known.get(&(calendar.to_string(), stretch));
+        known.is_some_and(|(at, _)| at.elapsed() < FRESH)
     }
 
     /// Something was changed: what was read may not be so anymore.
