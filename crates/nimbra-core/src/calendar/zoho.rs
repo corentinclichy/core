@@ -463,9 +463,10 @@ fn made(draft: &Draft) -> Value {
         "isallday": draft.start.is_day(),
         "dateandtime": times(draft.start, draft.end, &zone()),
         "reminders": REMINDERS.with(&Value::Null, draft.reminder),
-        "attendees": draft.guests.iter().map(new_guest).collect::<Vec<_>>(),
     });
+    // Zoho refuses the whole event for a list of nobody.
     if !draft.guests.is_empty() {
+        data["attendees"] = draft.guests.iter().map(new_guest).collect();
         data["notify_attendee"] = json!(1);
     }
     if let Some(repeat) = &draft.repeat {
@@ -571,7 +572,10 @@ impl Provider for Zoho {
                     account: self.0.account.clone(),
                     name: line(&item["name"]),
                     color: item["color"].as_str().and_then(color),
-                    writable: matches!(privilege.as_str(), "owner" | "edit" | "delegate"),
+                    writable: matches!(
+                        privilege.as_str(),
+                        "owner" | "edit" | "delegate" | "moderate"
+                    ),
                     primary: item["isdefault"] == true,
                     shown: item["visibility"] != false,
                     video: false,
@@ -1255,6 +1259,31 @@ mod tests {
         );
         assert_eq!(data["notify_attendee"], 1);
         assert_eq!(data["attendees"][0]["email"], "zoe@example.com");
+    }
+
+    #[test]
+    fn an_event_with_nobody_invited_names_no_guests() {
+        // Zoho answers a list of nobody with `ARRAY_SIZE_OUT_OF_RANGE` and makes nothing.
+        let mut draft = Draft::of(&zoho().read("c", &repeating()).unwrap());
+        draft.guests.clear();
+        let data = made(&draft);
+        assert!(data.get("attendees").is_none());
+        assert!(data.get("notify_attendee").is_none());
+    }
+
+    #[test]
+    fn a_group_calendar_the_user_moderates_takes_events() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        let listed = |privilege: &str| {
+            json!({"uid": privilege, "name": privilege, "privilege": privilege,
+                "category": "group", "caltype": "group", "isdefault": false})
+        };
+        let all = json!({"calendars": [listed("moderate"), listed("view")]});
+        server.handle(move |_| Some(Reply::json(200, &all)));
+        let calendars = zoho().calendars().unwrap();
+        let writable: Vec<bool> = calendars.iter().map(|one| one.writable).collect();
+        assert_eq!(writable, [true, false]);
+        assert!(!calendars.iter().any(|one| one.deletable || one.own));
     }
 
     #[test]
