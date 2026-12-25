@@ -2,13 +2,14 @@
 
 use anyhow::{Result, anyhow};
 use chrono::{
-    DateTime, Datelike as _, Days, Duration, Local, NaiveDate, NaiveDateTime, SecondsFormat,
-    TimeZone as _, Utc, Weekday,
+    DateTime, Datelike as _, Duration, Local, NaiveDate, NaiveDateTime, SecondsFormat,
+    TimeZone as _, Utc,
 };
 use serde_json::{Value, json};
 
 use super::api::{Api, MAX_PAGES, segment, text};
-use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Repeat, Times, When};
+use super::repeat::{Ends, On, Repeat, from_its_first, week_of, weekday};
+use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Service, Times, When};
 use super::{Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Unsure};
 use super::{around_first, color, deleted, first, join_in, known_zone, knows_who_loses};
 use super::{line, link, one_line, same_address, short, stretch, twice, zones};
@@ -142,25 +143,12 @@ impl Microsoft {
     fn made_from(&self, calendar: &str, draft: &Draft) -> Option<Event> {
         let (from, to) = around_first(draft.start);
         let events = self.events(calendar, from, to).ok()?;
-        let times = first_times(draft);
         events.into_iter().find(|event| {
-            event.mine && event.title == one_line(&draft.title) && (event.start, event.end) == times
+            event.mine
+                && event.title == one_line(&draft.title)
+                && (event.start, event.end) == (draft.start, draft.end)
         })
     }
-}
-
-/// When `draft` is first: made on a weekend to be on every weekday, that is Monday.
-fn first_times(draft: &Draft) -> (When, When) {
-    let days = match draft.start.moment().weekday() {
-        Weekday::Sat if draft.repeat == Repeat::Weekdays => 2,
-        Weekday::Sun if draft.repeat == Repeat::Weekdays => 1,
-        _ => 0,
-    };
-    let later = |when: When| match when {
-        When::Day(day) => When::Day(day + Days::new(days)),
-        When::At(at) => When::At(at + Days::new(days)),
-    };
-    (later(draft.start), later(draft.end))
 }
 
 fn stamp(at: DateTime<Utc>) -> String {
@@ -198,10 +186,10 @@ fn path(id: &str) -> String {
 }
 
 /// A new event, as Graph takes it.
-fn made(draft: &Draft) -> Value {
+fn made(draft: &Draft) -> Result<Value> {
     let zone = here();
     // Only what repeats has to stay at its hour when the clocks change.
-    let zone_of_hours = zone.filter(|_| draft.repeat != Repeat::Never);
+    let zone_of_hours = zone.filter(|_| draft.repeat.is_some());
     let start = time(draft.start, zone, zone_of_hours);
     // The day it starts on in the zone it is said in: that is where the pattern counts from.
     let day = start["dateTime"].as_str().and_then(|at| at.get(..10));
@@ -219,13 +207,14 @@ fn made(draft: &Draft) -> Value {
         "attendees": draft.guests.iter().map(guest).collect::<Vec<_>>(),
     });
     remind(&mut body, draft.reminder);
-    if let Some(pattern) = pattern(draft.repeat, day) {
-        body["recurrence"] = pattern;
+    if let Some(repeat) = &draft.repeat {
+        let here = draft.start.moment().date_naive();
+        body["recurrence"] = pattern(repeat, here, day)?;
     }
     if draft.video {
         body["isOnlineMeeting"] = json!(true);
     }
-    body
+    Ok(body)
 }
 
 /// Only what changes, in the event as it is `now`: a `location` sent takes the place of every
@@ -351,7 +340,8 @@ impl Provider for Microsoft {
     }
 
     fn create(&self, calendar: &str, draft: &Draft) -> Result<Event> {
-        let body = made(draft);
+        let draft = &from_its_first(draft, Service::Microsoft)?;
+        let body = made(draft)?;
         let made = twice(|| {
             self.0.ask(
                 "POST",
@@ -371,7 +361,7 @@ impl Provider for Microsoft {
             answer => answer?,
         };
         let event = self.readable(calendar, &answer)?;
-        if draft.repeat == Repeat::Never {
+        if draft.repeat.is_none() {
             return Ok(event);
         }
         // What was made is the whole series: a change to it would be one to every time.
@@ -554,7 +544,9 @@ fn person(value: &Value) -> Guest {
     }
 }
 
-fn pattern(repeat: Repeat, day: NaiveDate) -> Option<Value> {
+/// `repeat` as Graph's pattern, for an event first on `here`. That day is `day` in the zone
+/// Graph is told: another one only where the zone here has no name and all is said in UTC.
+fn pattern(repeat: &Repeat, here: NaiveDate, day: NaiveDate) -> Result<Value> {
     const DAYS: [&str; 7] = [
         "monday",
         "tuesday",
@@ -564,36 +556,57 @@ fn pattern(repeat: Repeat, day: NaiveDate) -> Option<Value> {
         "saturday",
         "sunday",
     ];
-    let on = DAYS[day.weekday().num_days_from_monday() as usize];
-    let pattern = match repeat {
-        Repeat::Never => return None,
-        Repeat::Daily => json!({"type": "daily", "interval": 1}),
-        Repeat::Weekdays => json!({
+    const WEEKS: [&str; 5] = ["first", "second", "third", "fourth", "last"];
+    let off = (day - here).num_days();
+    // Weeks can be said a day off; the third Tuesday of a month cannot.
+    if off != 0 && !matches!(repeat.on, On::Days | On::Weeks(_)) {
+        return Err(NotAllowed.into());
+    }
+    let named = |day: u8| DAYS[(i64::from(day) + off).rem_euclid(7) as usize];
+    let week = |week: u8| WEEKS[usize::from(week - 1).min(4)];
+    let mut pattern = match &repeat.on {
+        On::Days => json!({"type": "daily"}),
+        On::Weeks(days) => json!({
             "type": "weekly",
-            "interval": 1,
-            "daysOfWeek": &DAYS[..5],
-            "firstDayOfWeek": DAYS[0],
+            "daysOfWeek": days.iter().map(|day| named(*day)).collect::<Vec<_>>(),
+            "firstDayOfWeek": named(repeat.week_start.num_days_from_monday() as u8),
         }),
-        Repeat::Weekly => json!({
-            "type": "weekly",
-            "interval": 1,
-            "daysOfWeek": [on],
-            "firstDayOfWeek": DAYS[0],
+        // It takes a month's last day for the 31st where there is none.
+        On::MonthDates(dates) => json!({
+            "type": "absoluteMonthly",
+            "dayOfMonth": dates.first().map(|date| (*date).min(31)),
         }),
-        Repeat::Monthly => {
-            json!({"type": "absoluteMonthly", "interval": 1, "dayOfMonth": day.day()})
-        }
-        Repeat::Yearly => json!({
+        On::MonthDays { weeks, days } => json!({
+            "type": "relativeMonthly",
+            "daysOfWeek": days.iter().map(|day| named(*day)).collect::<Vec<_>>(),
+            "index": weeks.first().map(|nth| week(*nth)),
+        }),
+        On::YearDate => json!({
             "type": "absoluteYearly",
-            "interval": 1,
             "dayOfMonth": day.day(),
             "month": day.month(),
         }),
+        On::YearDay => json!({
+            "type": "relativeYearly",
+            "daysOfWeek": [named(weekday(day))],
+            "index": week(week_of(day)),
+            "month": day.month(),
+        }),
     };
-    Some(json!({
-        "pattern": pattern,
-        "range": {"type": "noEnd", "startDate": day.to_string()},
-    }))
+    pattern["interval"] = json!(repeat.every);
+    let mut range = json!({"type": "noEnd", "startDate": day.to_string()});
+    match repeat.ends {
+        Ends::Never => {}
+        Ends::On(last) => {
+            range["type"] = json!("endDate");
+            range["endDate"] = json!((last + chrono::Duration::days(off)).to_string());
+        }
+        Ends::After(times) => {
+            range["type"] = json!("numbered");
+            range["numberOfOccurrences"] = json!(times);
+        }
+    }
+    Ok(json!({"pattern": pattern, "range": range}))
 }
 
 /// Outlook's named colours, for a calendar without one of its own.
@@ -617,6 +630,7 @@ mod tests {
     use super::*;
     use crate::calendar::Service;
     use crate::calendar::api::for_tests;
+    use crate::calendar::repeat::{LAST_DATE, LAST_WEEK};
     use crate::fetching::serve::{Reply, Server};
 
     fn microsoft() -> Microsoft {
@@ -875,13 +889,6 @@ mod tests {
         let made = microsoft().create("cal", &draft).unwrap();
         assert_eq!(made.id, "AAMk/1=");
         assert_eq!(sent(&server).len(), 2);
-        let mut weekend = draft.clone();
-        weekend.start = When::Day("2026-12-26".parse().unwrap());
-        weekend.end = When::Day("2026-12-27".parse().unwrap());
-        assert_eq!(first_times(&weekend), (weekend.start, weekend.end));
-        weekend.repeat = Repeat::Weekdays;
-        let monday = "2026-12-28".parse().unwrap();
-        assert_eq!(first_times(&weekend).0, When::Day(monday));
         let mut other = draft.clone();
         other.title = "Another".into();
         let unknown = microsoft().create("cal", &other).unwrap_err();
@@ -906,7 +913,7 @@ mod tests {
                 })
             });
             let mut draft = Draft::of(&microsoft().read("cal", &invited()).unwrap());
-            draft.repeat = Repeat::Weekly;
+            draft.repeat = Some(Repeat::new(1, On::Weeks([1].into())));
             let event = microsoft().create("cal", &draft).unwrap();
             assert_eq!(event.series.as_deref(), Some("master"));
             if is_read {
@@ -1052,13 +1059,72 @@ mod tests {
 
     #[test]
     fn a_repeat_is_graphs_pattern_from_the_first_day() {
-        let start = "2026-12-22".parse().unwrap();
-        assert_eq!(pattern(Repeat::Never, start), None);
-        let weekly = pattern(Repeat::Weekly, start).unwrap();
-        assert_eq!(weekly["pattern"]["daysOfWeek"], json!(["tuesday"]));
-        assert_eq!(weekly["range"]["startDate"], "2026-12-22");
-        let yearly = pattern(Repeat::Yearly, start).unwrap();
+        let start: NaiveDate = "2026-12-22".parse().unwrap();
+        let said = |every, on| pattern(&Repeat::new(every, on), start, start).unwrap();
+        let weekly = said(2, On::Weeks([1, 3].into()));
+        assert_eq!(
+            weekly["pattern"]["daysOfWeek"],
+            json!(["tuesday", "thursday"])
+        );
+        assert_eq!(weekly["pattern"]["interval"], 2);
+        assert_eq!(weekly["pattern"]["firstDayOfWeek"], "monday");
+        assert_eq!(
+            weekly["range"],
+            json!({"type": "noEnd", "startDate": "2026-12-22"})
+        );
+        let monthly = said(1, On::MonthDates([LAST_DATE].into()));
+        assert_eq!(monthly["pattern"]["dayOfMonth"], 31);
+        let monthly = said(
+            1,
+            On::MonthDays {
+                weeks: [LAST_WEEK].into(),
+                days: [4].into(),
+            },
+        );
+        assert_eq!(monthly["pattern"]["type"], "relativeMonthly");
+        assert_eq!(monthly["pattern"]["index"], "last");
+        assert_eq!(monthly["pattern"]["daysOfWeek"], json!(["friday"]));
+        let yearly = said(1, On::YearDate);
         assert_eq!(yearly["pattern"]["month"], 12);
         assert_eq!(yearly["pattern"]["dayOfMonth"], 22);
+        let yearly = said(1, On::YearDay);
+        assert_eq!(yearly["pattern"]["index"], "fourth");
+        assert_eq!(yearly["pattern"]["daysOfWeek"], json!(["tuesday"]));
+    }
+
+    #[test]
+    fn a_repeat_ends_as_graph_says_it() {
+        let start: NaiveDate = "2026-12-22".parse().unwrap();
+        let mut repeat = Repeat::new(1, On::Days);
+        repeat.ends = Ends::On("2027-01-05".parse().unwrap());
+        let range = pattern(&repeat, start, start).unwrap()["range"].clone();
+        assert_eq!(
+            (&range["type"], &range["endDate"]),
+            (&json!("endDate"), &json!("2027-01-05"))
+        );
+        repeat.ends = Ends::After(10);
+        let range = pattern(&repeat, start, start).unwrap()["range"].clone();
+        assert_eq!(range["type"], "numbered");
+        assert_eq!(range["numberOfOccurrences"], 10);
+    }
+
+    #[test]
+    fn a_day_that_is_another_in_utc_keeps_the_same_times() {
+        let here: NaiveDate = "2026-12-22".parse().unwrap();
+        let day = here.succ_opt().unwrap();
+        let weekly = pattern(&Repeat::new(1, On::Weeks([6].into())), here, day).unwrap();
+        assert_eq!(weekly["pattern"]["daysOfWeek"], json!(["monday"]));
+        let monthly = Repeat::new(1, On::MonthDates([22].into()));
+        assert!(pattern(&monthly, here, day).unwrap_err().is::<NotAllowed>());
+    }
+
+    #[test]
+    fn what_graph_cannot_repeat_is_never_sent() {
+        let server = Server::start(&["graph.microsoft.com"]);
+        let mut draft = Draft::of(&microsoft().read("cal", &invited()).unwrap());
+        draft.repeat = Some(Repeat::new(1, On::MonthDates([1, 15].into())));
+        let refused = microsoft().create("cal", &draft).unwrap_err();
+        assert!(refused.is::<NotAllowed>());
+        assert_eq!(server.requests(), 0);
     }
 }

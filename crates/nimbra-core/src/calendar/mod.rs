@@ -6,6 +6,7 @@
 //! - `google`, `microsoft`, `zoho`: each provider's calls, as a `Provider`.
 //! - `kept`: the copy in the encrypted store that opens at once and works offline.
 //! - `planning`: which events overlap, and when everyone asked about is free.
+//! - `repeat`: how a new event comes back, and on which days.
 //!
 //! Invitations go out from the provider: an event saved with guests is sent to them by it,
 //! as are a change, a cancellation and an answer. Everything that asks the network blocks,
@@ -16,6 +17,7 @@ mod google;
 pub mod kept;
 mod microsoft;
 pub mod planning;
+pub mod repeat;
 pub mod signin;
 mod zoho;
 mod zones;
@@ -26,6 +28,7 @@ use anyhow::{Result, anyhow};
 use chrono::{DateTime, Days, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
+pub use repeat::Repeat;
 pub use signin::{Account, Config, Service, SignIn, SignedIn, Tokens, ZohoRegion};
 
 /// When an event starts or ends: a moment, or a whole day wherever one is.
@@ -77,19 +80,6 @@ pub struct Guest {
     pub name: String,
     pub answer: Answer,
     pub optional: bool,
-}
-
-/// How often an event being made comes back.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Repeat {
-    #[default]
-    Never,
-    Daily,
-    /// Monday to Friday.
-    Weekdays,
-    Weekly,
-    Monthly,
-    Yearly,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,8 +183,9 @@ pub struct Draft {
     pub notes: String,
     /// Everyone invited, the user left out. Those already invited keep their answer.
     pub guests: Vec<Guest>,
-    /// Only for a new event: one that exists keeps how it repeats.
-    pub repeat: Repeat,
+    /// `None` for an event that is there once. Only for a new event: one that exists keeps
+    /// how it repeats.
+    pub repeat: Option<Repeat>,
     pub reminder: Option<u32>,
     /// A new event asks the provider for a video link.
     pub video: bool,
@@ -215,7 +206,7 @@ impl Draft {
             place: event.place.clone(),
             notes: event.notes.clone(),
             guests: event.guests.clone(),
-            repeat: Repeat::Never,
+            repeat: None,
             reminder: event.reminder,
             video: false,
         }
@@ -414,7 +405,8 @@ pub trait Provider: Send + Sync {
     fn events(&self, calendar: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Event>>;
 
     /// Makes an event. Its guests get their invitation from the provider. Of a repeating one,
-    /// its first time is returned.
+    /// its first time is returned: on the first day it repeats on from its start.
+    /// `NotAllowed` for a repeat the provider cannot keep (`Repeat::fits`).
     fn create(&self, calendar: &str, draft: &Draft) -> Result<Event>;
 
     /// Changes in `event` (this time of it) what `draft` has otherwise, in the event as it is
@@ -540,11 +532,11 @@ fn first(times: Vec<Event>) -> Option<Event> {
     times.into_iter().min_by_key(|event| event.start.moment())
 }
 
-/// Where that first time is looked for: on a weekday, it can be days after the start.
+/// Where that first time is looked for.
 fn around_first(start: When) -> (DateTime<Utc>, DateTime<Utc>) {
     let start = start.moment().to_utc();
     let day = chrono::Duration::days(1);
-    (start - day, start + day * 8)
+    (start - day, start + day * 2)
 }
 
 /// The start of `text`, up to `most` characters.

@@ -6,7 +6,8 @@ use html2text::render::RichAnnotation;
 use serde_json::{Value, json};
 
 use super::api::{Api, MAX_PAGES, segment, text};
-use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Repeat, Times, When};
+use super::repeat::from_its_first;
+use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Service, Times, When};
 use super::{Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Unsure};
 use super::{around_first, color, deleted, first, join_in, knows_who_loses, line, link};
 use super::{same_address, short};
@@ -103,7 +104,8 @@ impl Google {
             "reminders": reminders(draft.reminder),
             "attendees": guests,
         });
-        if let Some(rule) = rule(draft.repeat) {
+        if let Some(repeat) = &draft.repeat {
+            let rule = repeat.rule(draft.start, Service::Google);
             body["recurrence"] = json!([format!("RRULE:{rule}")]);
         }
         if draft.video {
@@ -310,6 +312,7 @@ impl Provider for Google {
     }
 
     fn create(&self, calendar: &str, draft: &Draft) -> Result<Event> {
+        let draft = &from_its_first(draft, Service::Google)?;
         let body = self.made(calendar, draft);
         let made = twice(|| {
             self.0.ask(
@@ -330,7 +333,7 @@ impl Provider for Google {
             answer => answer?,
         };
         let event = self.readable(calendar, &answer)?;
-        if draft.repeat == Repeat::Never {
+        if draft.repeat.is_none() {
             return Ok(event);
         }
         // What was made is the whole series: a change to it would be one to every time.
@@ -530,18 +533,6 @@ fn guest(guest: &Guest) -> Value {
     value
 }
 
-/// How an event repeats, as iCalendar's RRULE. Zoho takes the same.
-pub(super) fn rule(repeat: Repeat) -> Option<&'static str> {
-    Some(match repeat {
-        Repeat::Never => return None,
-        Repeat::Daily => "FREQ=DAILY",
-        Repeat::Weekdays => "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
-        Repeat::Weekly => "FREQ=WEEKLY",
-        Repeat::Monthly => "FREQ=MONTHLY",
-        Repeat::Yearly => "FREQ=YEARLY",
-    })
-}
-
 /// Whether notes are HTML: one tag that notes are written with is in them. An address or a
 /// sum between `<` and `>` is text.
 fn is_html(notes: &str) -> bool {
@@ -644,6 +635,7 @@ fn close(text: &mut String, open: Option<(&str, usize)>) {
 mod tests {
     use super::*;
     use crate::calendar::api::for_tests;
+    use crate::calendar::repeat::{On, Repeat};
     use crate::calendar::{MOST_IN_A_LINE, Service};
     use crate::fetching::serve::{Reply, Server};
 
@@ -782,7 +774,7 @@ mod tests {
                 email: "leo@example.com".into(),
                 ..Guest::default()
             }],
-            repeat: Repeat::Weekly,
+            repeat: Some(Repeat::new(1, On::Weeks([1].into()))),
             reminder: Some(10),
             video: true,
         }
@@ -807,7 +799,10 @@ mod tests {
         assert_eq!(sent["attendees"][0]["email"], "leo@example.com");
         assert_eq!(sent["attendees"][1]["email"], "ana@example.com");
         assert_eq!(sent["attendees"][1]["responseStatus"], "accepted");
-        assert_eq!(sent["recurrence"], json!(["RRULE:FREQ=WEEKLY"]));
+        assert_eq!(
+            sent["recurrence"],
+            json!(["RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=TU"])
+        );
         assert_eq!(sent["reminders"]["overrides"][0]["minutes"], 10);
         assert!(sent["start"]["timeZone"].is_string());
     }
@@ -857,7 +852,7 @@ mod tests {
                 Some(reply)
             });
             let mut once = draft();
-            once.repeat = Repeat::Never;
+            once.repeat = None;
             match google().create("ana@example.com", &once) {
                 Ok(event) => assert_eq!((event.id.as_str(), there), ("0a1b2c3d", 200)),
                 Err(error) => assert!(error.is::<Unsure>() && there != 200, "{again} {there}"),
