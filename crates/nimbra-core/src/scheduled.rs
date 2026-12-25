@@ -3,8 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::mail;
 use crate::store::Store;
+use crate::{mail, outbox};
 
 const LIST: &str = "scheduled";
 
@@ -35,6 +35,9 @@ pub enum SendReport {
     Unknown,
     /// Not sent, as what is needed to send it only once could not be saved: tried again.
     NotSaved,
+    /// The server said no, and why: still on the list and tried again, for the app to tell
+    /// the user.
+    Refused(String),
     /// Its draft is gone: sent already, or deleted.
     Gone,
 }
@@ -127,7 +130,7 @@ impl SendReport {
         match self {
             Self::Sent(_) => Some(Outcome::Sent),
             Self::Gone => Some(Outcome::Gone),
-            Self::Unknown | Self::NotSaved => None,
+            Self::Unknown | Self::NotSaved | Self::Refused(_) => None,
         }
     }
 }
@@ -176,9 +179,12 @@ fn send_once(
                 Ok(copy) => SendReport::Sent(copy),
                 Err(error) if once && error.is::<mail::MayHaveArrived>() => SendReport::Unknown,
                 Err(error) if mail::is_gone(&error) => SendReport::Gone,
-                Err(_) => {
+                Err(error) => {
                     store.remove(&name);
-                    return None;
+                    let waits = outbox::failed(&error) == outbox::Failed::Offline
+                        || error.is::<mail::RateLimited>()
+                        || error.is::<mail::SignedOut>();
+                    return (once && !waits).then(|| SendReport::Refused(format!("{error:#}")));
                 }
             }
         }
@@ -381,6 +387,19 @@ mod tests {
             send_once(&store, "draft", true, || panic!("duplicate")),
             None
         );
+    }
+
+    #[test]
+    fn a_refused_message_stays_on_the_list_and_says_why() {
+        let store = queued();
+        let refused = || Err(anyhow::anyhow!("550 no such mailbox"));
+        let said = SendReport::Refused("550 no such mailbox".into());
+        assert_eq!(send_once(&store, "draft", true, refused), Some(said));
+        // Offline is no refusal, and `send` says nothing of one, as before.
+        let offline = || Err(anyhow::anyhow!(mail::Offline));
+        assert_eq!(send_once(&store, "draft", true, offline), None);
+        assert_eq!(send_once(&store, "draft", false, refused), None);
+        assert_eq!(list(&store).len(), 1);
     }
 
     #[test]

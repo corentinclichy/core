@@ -4,6 +4,23 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+
+- `scheduled::SendReport` has a new case, `Refused(why)`, so code that matches it must take it in. See Changed. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Added
+
+- `Store::clear_mail_soon` clears an account's kept mail and leaves what no server has. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Changed
+
+- A scheduled message the server refuses says why (`SendReport::Refused`), where it was tried again in silence. It stays on the schedule. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Fixed
+
+- Clearing the mail kept on the device leaves messages waiting to be sent, messages to send later, changes waiting for the connection, snoozes and reminders. They were deleted with it. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- A record that the disk would not give is no longer replaced by an empty one with the newest change alone (the offline queue, the send-later list). Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.128] - 2026-12-25
 
 ### Added
