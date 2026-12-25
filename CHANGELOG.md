@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.127] - 2026-12-25
+
 ### Changed
 
 - **A brand's logo comes from its main domain only.** `bimi::logo` looked up the subdomain a message was sent from first, so a sender using one subdomain per recipient could tell who had received their mail, and when. It now asks only for the organisational domain, once for all of its subdomains, and needs a DMARC policy enforced for those too. The few brands with a logo on a subdomain alone, such as Target, show none.
