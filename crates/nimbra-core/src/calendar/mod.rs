@@ -509,6 +509,13 @@ pub trait Provider: Send + Sync {
         Err(NotAllowed.into())
     }
 
+    /// Whether the notes of `event` are, as they are by now, no more than the text read of
+    /// them: other ones can take their place without a link, a style or a list being lost.
+    /// `update` refuses to write over any others (`NotAllowed`).
+    fn notes_are_text(&self, _event: &Event) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Moves `event`, every time of a repeating one, to another `calendar` of the account.
     /// Nobody is told (`moving::relocate`, which asks `ways` first).
     fn move_to(&self, _event: &Event, _calendar: &str) -> Result<Event> {

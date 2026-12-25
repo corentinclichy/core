@@ -209,10 +209,9 @@ pub(super) fn is_blank(value: &Value) -> bool {
 /// Whether notes kept as HTML are no more than the text read of them: no picture, link, list
 /// or style. Without any text (`has_text`), how it would look is nothing to lose.
 pub(super) fn is_only_text(html: &str, has_text: bool) -> bool {
-    // What Exchange writes over notes it was given as text.
-    if html.contains("<!-- converted from text -->") {
-        return true;
-    }
+    // What Exchange writes over notes it was given as text, with a look of its own. Someone
+    // can have styled them since.
+    let was_text = html.contains("<!-- converted from text -->");
     let body = match html.split_once("</head>") {
         Some((_, body)) => body,
         None => html,
@@ -226,6 +225,7 @@ pub(super) fn is_only_text(html: &str, has_text: bool) -> bool {
         let is_named = |names: &[&str]| names.iter().any(|known| known.eq_ignore_ascii_case(name));
         let is_plain = is_named(&["html", "body", "div", "p", "br"]);
         match has_text {
+            _ if was_text => is_plain || is_named(&["span", "font", "a", "!--"]),
             true => is_plain && !tag.to_ascii_lowercase().contains("style="),
             false => is_plain || is_named(&["span", "font"]),
         }
