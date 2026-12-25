@@ -2376,10 +2376,17 @@ pub struct Client {
     /// the server. The next save (or send) of the same draft takes them out
     /// (`take_out_unconfirmed`).
     unconfirmed_drafts: Mutex<Vec<(DraftOf, String)>>,
+    /// Drafts saved over or discarded whose removal broke off (`remove_draft`): taken out
+    /// by the next save or discard of a draft (`take_out_left`).
+    left_drafts: Mutex<Vec<String>>,
     /// Tests: the next this many draft saves or looks have their connection cut
     /// (`cut_for_test`).
     #[cfg(test)]
     cut: std::sync::atomic::AtomicU32,
+    /// Tests: the next this many draft removals have their connection cut
+    /// (`cut_for_test`).
+    #[cfg(test)]
+    cut_removal: std::sync::atomic::AtomicU32,
 }
 
 /// `Client::categorised`: the contacts' generation, and by thread its fingerprint and
@@ -2667,8 +2674,11 @@ impl Client {
             split: std::sync::atomic::AtomicBool::new(false),
             categorised: Mutex::default(),
             unconfirmed_drafts: Mutex::default(),
+            left_drafts: Mutex::default(),
             #[cfg(test)]
             cut: Default::default(),
+            #[cfg(test)]
+            cut_removal: Default::default(),
         }
     }
 
@@ -6899,11 +6909,17 @@ impl Client {
     /// `cut` asks for it.
     #[cfg(test)]
     fn cut_for_test(&self, connection: &mut Connection) -> Result<()> {
-        let left = self.cut.load(Ordering::Relaxed);
+        Self::cut_by(&self.cut, connection)
+    }
+
+    /// Tests: `cut_for_test`, while `counter` asks for it.
+    #[cfg(test)]
+    fn cut_by(counter: &std::sync::atomic::AtomicU32, connection: &mut Connection) -> Result<()> {
+        let left = counter.load(Ordering::Relaxed);
         if left == 0 {
             return Ok(());
         }
-        self.cut.store(left - 1, Ordering::Relaxed);
+        counter.store(left - 1, Ordering::Relaxed);
         if let Some(socket) = &connection.socket {
             let _ = socket.shutdown(std::net::Shutdown::Both);
         }
@@ -6929,12 +6945,47 @@ impl Client {
     /// in Drafts. One Nimbra saved that is not under its UID any more is found by the
     /// Message-ID it was saved with, which every save makes anew, so no other draft (nor a
     /// later save of this one) is taken.
+    ///
+    /// One whose removal broke off (the connection dropped once the draft saved over it was
+    /// stored) is kept for `take_out_left`: it stayed in Drafts beside the newer save.
     fn remove_draft(&self, id: &str) -> Result<()> {
+        let removed = self.remove_draft_now(id);
+        if let Err(error) = &removed
+            && broken(error)
+        {
+            let mut left = self.left_drafts.lock().unwrap();
+            if !left.iter().any(|key| key == id) {
+                left.truncate(SAVED_DRAFTS_KEPT - 1);
+                left.push(id.to_string());
+            }
+        }
+        removed
+    }
+
+    /// Takes out the drafts whose removal broke off (`remove_draft`). Once the connection
+    /// breaks again, that one and the rest stay for the next time: each would wait for a
+    /// server that does not answer.
+    fn take_out_left(&self) {
+        let mut left = std::mem::take(&mut *self.left_drafts.lock().unwrap()).into_iter();
+        for id in left.by_ref() {
+            if self.remove_draft(&id).is_err_and(|error| broken(&error)) {
+                break;
+            }
+        }
+        self.left_drafts.lock().unwrap().extend(left);
+    }
+
+    fn remove_draft_now(&self, id: &str) -> Result<()> {
         let (folder, validity, uid) = parse_key(id)?;
         let message_id = self.draft_message_id(id);
         self.with(false, |connection| {
+            #[cfg(test)]
+            Self::cut_by(&self.cut_removal, connection)?;
             let mailbox = Self::select(connection, &folder)?;
-            if mailbox.uid_validity.is_some_and(|v| v != validity) {
+            // Drafts made anew (another UIDVALIDITY): a draft Nimbra saved may be there all
+            // the same under another UID, and is looked for by its Message-ID.
+            let renumbered = mailbox.uid_validity.is_some_and(|v| v != validity);
+            if renumbered && message_id.is_none() {
                 bail!(crate::mail::Answered::gone(
                     "That draft is not here any more."
                 ));
@@ -6954,7 +7005,11 @@ impl Client {
             // out by its own, as before.
             let uid = match &message_id {
                 Some(message_id) => {
-                    let here = connection.session.uid_search(format!("UID {uid}"))?;
+                    let here = if renumbered {
+                        Default::default()
+                    } else {
+                        connection.session.uid_search(format!("UID {uid}"))?
+                    };
                     if here.contains(&uid) {
                         uid
                     } else {
@@ -8322,6 +8377,7 @@ impl Provider for Client {
         if let Some(old) = id {
             let _ = self.remove_draft(old);
         }
+        self.take_out_left();
         self.take_out_unconfirmed(id, outgoing);
         self.writes.fetch_add(1, Ordering::Relaxed);
         self.drafts_changed();
@@ -8377,6 +8433,7 @@ impl Provider for Client {
     }
 
     fn delete_draft(&self, id: &str) -> Result<()> {
+        self.take_out_left();
         self.remove_draft(id)?;
         self.drafts_changed();
         Ok(())
@@ -21153,6 +21210,324 @@ mod live {
         c.raw.lock().unwrap().clear();
         let sent = c.kept_files(Some(&id), &edit("Sent")).unwrap();
         assert_eq!(sent[0].bytes, b"the plan");
+    }
+
+    /// How many messages the server holds in this folder.
+    fn held_in(c: &Client, folder: &str) -> u32 {
+        c.with(false, |x| {
+            Ok(x.session.status(folder, "(MESSAGES)")?.exists)
+        })
+        .unwrap()
+    }
+
+    /// A draft saved over, whose earlier copy could not be taken out (the connection broke
+    /// right after the new one was stored): that copy is taken out by the next save or
+    /// discard of a draft, and the user is not left with the draft twice in Drafts.
+    #[test]
+    #[ignore]
+    fn live_xdraft_an_earlier_copy_left_by_a_broken_removal_is_taken_out_later() {
+        let user = format!("xleft{}@example.org", std::process::id());
+        let c = client(&user);
+        let draft = |subject: &str| Outgoing {
+            to: "ana@example.com".into(),
+            subject: subject.into(),
+            body: "Hello".into(),
+            ..Default::default()
+        };
+        let first = c.save_draft(None, &draft("Plan")).unwrap();
+        // Its removal breaks off, and so does the try again right after.
+        c.cut_removal.store(2, Ordering::Relaxed);
+        let second = c.save_draft(Some(&first.id), &draft("Plan v2")).unwrap();
+        // The new copy is saved; the earlier one could not be taken out just now.
+        assert_eq!(held_in(&c, "Drafts"), 2);
+        // The next save takes it out.
+        let third = c.save_draft(Some(&second.id), &draft("Plan v3")).unwrap();
+        assert_eq!(
+            held_in(&c, "Drafts"),
+            1,
+            "the earlier copy stayed in Drafts"
+        );
+        let (rows, _) = c.threads_page(View::Drafts, None, 30, None).unwrap();
+        let subjects: Vec<&str> = rows.iter().map(|r| r.subject.as_str()).collect();
+        assert_eq!(subjects, ["Plan v3"]);
+
+        // A discard that broke: the next save of another draft takes it out.
+        c.cut_removal.store(1, Ordering::Relaxed);
+        assert!(c.delete_draft(&third.id).is_err());
+        assert_eq!(held_in(&c, "Drafts"), 1);
+        c.save_draft(None, &draft("Other")).unwrap();
+        assert_eq!(
+            held_in(&c, "Drafts"),
+            1,
+            "the discarded draft stayed in Drafts"
+        );
+    }
+
+    /// A draft's every field comes back as it was saved: addresses, an alias as sender,
+    /// the message it answers, non-ASCII and emoji, long lines, lines that start with a
+    /// dot or "From ", HTML.
+    #[test]
+    #[ignore]
+    fn live_xdraft_round_trip_keeps_every_field() {
+        let user = format!("xround{}@example.org", std::process::id());
+        let c = client(&user);
+        put(
+            &c,
+            "INBOX",
+            &mail("<orig@x>", "Café", "References: <root@x>\r\n", "Hi"),
+            false,
+        );
+        let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let thread = rows[0].id.clone();
+        let long = "word ".repeat(500);
+        let body = format!(
+            "Grüße 👋 \u{4f60}\u{597d}\n.\n.leading dot\nFrom here on\n{long}\n  indented\n\nend"
+        );
+        let out = Outgoing {
+            to: "\"Lima, Ana\" <ana@example.com>, bo@example.com".into(),
+            cc: "Çelik <cy@example.com>".into(),
+            bcc: "hidden@example.com".into(),
+            subject: "Re: Café ☕ — naïve façade 日本語 subject that is long enough to fold over"
+                .into(),
+            body: body.clone(),
+            html: Some(format!(
+                "<p>Grüße 👋</p><p>{long}</p><blockquote>quoted</blockquote>"
+            )),
+            reply: Some(crate::mail::ReplyTo {
+                thread_id: thread.clone(),
+                message_id: "<orig@x>".into(),
+                references: vec!["<root@x>".into()],
+            }),
+            from: Some(Person {
+                name: "Zoë Alias".into(),
+                address: "alias@example.org".into(),
+            }),
+            ..Default::default()
+        };
+        let saved = c.save_draft(None, &out).unwrap();
+        let back = c.draft(&saved.id).unwrap();
+        assert_eq!(back.subject, out.subject);
+        assert!(
+            back.to.contains("ana@example.com") && back.to.contains("bo@example.com"),
+            "{}",
+            back.to
+        );
+        assert_eq!(back.cc, "cy@example.com");
+        assert_eq!(back.bcc, "hidden@example.com");
+        let from = back.from.clone().unwrap();
+        assert_eq!(
+            (from.name.as_str(), from.address.as_str()),
+            ("Zoë Alias", "alias@example.org")
+        );
+        let reply = back.reply.clone().unwrap();
+        assert_eq!(reply.message_id, "<orig@x>");
+        assert_eq!(reply.references, ["<root@x>"]);
+        assert_eq!(back.body.trim_end(), body.trim_end(), "body changed");
+        let html = back.html.clone().unwrap();
+        assert!(
+            html.contains("Grüße 👋") && html.contains(long.trim()),
+            "{html}"
+        );
+        assert!(html.contains("quoted"), "{html}");
+        // Listed with its conversation, and in Drafts.
+        let (drafts, _) = c.threads_page(View::Drafts, None, 30, None).unwrap();
+        assert!(
+            drafts.iter().any(|r| r.id == thread),
+            "not in its thread in Drafts"
+        );
+        let messages = c.thread(&thread).unwrap();
+        assert_eq!(
+            messages.len(),
+            2,
+            "the reply draft is not in its conversation"
+        );
+        let picked = c.draft_for_thread(&thread).unwrap();
+        assert_eq!(picked.subject, out.subject);
+        // Saved over many times: one copy, as it was.
+        let mut id = saved.id;
+        for _ in 0..8 {
+            id = c.save_draft(Some(&id), &out).unwrap().id;
+        }
+        assert_eq!(held_in(&c, "Drafts"), 1);
+        let back = c.draft(&id).unwrap();
+        assert_eq!(back.body.trim_end(), body.trim_end());
+        assert_eq!(back.bcc, "hidden@example.com");
+    }
+
+    /// A draft with no subject, saved over and over: one copy.
+    #[test]
+    #[ignore]
+    fn live_xdraft_without_subject_saved_over_is_kept_once() {
+        let user = format!("xempty{}@example.org", std::process::id());
+        let c = client(&user);
+        let out = Outgoing {
+            body: "just a note".into(),
+            ..Default::default()
+        };
+        let mut id = c.save_draft(None, &out).unwrap().id;
+        for _ in 0..10 {
+            id = c.save_draft(Some(&id), &out).unwrap().id;
+        }
+        assert_eq!(held_in(&c, "Drafts"), 1);
+        let back = c.draft(&id).unwrap();
+        assert_eq!(back.subject, "");
+        assert_eq!(back.body.trim_end(), "just a note");
+    }
+
+    /// Two reply drafts in one thread: the newest is the one opened.
+    #[test]
+    #[ignore]
+    fn live_xdraft_for_thread_picks_the_newest() {
+        let user = format!("xnewest{}@example.org", std::process::id());
+        let c = client(&user);
+        put(&c, "INBOX", &mail("<o2@x>", "Topic", "", "Hi"), false);
+        let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let thread = rows[0].id.clone();
+        let reply = |body: &str| Outgoing {
+            to: "ana@example.com".into(),
+            subject: "Re: Topic".into(),
+            body: body.into(),
+            reply: Some(crate::mail::ReplyTo {
+                thread_id: thread.clone(),
+                message_id: "<o2@x>".into(),
+                references: vec![],
+            }),
+            ..Default::default()
+        };
+        c.save_draft(None, &reply("older")).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        c.save_draft(None, &reply("newer")).unwrap();
+        assert_eq!(
+            c.draft_for_thread(&thread).unwrap().body.trim_end(),
+            "newer"
+        );
+    }
+
+    /// A Drafts folder whose name is not ASCII (modified UTF-7 on the wire).
+    #[test]
+    #[ignore]
+    fn live_xdraft_in_a_non_ascii_drafts_folder() {
+        let user = format!("xutf7{}@example.org", std::process::id());
+        let label = client(&user).create_label("Entwürfe ✉").unwrap();
+        let mut chosen = crate::settings::Mailboxes::default();
+        chosen.set(crate::mail::Role::Drafts, Some(&label.id));
+        let c = client(&user).with_mailboxes(chosen);
+        let out = |s: &str| Outgoing {
+            to: "ana@example.com".into(),
+            subject: s.into(),
+            body: "x".into(),
+            ..Default::default()
+        };
+        let first = c.save_draft(None, &out("Eins")).unwrap();
+        let encoded = folder_of_label(&label.id).unwrap();
+        assert_eq!(held_in(&c, &encoded), 1);
+        assert_eq!(c.draft(&first.id).unwrap().subject, "Eins");
+        let second = c.save_draft(Some(&first.id), &out("Zwei")).unwrap();
+        assert_eq!(held_in(&c, &encoded), 1);
+        assert_eq!(held_in(&c, "Drafts"), 0);
+        let (rows, _) = c.threads_page(View::Drafts, None, 30, None).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.subject.as_str()).collect::<Vec<_>>(),
+            ["Zwei"]
+        );
+        c.delete_draft(&second.id).unwrap();
+        assert_eq!(held_in(&c, &encoded), 0);
+    }
+
+    /// Discarding a draft another app already took out; saving over one.
+    #[test]
+    #[ignore]
+    fn live_xdraft_gone_elsewhere_is_no_error() {
+        let user = format!("xgone{}@example.org", std::process::id());
+        let c = client(&user);
+        let other = client(&user);
+        let out = |s: &str| Outgoing {
+            to: "ana@example.com".into(),
+            subject: s.into(),
+            body: "x".into(),
+            ..Default::default()
+        };
+        let wipe = || {
+            other
+                .with(false, |x| {
+                    Client::select(x, "Drafts")?;
+                    expunge_set(x, "1:*")
+                })
+                .unwrap();
+        };
+        let a = c.save_draft(None, &out("A")).unwrap();
+        c.threads_page(View::Drafts, None, 30, None).unwrap();
+        wipe();
+        c.delete_draft(&a.id).unwrap();
+        let b = c.save_draft(None, &out("B")).unwrap();
+        wipe();
+        let b2 = c.save_draft(Some(&b.id), &out("B2")).unwrap();
+        assert_eq!(held_in(&c, "Drafts"), 1);
+        assert_eq!(c.draft(&b2.id).unwrap().subject, "B2");
+    }
+
+    /// Drafts made anew (another UIDVALIDITY) between a save and the save over it, the
+    /// earlier copy brought along under a new UID: saving over it leaves one copy.
+    #[test]
+    #[ignore]
+    fn live_xdraft_saved_over_after_uidvalidity_changed_is_kept_once() {
+        let user = format!("xvalidity{}@example.org", std::process::id());
+        let c = client(&user);
+        let other = client(&user);
+        let out = |s: &str| Outgoing {
+            to: "ana@example.com".into(),
+            subject: s.into(),
+            body: "x".into(),
+            ..Default::default()
+        };
+        let first = c.save_draft(None, &out("First")).unwrap();
+        other
+            .with(false, |x| {
+                Client::select(x, "Drafts")?;
+                let raw = x.session.uid_fetch("1:*", "BODY.PEEK[]")?;
+                let raw = raw.iter().next().unwrap().body().unwrap().to_vec();
+                x.session.select("INBOX")?;
+                x.session.rename("Drafts", "Old drafts")?;
+                x.session.create("Drafts")?;
+                x.session
+                    .append("Drafts", &raw)
+                    .flag(::imap::types::Flag::Draft)
+                    .finish()?;
+                Ok(())
+            })
+            .unwrap();
+        // As after a reconnect: the server's Drafts were made anew meanwhile.
+        *c.connection.lock().unwrap() = None;
+        let second = c.save_draft(Some(&first.id), &out("Second")).unwrap();
+        assert_eq!(held_in(&c, "Drafts"), 1, "the earlier copy stayed");
+        assert_eq!(c.draft(&second.id).unwrap().subject, "Second");
+    }
+
+    /// Saving while IDLE listens.
+    #[test]
+    #[ignore]
+    fn live_xdraft_saved_while_idle_listens() {
+        let user = format!("xidle{}@example.org", std::process::id());
+        let c = client(&user);
+        c.threads_page(View::Drafts, None, 30, None).unwrap();
+        c.sync_watched(true).unwrap();
+        c.watch.listening(true);
+        let out = |s: &str| Outgoing {
+            to: "ana@example.com".into(),
+            subject: s.into(),
+            body: "x".into(),
+            ..Default::default()
+        };
+        let a = c.save_draft(None, &out("Idle A")).unwrap();
+        let b = c.save_draft(Some(&a.id), &out("Idle B")).unwrap();
+        let (rows, _) = c.threads_page(View::Drafts, None, 30, None).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.subject.as_str()).collect::<Vec<_>>(),
+            ["Idle B"]
+        );
+        c.delete_draft(&b.id).unwrap();
+        let (rows, _) = c.threads_page(View::Drafts, None, 30, None).unwrap();
+        assert!(rows.is_empty());
     }
 
     /// The same mail twice in the inbox (imported again, or delivered twice), on a server
