@@ -2874,10 +2874,14 @@ impl Client {
     }
 
     /// Keeps a message that was not sent as a draft: over the one it had or, if that is
-    /// gone, as a new one.
+    /// gone, as a new one. Not as a new one when the save over it failed with the draft
+    /// still there, saved over or not (offline, Gmail failing or its answer lost, the rate
+    /// limit): both would stay in Drafts. It fails then, and is kept again later.
     pub fn keep_as_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
         match self.save_draft(id, outgoing) {
-            Err(error) if id.is_some() && !error.is::<Offline>() => self.save_draft(None, outgoing),
+            Err(error) if id.is_some() && !may_still_be_there(&error) => {
+                self.save_draft(None, outgoing)
+            }
             result => result,
         }
     }
@@ -3769,6 +3773,17 @@ fn gone_draft(error: anyhow::Error) -> anyhow::Error {
             || (answer.code == 400 && answer.text.to_lowercase().contains("not a draft"))
     });
     if gone { DraftGone.into() } else { error }
+}
+
+/// Whether a failed save over a draft leaves it where it was, saved over or not: nothing
+/// reached Gmail, Gmail asked to wait, or it failed or its answer never came
+/// (`keep_as_draft`).
+fn may_still_be_there(error: &anyhow::Error) -> bool {
+    retry_later(error)
+        || error.is::<MayHaveArrived>()
+        || error
+            .downcast_ref::<Answered>()
+            .is_some_and(|answer| answer.code >= 500 || answer.code == 408)
 }
 
 /// Whether any of a thread's messages, as (in Sent, when in ms), was sent at or after
@@ -6521,6 +6536,58 @@ mod tests {
         assert!(!gone_draft(answer(400, "Invalid To header")).is::<DraftGone>());
         assert!(!gone_draft(answer(500, "Backend Error")).is::<DraftGone>());
         assert!(!gone_draft(Offline.into()).is::<DraftGone>());
+    }
+
+    #[test]
+    fn a_message_kept_over_a_draft_gmail_failed_to_save_is_not_kept_twice() {
+        use crate::fetching::serve::{Reply, Server};
+        crate::testing::keychain_in_memory();
+        let server = Server::start(&["oauth2.googleapis.com", "gmail.googleapis.com"]);
+        server.reply(
+            "/token",
+            Reply::json(
+                200,
+                &serde_json::json!({"access_token": "fresh", "expires_in": 3600}),
+            ),
+        );
+        server.handle(|asked| {
+            let failed = |code, message: &str| {
+                Reply::json(code, &serde_json::json!({"error": {"message": message}}))
+            };
+            Some(match (asked.method.as_str(), asked.path.as_str()) {
+                ("PUT", "/gmail/v1/users/me/drafts/r-busy") => failed(500, "Backend Error"),
+                ("PUT", "/gmail/v1/users/me/drafts/r-slow") => failed(503, "Unavailable"),
+                ("PUT", "/gmail/v1/users/me/drafts/r-gone") => failed(404, "Not found"),
+                ("POST", "/gmail/v1/users/me/drafts") => Reply::json(
+                    200,
+                    &serde_json::json!({"id": "r-new", "message": {"id": "m9", "threadId": "t9"}}),
+                ),
+                _ => return None,
+            })
+        });
+        let client = Client::new(Config::new("id", None).unwrap(), "r".into(), "e41".into());
+        let outgoing = Outgoing {
+            to: "ana@example.com".into(),
+            subject: "Kept".into(),
+            body: "Hello".into(),
+            ..Outgoing::default()
+        };
+        let created = || {
+            server
+                .log()
+                .iter()
+                .filter(|a| a.method == "POST" && a.path == "/gmail/v1/users/me/drafts")
+                .count()
+        };
+        // Gmail failed: the draft may still be there (saved over or not), so no second one.
+        for id in ["r-busy", "r-slow"] {
+            assert!(client.keep_as_draft(Some(id), &outgoing).is_err());
+        }
+        assert_eq!(created(), 0);
+        // The draft is gone: kept as a new one.
+        let kept = client.keep_as_draft(Some("r-gone"), &outgoing).unwrap();
+        assert_eq!(kept.id, "r-new");
+        assert_eq!(created(), 1);
     }
 
     #[test]

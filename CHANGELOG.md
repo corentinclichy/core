@@ -28,6 +28,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **On IMAP accounts, a draft no longer shows twice** after the connection dropped while it was saved or discarded. The copy left behind is taken out at the next save. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **On JMAP accounts, a draft is not lost when the server refuses to save it**, as when the mailbox is full. The saved one was deleted all the same. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **On JMAP accounts, a draft already sent or discarded on another device is not sent again.** Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On Gmail and JMAP accounts, a draft is no longer kept twice** when the server's answer to a save was lost. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.129] - 2026-12-25
 

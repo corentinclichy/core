@@ -188,11 +188,25 @@ impl Client {
         let imported = batch.add(
             "Email/import",
             json!({ "accountId": account, "emails": { "d": {
-                "blobId": blob, "mailboxIds": { drafts: true },
+                "blobId": blob, "mailboxIds": { drafts.clone(): true },
                 "keywords": { "$draft": true, "$seen": true } } } }),
         );
         self.wrote();
-        let answers = self.call(&batch)?;
+        let answers = match self.call(&batch) {
+            Ok(answers) => answers,
+            // The request broke off, timed out or failed once the draft may have reached
+            // the server, which may have stored it all the same. It is looked for in Drafts
+            // by its Message-ID, which every save makes anew: there, it is saved, and the
+            // next save is over it rather than beside it (as IMAP's `saved_after_all`). Not
+            // there, or not to be looked for: `lost`, and the old draft is kept.
+            Err(lost) if lost.is::<MayHaveArrived>() => {
+                let Ok(Some(email)) = self.draft_by_message_id(&drafts, &message_id) else {
+                    return Err(lost);
+                };
+                return Ok(self.saved(email, message_id, old));
+            }
+            Err(error) => return Err(error),
+        };
         let answer = answers.of(&imported, "Email/import")?;
         if let Some((_, refused)) = refusal(answer, "notCreated") {
             return Err(refused.into());
@@ -214,6 +228,12 @@ impl Client {
                 .to_string(),
             ..Email::default()
         };
+        Ok(self.saved(email, message_id, old))
+    }
+
+    /// A draft saved as `email`, over `old`. Blocking (network: one request to delete the
+    /// old one; writes the index).
+    fn saved(&self, email: Email, message_id: String, old: Option<String>) -> SavedDraft {
         // Deleted only once the new one is saved: in the same request, a save the server
         // refused (over its quota, say) took the draft's only copy with it. A deletion that
         // fails leaves it in Drafts beside the new one, which is saved all the same (as
@@ -228,11 +248,34 @@ impl Client {
         // (a thread of its own: every save has a Message-ID of its own) is said to change.
         self.learn(std::slice::from_ref(&email));
         self.save_index();
-        Ok(SavedDraft {
+        SavedDraft {
             id: email.id,
             message_id,
             thread_id: email.thread_id,
-        })
+        }
+    }
+
+    /// The draft in Drafts with this Message-ID, if there is one: its id and thread.
+    /// Blocking (network: one request).
+    fn draft_by_message_id(&self, drafts: &str, message_id: &str) -> Result<Option<Email>> {
+        let account = self.account_id()?;
+        let mut batch = Batch::new();
+        let query = batch.add(
+            "Email/query",
+            json!({ "accountId": account, "filter": { "operator": "AND", "conditions": [
+                { "inMailbox": drafts },
+                { "header": ["Message-ID", message_id] },
+            ] }, "limit": 1 }),
+        );
+        let got = batch.add(
+            "Email/get",
+            json!({ "accountId": account, "#ids": back(&query, "Email/query", "/ids"),
+                "properties": ["id", "threadId", "mailboxIds"] }),
+        );
+        let answers = self.call(&batch)?;
+        Ok(emails_in(answers.of(&got, "Email/get")?)
+            .into_iter()
+            .find(|email| email.is_in(drafts) && super::is_id(&email.id)))
     }
 
     /// Sends a message (`Provider::send_message`). Blocking (network: the upload, then

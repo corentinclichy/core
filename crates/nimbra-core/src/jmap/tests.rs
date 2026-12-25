@@ -1682,6 +1682,45 @@ fn a_save_whose_old_draft_could_not_be_deleted_is_still_saved() {
 }
 
 #[test]
+fn a_save_whose_answer_never_came_is_found_in_drafts_and_not_made_twice() {
+    let fake = Fake::start();
+    let client = fake.client();
+    let drafts = || {
+        let model = fake.model();
+        let drafts = model.role("drafts");
+        model
+            .emails
+            .values()
+            .filter(|m| m.mailboxes.contains(&drafts))
+            .map(|m| m.id.clone())
+            .collect::<Vec<_>>()
+    };
+    let first = client
+        .save_draft(None, &outgoing("ana@x.test", "Plan"))
+        .unwrap();
+    // The old draft read, then the import carried out and its answer lost.
+    fake.model().after_request = Some(|model| model.trouble = Some(Trouble::DropAnswer));
+    let second = client
+        .save_draft(Some(&first.id), &outgoing("ana@x.test", "Plan B"))
+        .unwrap();
+    assert_eq!(drafts(), std::slice::from_ref(&second.id));
+    assert_eq!(client.draft(&second.id).unwrap().subject, "Plan B");
+    assert!(!second.thread_id.is_empty());
+    // The next save is over that one: still one draft.
+    let third = client
+        .save_draft(Some(&second.id), &outgoing("ana@x.test", "Plan C"))
+        .unwrap();
+    assert_eq!(drafts(), std::slice::from_ref(&third.id));
+    // An import the server failed is not in Drafts: the save fails, and the draft stays.
+    fake.model().after_request = Some(|model| model.trouble = Some(Trouble::Status(503)));
+    let error = client
+        .save_draft(Some(&third.id), &outgoing("ana@x.test", "Plan D"))
+        .unwrap_err();
+    assert!(error.is::<MayHaveArrived>(), "{error:#}");
+    assert_eq!(drafts(), std::slice::from_ref(&third.id));
+}
+
+#[test]
 fn a_message_that_is_not_a_draft_is_never_taken_for_one() {
     let fake = Fake::start();
     let (ana, _, _) = three_threads(&fake);
