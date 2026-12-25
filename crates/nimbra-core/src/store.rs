@@ -484,6 +484,20 @@ impl Store {
         Store::open_with(other.dir.clone(), &[9; 32], Writer::new()).unwrap()
     }
 
+    /// What a launch would find had the app been killed now: a copy of what is on disk,
+    /// without what waits to be written.
+    #[cfg(test)]
+    pub(crate) fn temp_killed(&self) -> Self {
+        let name = format!("nimbra-test-{}", random_suffix().unwrap());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in std::fs::read_dir(&self.dir).unwrap().flatten() {
+            // One may be renamed into place meanwhile.
+            let _ = std::fs::copy(file.path(), dir.join(file.file_name()));
+        }
+        Store::open_with(dir, &[9; 32], Writer::new()).unwrap()
+    }
+
     /// Saves a record under `name`, replacing any previous one, after what was handed to
     /// the writer for it. Blocking.
     pub fn save<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {

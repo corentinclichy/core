@@ -741,16 +741,26 @@ impl Provider for Fake {
         self.kept_copies.store(0, Ordering::SeqCst);
         Some(crate::mail::SentCopy::Confirmed)
     }
-    /// A message row's id deletes that message alone.
+    /// A message row's id deletes that message alone. Of a thread partly in Trash (or
+    /// Spam), what is there; one with nothing there goes whole, standing for another device.
     fn delete_thread(&self, id: &str) -> Result<()> {
         self.online()?;
         let thread = crate::mail::thread_of_row(id).to_string();
+        let one = crate::mail::message_row(id).is_some();
+        let of = self.messages_of(&thread);
+        let bin = ["TRASH", "SPAM"]
+            .into_iter()
+            .find(|bin| of.iter().any(|m| m.labels.iter().any(|l| l == bin)));
+        let partly = bin.filter(|bin| !of.iter().all(|m| m.labels.iter().any(|l| l == bin)));
         locked(&self.messages).retain(|m| {
-            m.id != id
-                && (crate::mail::message_row(id).is_some()
-                    || crate::mail::thread_of_row(&m.id) != id)
+            let asked = match partly {
+                _ if one => m.id == id,
+                Some(bin) => m.labels.iter().any(|l| l == bin),
+                None => true,
+            };
+            crate::mail::thread_of_row(&m.id) != thread || !asked
         });
-        if crate::mail::message_row(id).is_some() {
+        if one || partly.is_some() {
             self.regroup(&thread);
         } else {
             locked(&self.threads).retain(|t| t.id != id);

@@ -663,6 +663,24 @@ fn a_kept_conversation_shows_in_each_mailbox_what_that_mailbox_shows() {
 }
 
 #[test]
+fn what_is_deleted_for_good_leaves_the_store_unless_some_of_it_stays() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX", "TRASH"], 1_000), ("b", &["TRASH"], 900)]);
+    fake.threads.lock().unwrap()[0].message_labels =
+        vec![vec!["TRASH".into()], vec!["INBOX".into()]];
+    page(&*fake, &db, View::Trash, None, None, 10).unwrap();
+    // A reply of the first is in the inbox: deleting leaves it.
+    assert!(!db.forget_deleted("a").unwrap());
+    assert!(db.forget_deleted("b").unwrap());
+    let left = db.page(View::Trash, None, None, 10).unwrap().rows;
+    assert!(left.iter().any(|row| row.id.as_deref() == Some("a")));
+    assert!(left.iter().all(|row| row.id.as_deref() != Some("b")));
+    // None of it kept: nothing to check again.
+    assert!(db.forget_deleted("b").unwrap());
+    remove_db(&db);
+}
+
+#[test]
 fn a_conversation_whose_reply_is_trashed_too_is_read_again() {
     let db = MailStore::temp();
     let fake = fake_with(&[("a", &["INBOX", "TRASH"], 1_000)]);

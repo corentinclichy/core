@@ -1324,7 +1324,8 @@ impl Engine {
         Self::keep_labels(&open, |kept| kept.retain(|l| l.id != label_id))
     }
 
-    /// Deletes a thread for good (Gmail may need `NeedsFullAccess` first). Network.
+    /// Deletes for good what a thread has in Trash, or with nothing there in Spam (Gmail may
+    /// need `NeedsFullAccess` first): the rest of it stays. Network.
     pub fn delete_thread(&self, account_id: String, thread_id: String) -> Result<()> {
         let open = self.connect(&account_id)?;
         open.client.delete_thread(&thread_id)?;

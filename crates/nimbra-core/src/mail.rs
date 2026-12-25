@@ -3186,8 +3186,10 @@ pub trait Provider: Send + Sync {
         }
         Ok(SentCopy::ProviderManaged)
     }
-    /// Deletes a thread for good; given a message row's id (`message_row_id`), only that
-    /// message.
+    /// Deletes a thread's messages in Trash for good, or with none there those in Spam;
+    /// given a message row's id (`message_row_id`), only that message. The rest of the
+    /// conversation stays (a reply that came since, the user's own in Sent). `is_gone` with
+    /// none of it in either.
     fn delete_thread(&self, id: &str) -> Result<()>;
     /// Empties Trash or Spam: deletes everything in it for good, every page of it, not
     /// only what a list has shown. How many it deleted: messages where the provider deletes

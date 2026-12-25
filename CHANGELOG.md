@@ -12,6 +12,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Added
 
 - `Store::clear_mail_soon` clears an account's kept mail and leaves what no server has. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `MailStore::forget_deleted` takes a conversation just deleted for good out of the kept mail, and says when some of it stays on the server and is to be checked again. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ### Changed
 
@@ -25,6 +26,12 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **On Gmail and JMAP accounts, Delete forever deletes only what is in Trash.** Deleting a trashed conversation for good also erased its messages outside Trash. Now what is in Trash goes (with nothing there, what is in Spam), and the rest stays. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **On JMAP accounts, deleting a label or emptying Trash never takes a message that is somewhere else too**, and a refusal in the middle of a change is told rather than passed over. A sent message is kept when the account has no Sent mailbox. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - Changes that waited for the connection are kept while a Gmail server has trouble (5xx), instead of being set aside, and emptying Trash is never made again by itself after a crash, when it could take what was trashed since. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On IMAP and Microsoft accounts, Delete forever deletes only what is in Trash.** Deleting a trashed conversation for good also erased its messages outside Trash: a reply that came since, or the user's own message in Sent. Now what is in Trash goes (with nothing there, what is in Spam), and the rest stays. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **On IMAP and Microsoft accounts, a move or a delete never lands on another message.** After a folder was numbered anew on the server (moved to another server, or made again), Archive or Delete could take whichever message had the old number. The engine now looks again first. It also makes sure that a message is still in its other folder before it deletes an extra copy, which another mail program could have moved there meanwhile, and it no longer takes such a move for a server that keeps each message in one folder. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Deleting on an IMAP server without UIDPLUS leaves alone what another mail program only marked as deleted.** Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Different messages with the same Message-ID are all listed and kept.** Some scanners and scripts give every message the same one. Only one of them showed, and Archive or Delete erased the others. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Restore works again after a dropped connection.** A second try put the messages in the Inbox instead of the folder they came from, or left them there twice. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A message deleted from a conversation stays deleted** when the rest of it is moved, labelled or taken back from Done. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.128] - 2026-12-25
 

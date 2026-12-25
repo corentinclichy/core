@@ -1604,7 +1604,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func deleteSignature(signatureId: String) throws 
     
     /**
-     * Deletes a thread for good (Gmail may need `NeedsFullAccess` first). Network.
+     * Deletes for good what a thread has in Trash, or with nothing there in Spam (Gmail may
+     * need `NeedsFullAccess` first): the rest of it stays. Network.
      */
     func deleteThread(accountId: String, threadId: String) throws 
     
@@ -3673,7 +3674,8 @@ open func deleteSignature(signatureId: String)throws   {try rustCallWithError(Ff
 }
     
     /**
-     * Deletes a thread for good (Gmail may need `NeedsFullAccess` first). Network.
+     * Deletes for good what a thread has in Trash, or with nothing there in Spam (Gmail may
+     * need `NeedsFullAccess` first): the rest of it stays. Network.
      */
 open func deleteThread(accountId: String, threadId: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
         uniffiCallStatus in
@@ -21404,7 +21406,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_delete_signature() != 58118) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_delete_thread() != 47410) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_delete_thread() != 16871) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_discover_jmap() != 15548) {

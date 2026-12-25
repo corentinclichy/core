@@ -940,6 +940,24 @@ impl MailStore {
         self.write(move |tx| delete_thread(tx, &id))
     }
 
+    /// Takes what was just deleted for good out of the store: a message row, or a thread with
+    /// all its messages in Trash or Spam. One that also has messages elsewhere (deleting
+    /// leaves those, `Provider::delete_thread`) is left as it is: `false`, to be checked
+    /// again (`recheck`). Blocking (disk).
+    pub fn forget_deleted(&self, id: &str) -> Result<bool> {
+        let labels: Option<String> = self.read(|db| {
+            let asked = "SELECT message_labels FROM threads WHERE id = ?1";
+            Ok(db.query_row(asked, params![id], |r| r.get(0)).optional()?)
+        })?;
+        let messages: Vec<Vec<String>> = json(labels);
+        let binned = |labels: &Vec<String>| labels.iter().any(|l| l == "TRASH" || l == "SPAM");
+        let whole = mail::is_message_row(id) || messages.iter().all(binned);
+        if whole {
+            self.forget_thread(id)?;
+        }
+        Ok(whole)
+    }
+
     /// What the background fill downloaded (`Provider::downloaded`), in bytes by hour
     /// (hours since 1970), for its daily budget (`Pace::daily_bytes`). Kept through a clear,
     /// so mail downloaded again counts too. Blocking (disk).
