@@ -706,6 +706,9 @@ impl Zoho {
         series::agrees(series::lost(None, event, draft, meant), draft)?;
         let was = Rule::parse(&text(&item["rrule"]))?;
         let changes = Changes::between(event, draft, &known)?;
+        if changes.notes.is_some() && !(has_plain_notes(&now) && has_plain_notes(&item)) {
+            return Err(NotAllowed.into());
+        }
         let (everyone, others) = self.everyone(event, &whole, draft, &changes, &item)?;
         let is_heard = i32::from(!others.is_empty() || !changes.invited.is_empty());
         let there = item["dateandtime"]["timezone"].as_str();
@@ -721,6 +724,8 @@ impl Zoho {
             notes: draft.notes.clone(),
             guests: draft.guests.clone(),
             reminder: draft.reminder,
+            free: draft.free,
+            marked_private: draft.marked_private,
             original: known.original.filter(|_| series.is_some()),
             series,
             ..known.clone()
@@ -847,6 +852,9 @@ impl Zoho {
                 return Err(Changed.into());
             }
             let changes = Changes::between(event, draft, &known)?;
+            if changes.notes.is_some() && !(has_plain_notes(&now) && has_plain_notes(&alone)) {
+                return Err(NotAllowed.into());
+            }
             let (everyone, others) = self.everyone(event, &known, draft, &changes, &alone)?;
             let mut data = Self::named(event, Times::All)?;
             write(&mut data, &changes, &now, &everyone);
@@ -875,6 +883,8 @@ impl Zoho {
             notes: draft.notes.clone(),
             guests: draft.guests.clone(),
             reminder: draft.reminder,
+            free: draft.free,
+            marked_private: draft.marked_private,
             series: Some(event.uid.clone()),
             original: Some(draft.start),
             ..event.clone()

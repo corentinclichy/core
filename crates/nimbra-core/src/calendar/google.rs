@@ -502,6 +502,8 @@ impl Google {
             notes: draft.notes.clone(),
             guests: draft.guests.clone(),
             reminder: draft.reminder,
+            free: draft.free,
+            marked_private: draft.marked_private,
             color: draft.color,
             original: known.original.filter(|_| series.is_some()),
             series,
@@ -616,6 +618,8 @@ impl Google {
             notes: draft.notes.clone(),
             guests: draft.guests.clone(),
             reminder: draft.reminder,
+            free: draft.free,
+            marked_private: draft.marked_private,
             color: draft.color,
             series: Some(event.id.clone()),
             ..known

@@ -423,3 +423,68 @@ fn another_way_to_repeat_is_never_offered_for_one_time_alone() {
     let other = Some(weekly(2, &[1]));
     assert_eq!(of(Service::Microsoft, &teams, other), [All]);
 }
+
+#[test]
+fn another_rule_at_microsoft_takes_the_choices_with_it_and_no_formatted_notes() {
+    let server = Server::start(&["graph.microsoft.com"]);
+    let item = json!({
+        "@odata.etag": "W/\"7\"", "id": "one", "iCalUId": "one", "subject": "Roadmap",
+        "type": "singleInstance", "isAllDay": false, "isOrganizer": true, "recurrence": null,
+        "showAs": "busy", "sensitivity": "normal", "attendees": [],
+        "start": {"dateTime": "2026-12-22T09:00:00.0000000", "timeZone": "UTC"},
+        "end": {"dateTime": "2026-12-22T10:00:00.0000000", "timeZone": "UTC"},
+        "body": {"contentType": "html", "content": "<html><body><b>Agenda</b></body></html>"},
+    });
+    let event = microsoft_event(&item);
+    server.handle(move |asked| {
+        let path = asked.path.split('?').next().unwrap();
+        Some(match (asked.method.as_str(), path.ends_with("/one")) {
+            ("GET", false) => Reply::json(200, &json!({"value": []})),
+            _ => Reply::json(200, &item),
+        })
+    });
+    let mut draft = anew(&microsoft(), &event, Some(weekly(1, &[1])));
+    (draft.free, draft.marked_private) = (true, true);
+    let series = microsoft().update(&event, &draft, Times::This).unwrap();
+    assert!(series.free && series.marked_private);
+    let sent = asked_to_change(&server)[0].json();
+    assert_eq!(
+        (&sent["showAs"], &sent["sensitivity"]),
+        (&json!("free"), &json!("private"))
+    );
+    draft.notes = "Mine".into();
+    let refused = microsoft().update(&event, &draft, Times::This);
+    assert!(refused.unwrap_err().is::<NotAllowed>());
+}
+
+#[test]
+fn another_rule_at_zoho_takes_the_choices_with_it_and_no_formatted_notes() {
+    let (server, mut event) = at_zoho(&[]);
+    (event.free, event.marked_private) = (false, false);
+    let mut draft = anew(&zoho(), &event, Some(weekly(2, &[1])));
+    (draft.free, draft.marked_private) = (true, true);
+    for times in [Times::All, Times::Following] {
+        let new = zoho().update(&event, &draft, times).unwrap();
+        assert!(new.free && new.marked_private);
+        let data = eventdata(asked_to_change(&server).last().unwrap());
+        assert_eq!(
+            (&data["transparency"], &data["isprivate"]),
+            (&json!(1), &json!(true))
+        );
+    }
+    let server = Server::start(&["calendar.zoho.com"]);
+    let item = json!({
+        "uid": "s1@zoho.com", "etag": 7, "title": "Roadmap", "isallday": false,
+        "role": "organizer", "organizer": "ana@example.com", "description": "Agenda",
+        "richtext_description": "<b>Agenda</b>",
+        "dateandtime": {"timezone": "Europe/Paris", "start": "20261222T100000+0100",
+            "end": "20261222T110000+0100"},
+    });
+    let event = zoho().read("cal", &item).unwrap();
+    server.handle(move |_| Some(Reply::json(200, &json!({"events": [item]}))));
+    let mut draft = anew(&zoho(), &event, Some(weekly(1, &[1])));
+    draft.notes = "Mine".into();
+    let refused = zoho().update(&event, &draft, Times::This);
+    assert!(refused.unwrap_err().is::<NotAllowed>());
+    assert!(asked_to_change(&server).is_empty());
+}

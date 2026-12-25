@@ -455,4 +455,25 @@ fn notes_with_more_than_text_are_told_from_text() {
         "<head></head><!-- converted from text --><font><span style=\"x\">a</span></font>",
         true
     ));
+    // What Exchange makes of text, and what someone did to it since.
+    let made = |inside: &str| {
+        let head = "<head></head><!-- converted from text -->";
+        let look = "<font size=\"2\"><span style=\"font-size:11pt;\"><div class=\"PlainText\">";
+        is_only_text(&format!("{head}{look}{inside}</div></span></font>"), true)
+    };
+    assert!(made("a<br>b"));
+    assert!(made(
+        "<a href=\"https://x.com/?a=1&amp;b=2\">https://x.com/?a=1&amp;b=2</a>"
+    ));
+    for more in [
+        "<a href=\"https://x.com\">the plan</a>",
+        "<span style=\"color:red\">a</span>",
+        "<font color=\"red\">a</font>",
+        "<div style=\"background:yellow\">a</div>",
+        "<span style=\"font-size:18pt\">a</span>",
+        "<span style=\"font-weight:bold\">a</span>",
+        "<b>a</b>",
+    ] {
+        assert!(!made(more), "{more}");
+    }
 }

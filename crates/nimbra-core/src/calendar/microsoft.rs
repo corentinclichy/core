@@ -788,6 +788,8 @@ impl Microsoft {
             notes: draft.notes.clone(),
             guests: draft.guests.clone(),
             reminder: draft.reminder,
+            free: draft.free,
+            marked_private: draft.marked_private,
             original: known.original.filter(|_| series.is_some()),
             series,
             ..known.clone()
@@ -809,10 +811,7 @@ impl Microsoft {
             Anew::Whole(repeat) => {
                 (wanted.start, wanted.end) = plan.times;
                 let changes = Changes::between(&whole.event, &wanted, &whole.event)?;
-                // The notes of an online meeting hold what makes it one.
-                if changes.notes.is_some() && whole.item["isOnlineMeeting"] == true {
-                    return Err(NotAllowed.into());
-                }
+                self.can_write(&changes, &whole.item, &whole.event)?;
                 let mut body = changed(&changes, &whole.item);
                 if changes.times.is_some() {
                     whole.times(&mut body, plan.times)?;
@@ -874,9 +873,7 @@ impl Microsoft {
             names_guests(&now)?;
             knows_who_hears(event, &draft.guests, &known.guests)?;
             let changes = Changes::between(event, draft, &known)?;
-            if changes.notes.is_some() && now["isOnlineMeeting"] == true {
-                return Err(NotAllowed.into());
-            }
+            self.can_write(&changes, &now, &known)?;
             let mut body = changed(&changes, &now);
             body["isAllDay"] = json!(draft.start.is_day());
             body["start"] = start;
@@ -893,6 +890,8 @@ impl Microsoft {
             notes: draft.notes.clone(),
             guests: draft.guests.clone(),
             reminder: draft.reminder,
+            free: draft.free,
+            marked_private: draft.marked_private,
             series: Some(id),
             ..known
         }))

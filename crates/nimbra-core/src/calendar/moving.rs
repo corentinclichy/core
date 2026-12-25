@@ -213,6 +213,52 @@ pub(super) fn is_blank(value: &Value) -> bool {
     }
 }
 
+/// Whether `tag` has a look that Exchange does not give to text by itself: it only says a size.
+fn is_styled(tag: &str) -> bool {
+    let tag = tag.to_ascii_lowercase();
+    let looks = [
+        "color",
+        "background",
+        "weight",
+        "italic",
+        "decoration",
+        "family",
+        "face=",
+    ];
+    let is_sized = |size: &str| {
+        let size = size.trim_start_matches([':', '=', ' ', '"', '\'']);
+        ["2", "10pt", "10.0pt", "10.5pt", "11pt", "11.0pt"]
+            .iter()
+            .any(|usual| {
+                let after = size.strip_prefix(usual);
+                after.is_some_and(|after| {
+                    !after.starts_with(|c: char| c.is_alphanumeric() || c == '.')
+                })
+            })
+    };
+    looks.iter().any(|look| tag.contains(look))
+        || tag.split("size").skip(1).any(|size| !is_sized(size))
+}
+
+/// Whether the link `tag` is only the address that is read, and not one behind other words.
+fn is_bare_link(tag: &str, shown: &str) -> bool {
+    if tag.starts_with('/') {
+        return true;
+    }
+    let quoted = |mark: char| {
+        let (_, after) = tag.split_once(&format!("href={mark}"))?;
+        after.split(mark).next()
+    };
+    let to = quoted('"').or_else(|| quoted('\'')).unwrap_or_default();
+    let bare = |link: &str| {
+        let link = link.trim().replace("&amp;", "&");
+        link.trim_start_matches("mailto:")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    !to.is_empty() && bare(to) == bare(shown)
+}
+
 /// Whether notes kept as HTML are no more than the text read of them: no picture, link, list
 /// or style. Without any text (`has_text`), how it would look is nothing to lose.
 pub(super) fn is_only_text(html: &str, has_text: bool) -> bool {
@@ -224,7 +270,7 @@ pub(super) fn is_only_text(html: &str, has_text: bool) -> bool {
         None => html,
     };
     body.split('<').skip(1).all(|after| {
-        let tag = after.split('>').next().unwrap_or_default();
+        let (tag, shown) = after.split_once('>').unwrap_or((after, ""));
         let name = tag
             .trim_start_matches('/')
             .split([' ', '/', '\n', '\r', '\t']);
@@ -232,7 +278,11 @@ pub(super) fn is_only_text(html: &str, has_text: bool) -> bool {
         let is_named = |names: &[&str]| names.iter().any(|known| known.eq_ignore_ascii_case(name));
         let is_plain = is_named(&["html", "body", "div", "p", "br"]);
         match has_text {
-            _ if was_text => is_plain || is_named(&["span", "font", "a", "!--"]),
+            _ if was_text && is_named(&["a"]) => is_bare_link(tag, shown),
+            _ if was_text => {
+                !is_styled(tag)
+                    && (is_plain || is_named(&["span", "font"]) || tag.starts_with("!--"))
+            }
             true => is_plain && !tag.to_ascii_lowercase().contains("style="),
             false => is_plain || is_named(&["span", "font"]),
         }
