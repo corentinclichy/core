@@ -31,6 +31,7 @@ fn event() -> Event {
         free: false,
         private: false,
         reminder: Some(10),
+        color: None,
     }
 }
 

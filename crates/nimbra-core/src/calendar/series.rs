@@ -17,7 +17,7 @@ use chrono_tz::Tz;
 use serde_json::Value;
 
 use super::{Changed, Changes, Draft, Event, Gone, NotAllowed, Service, Times, Unsure, When};
-use super::{same_address, zones};
+use super::{colors, same_address, zones};
 use crate::mail::{Offline, RateLimited, SignedOut};
 
 /// Why a series is not changed as a whole: another way has to be taken.
@@ -106,10 +106,10 @@ pub fn choices(service: Service, event: &Event, draft: Option<&Draft>) -> &'stat
         ["teams.microsoft.com", "teams.live.com"].contains(&host)
     });
     let is_other_day = event.start.moment().date_naive() != draft.start.moment().date_naive();
-    // It would write to everyone of what only the user sees.
-    let is_own_change = !event.guests.is_empty()
-        && Draft {
-            reminder: event.reminder,
+    let is_all_but = |reminder, color| {
+        Draft {
+            reminder,
+            color,
             ..draft.clone()
         } == (Draft {
             key: draft.key.clone(),
@@ -117,7 +117,13 @@ pub fn choices(service: Service, event: &Event, draft: Option<&Draft>) -> &'stat
             video: draft.video,
             agreed: draft.agreed,
             ..Draft::of(event)
-        });
+        })
+    };
+    // It would write to everyone of what only the user sees, or cut the series in two for a
+    // colour its provider does not even keep.
+    let is_own_change = is_all_but(event.reminder, event.color)
+        && (!event.guests.is_empty()
+            || !colors::kept_by(service) && is_all_but(draft.reminder, event.color));
     let can_follow = event.original.is_some()
         && !is_own_change
         && match service {
@@ -564,6 +570,7 @@ pub(super) fn for_whole(event: &Event, draft: &Draft, whole: &Event) -> Draft {
         place: pick(&event.place, &draft.place, &whole.place),
         notes: pick(&event.notes, &draft.notes, &whole.notes),
         reminder: pick(&event.reminder, &draft.reminder, &whole.reminder),
+        color: pick(&event.color, &draft.color, &whole.color),
         guests,
         ..Draft::of(whole)
     }

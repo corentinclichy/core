@@ -14,7 +14,7 @@ use super::{
     Answer, Calendar, Changes, Draft, Event, Gone, Guest, MOST_GUESTS, MOST_NOTES, NotAllowed,
     Provider, Reminds, Service, Times, Unsure, When, series, stretch, twice, zones,
 };
-use super::{around_first, color, deleted, first, join_in, known_zone, knows_who_loses};
+use super::{around_first, color, colors, deleted, first, join_in, known_zone, knows_who_loses};
 use super::{line, link, manage, one_line, same_address, short};
 use series::{On as Every, Refused, Shift};
 
@@ -104,6 +104,7 @@ impl Microsoft {
                 .then(|| item["reminderMinutesBeforeStart"].as_u64())
                 .flatten()
                 .and_then(|minutes| u32::try_from(minutes).ok()),
+            color: None,
         })
     }
 
@@ -895,6 +896,9 @@ impl Provider for Microsoft {
     }
 
     fn create(&self, calendar: &str, draft: &Draft) -> Result<Event> {
+        if draft.color.is_some() {
+            return colors::made(draft, |draft| self.create(calendar, draft));
+        }
         let draft = &from_its_first(draft, Service::Microsoft)?;
         let body = made(draft)?;
         let made = twice(|| {
@@ -925,6 +929,11 @@ impl Provider for Microsoft {
     }
 
     fn update(&self, event: &Event, draft: &Draft, times: Times) -> Result<Event> {
+        if event.color.is_some() || draft.color.is_some() {
+            return colors::updated(event, draft, |event, draft| {
+                self.update(event, draft, times)
+            });
+        }
         if times != Times::This && event.series.is_some() {
             return self.update_series(event, draft, times);
         }
@@ -1042,7 +1051,7 @@ impl Provider for Microsoft {
     }
 
     fn copy(&self, event: &Event, calendar: &str, draft: &Draft) -> Result<Event> {
-        self.copied(event, calendar, draft)
+        colors::made(draft, |draft| self.copied(event, calendar, draft))
     }
 }
 
@@ -1382,6 +1391,24 @@ mod tests {
         let body = asked.json();
         let fields: Vec<&String> = body.as_object().unwrap().keys().collect();
         assert_eq!(fields, ["end", "isAllDay", "start"]);
+    }
+
+    #[test]
+    fn a_color_is_given_back_and_asks_graph_for_nothing() {
+        let server = Server::start(&["graph.microsoft.com"]);
+        server.handle(|_| Some(Reply::json(200, &invited())));
+        let mut event = microsoft().read("cal", &invited()).unwrap();
+        let mut draft = Draft::of(&event);
+        draft.color = Some(0xd50000);
+        let red = microsoft().update(&event, &draft, Times::This).unwrap();
+        assert_eq!(red.color, Some(0xd50000));
+        // Known in another colour here, it is the same event there.
+        event.color = Some(0x33b679);
+        let green = microsoft().update(&event, &Draft::of(&event), Times::This);
+        assert_eq!(green.unwrap().color, event.color);
+        assert!(sent(&server).is_empty());
+        let new = microsoft().create("cal", &draft).unwrap();
+        assert_eq!(new.color, Some(0xd50000));
     }
 
     #[test]

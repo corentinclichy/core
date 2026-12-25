@@ -67,6 +67,7 @@ fn what_a_copy_would_lose_is_named_and_the_move_keeps_it() {
     };
     assert_eq!(ways("etag", json!("\"8\"")), nothing);
     assert_eq!(ways("transparency", json!("transparent")), nothing);
+    assert_eq!(ways("colorId", json!("5")), nothing);
     assert_eq!(
         ways(
             "attendees",
@@ -80,7 +81,7 @@ fn what_a_copy_would_lose_is_named_and_the_move_keeps_it() {
             json!([{"fileUrl": "https://x"}]),
             Stays::Files,
         ),
-        ("colorId", json!("5"), Stays::Color),
+        ("colorId", json!("24"), Stays::Color),
         (
             "hangoutLink",
             json!("https://meet.google.com/a"),

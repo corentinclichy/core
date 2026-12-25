@@ -184,7 +184,12 @@ fn has_all(copy: &Event, draft: &Draft, free: bool) -> bool {
 
 /// `Changed` when the event is not `now` what the user saw.
 pub(super) fn is_as_seen(event: &Event, now: &Event) -> Result<()> {
-    match Draft::of(event) == Draft::of(now) && event.free == now.free {
+    // Its colour goes with it, or can be one its provider does not have.
+    let seen = Draft {
+        color: now.color,
+        ..Draft::of(event)
+    };
+    match seen == Draft::of(now) && event.free == now.free {
         true => Ok(()),
         false => Err(Changed.into()),
     }

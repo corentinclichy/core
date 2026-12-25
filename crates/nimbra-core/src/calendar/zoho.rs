@@ -23,8 +23,8 @@ use super::{
     NotAllowed, Provider, Reminds, Service, Times, Unsure, When, series, stretch, twice, zone,
 };
 use super::{
-    color, deleted, join_in, knows_who_hears, knows_who_loses, line, link, manage, one_line,
-    same_address, short,
+    color, colors, deleted, join_in, knows_who_hears, knows_who_loses, line, link, manage,
+    one_line, same_address, short,
 };
 use series::{Refused, Rule};
 
@@ -149,6 +149,7 @@ impl Zoho {
             free: item["transparency"] == 1 || item["transparency"] == "1",
             private: item["title"].is_null(),
             reminder: REMINDERS.shown(&item["reminders"]),
+            color: None,
         })
     }
 
@@ -634,6 +635,9 @@ impl Provider for Zoho {
     }
 
     fn create(&self, calendar: &str, draft: &Draft) -> Result<Event> {
+        if draft.color.is_some() {
+            return colors::made(draft, |draft| self.create(calendar, draft));
+        }
         let draft = &from_its_first(draft, Service::Zoho)?;
         let path = format!("/calendars/{}/events", segment(calendar));
         match self.change("POST", &path, &made(draft)) {
@@ -661,6 +665,11 @@ impl Provider for Zoho {
     }
 
     fn update(&self, event: &Event, draft: &Draft, times: Times) -> Result<Event> {
+        if event.color.is_some() || draft.color.is_some() {
+            return colors::updated(event, draft, |event, draft| {
+                self.update(event, draft, times)
+            });
+        }
         if times != Times::This && event.series.is_some() {
             return self.update_series(event, draft, times);
         }
@@ -727,7 +736,7 @@ impl Provider for Zoho {
     }
 
     fn copy(&self, event: &Event, calendar: &str, draft: &Draft) -> Result<Event> {
-        self.copied(event, calendar, draft)
+        colors::made(draft, |draft| self.copied(event, calendar, draft))
     }
 }
 
@@ -1255,6 +1264,23 @@ mod tests {
         );
         assert_eq!(data["notify_attendee"], 1);
         assert_eq!(data["attendees"][0]["email"], "zoe@example.com");
+    }
+
+    #[test]
+    fn a_color_is_given_back_and_asks_zoho_for_nothing() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        let mut item = repeating();
+        item["role"] = json!("organizer");
+        let now = item.clone();
+        server.handle(move |_| Some(Reply::json(200, &json!({"events": [now]}))));
+        let event = zoho().read("c", &item).unwrap();
+        let mut draft = Draft::of(&event);
+        draft.color = Some(0xd50000);
+        for times in [Times::This, Times::All] {
+            let red = zoho().update(&event, &draft, times).unwrap();
+            assert_eq!(red.color, Some(0xd50000));
+        }
+        assert!(sent(&server).is_empty());
     }
 
     #[test]

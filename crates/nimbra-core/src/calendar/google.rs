@@ -15,7 +15,7 @@ use super::{
     Provider, Reminds, Service, Times, Unsure, When, series, stretch, twice, zone,
 };
 use super::{around_first, color, deleted, first, join_in, knows_who_loses, line, link};
-use super::{manage, same_address, short};
+use super::{colors, manage, same_address, short};
 use series::{Refused, Rule, Shift};
 
 mod moving;
@@ -100,6 +100,7 @@ impl Google {
             free: item["transparency"] == "transparent",
             private,
             reminder: REMINDERS.shown(&item["reminders"]["overrides"]),
+            color: item["colorId"].as_str().and_then(colors::of_id),
         })
     }
 
@@ -123,6 +124,9 @@ impl Google {
         if let Some(repeat) = &draft.repeat {
             let rule = repeat.rule(draft.start, Service::Google);
             body["recurrence"] = json!([format!("RRULE:{rule}")]);
+        }
+        if let Some(id) = draft.color.and_then(colors::id_of) {
+            body["colorId"] = json!(id);
         }
         if draft.video {
             body["conferenceData"] = json!({"createRequest": {
@@ -157,6 +161,10 @@ impl Google {
         if let Some(reminder) = changes.reminder {
             let there = self.reminders_of(calendar, now)?;
             body["reminders"] = reminders(REMINDERS.with(&there, reminder));
+        }
+        if let Some(color) = changes.color {
+            // Without one, it has its calendar's.
+            body["colorId"] = json!(color.and_then(colors::id_of));
         }
         if changes.change_guests() {
             let mut guests = changes.invite(
@@ -387,6 +395,7 @@ impl Google {
             notes: draft.notes.clone(),
             guests: draft.guests.clone(),
             reminder: draft.reminder,
+            color: draft.color,
             ..known
         })
     }
@@ -1212,6 +1221,7 @@ mod tests {
             }],
             repeat: Some(Repeat::new(1, On::Weeks([1].into()))),
             reminder: Some(10),
+            color: None,
             video: true,
             agreed: 0,
         }
@@ -1369,6 +1379,46 @@ mod tests {
         draft.reminder = Some(5);
         google().update(&event, &draft, Times::This).unwrap();
         assert!(sent(&server)[0].path.ends_with("sendUpdates=none"));
+    }
+
+    #[test]
+    fn a_color_is_read_changed_and_taken_away_without_telling_a_guest() {
+        let server = Server::start(&["www.googleapis.com"]);
+        let mut item = invited();
+        item["colorId"] = json!("11");
+        let red = item.clone();
+        server.handle(move |_| Some(Reply::json(200, &red)));
+        let event = google().read("ana@example.com", &item).unwrap();
+        assert_eq!(event.color, Some(0xd50000));
+        let mut draft = Draft::of(&event);
+        for (color, id) in [(Some(0x33b679), json!("2")), (None, Value::Null)] {
+            draft.color = color;
+            google().update(&event, &draft, Times::This).unwrap();
+            let sent = sent(&server).pop().unwrap();
+            assert_eq!(sent.json(), json!({"colorId": id}));
+            assert!(sent.path.ends_with("sendUpdates=none"));
+        }
+        // Changed elsewhere to another one meanwhile.
+        let blue = Event {
+            color: Some(0x3f51b5),
+            ..event
+        };
+        let refused = google().update(&blue, &draft, Times::This).unwrap_err();
+        assert!(refused.is::<crate::calendar::Changed>());
+        // One Google adds later is no colour known here, and is left as it is.
+        item["colorId"] = json!("24");
+        assert_eq!(google().read("c", &item).unwrap().color, None);
+    }
+
+    #[test]
+    fn a_new_event_has_the_color_it_was_given_or_its_calendars() {
+        let mut new = draft();
+        let id = |draft: &Draft| google().made("ana@example.com", draft)["colorId"].clone();
+        assert!(id(&new).is_null());
+        for (known, color) in colors::COLORS {
+            new.color = Some(color);
+            assert_eq!(id(&new), known);
+        }
     }
 
     #[test]

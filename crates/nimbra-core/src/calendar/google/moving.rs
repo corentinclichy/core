@@ -131,7 +131,9 @@ fn lost(item: &Value, known: &Event) -> Option<Stays> {
                 "kind" | "etag" | "id" | "htmlLink" | "created" | "updated" | "creator"
                 | "organizer" | "iCalUID" | "sequence" | "eventType" | "attendees" => return None,
                 "attachments" => (false, Stays::Files),
-                "colorId" | "eventLabelId" => (false, Stays::Color),
+                // The copy is given it too, or it is kept beside one that cannot have it.
+                "colorId" => (known.color.is_some(), Stays::Color),
+                "eventLabelId" => (false, Stays::Color),
                 "conferenceData" | "hangoutLink" => (false, Stays::Video),
                 "description" => (text(value) == known.notes, Stays::Notes),
                 "summary" => (text(value) == known.title, Stays::Details),

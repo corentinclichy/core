@@ -415,6 +415,22 @@ fn all_of_a_series_at_google_is_changed_in_one_request() {
 }
 
 #[test]
+fn a_color_for_all_of_a_series_at_google_tells_nobody() {
+    let there = AtGoogle::new("FREQ=WEEKLY;BYDAY=TU");
+    let server = there.serve();
+    let event = there.event();
+    let mut draft = Draft::of(&event);
+    draft.color = Some(0x33b679);
+    let green = google().update(&event, &draft, Times::All).unwrap();
+    assert_eq!(green.color, draft.color);
+    let asked = asked_to_change(&server);
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].path.starts_with(&format!("{EVENTS}/s1?")));
+    assert!(asked[0].path.contains("sendUpdates=none"));
+    assert_eq!(asked[0].json(), json!({"colorId": "2"}));
+}
+
+#[test]
 fn all_of_a_series_at_google_moves_from_its_first_time_with_its_rule() {
     let there = AtGoogle::new("FREQ=WEEKLY;BYDAY=TU");
     let server = there.serve();
@@ -994,6 +1010,17 @@ fn only_what_a_provider_can_do_is_offered() {
         choices(Service::Google, &event, Some(&reminder)),
         [This, All]
     );
+    // Nor is a series cut in two for a colour its provider does not keep.
+    let mut alone = event.clone();
+    alone.guests.clear();
+    let color = Draft {
+        color: Some(colors::COLORS[0].1),
+        ..Draft::of(&alone)
+    };
+    assert_eq!(choices(Service::Google, &alone, Some(&color)), every);
+    for service in [Service::Microsoft, Service::Zoho] {
+        assert_eq!(choices(service, &alone, Some(&color)), [This, All]);
+    }
     let mut once = event;
     once.series = None;
     assert_eq!(choices(Service::Google, &once, None), [This]);

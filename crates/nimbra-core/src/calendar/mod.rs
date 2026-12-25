@@ -16,6 +16,7 @@
 //! so the app calls it from a background thread.
 
 mod api;
+pub mod colors;
 mod google;
 pub mod kept;
 mod manage;
@@ -176,6 +177,10 @@ pub struct Event {
     /// reminders, for one that has several. `None` when it has none, and nothing is to tell
     /// of it.
     pub reminder: Option<u32>,
+    /// Its own colour in place of its calendar's, one of `colors::COLORS`, where the provider
+    /// keeps one (`colors::kept_by`).
+    #[serde(default)]
+    pub color: Option<u32>,
 }
 
 impl Event {
@@ -233,6 +238,8 @@ pub struct Draft {
     /// how it repeats.
     pub repeat: Option<Repeat>,
     pub reminder: Option<u32>,
+    /// One of `colors::COLORS`, or `None` for its calendar's.
+    pub color: Option<u32>,
     /// A new event asks the provider for a video link.
     pub video: bool,
     /// How many times of a series, changed or cancelled one by one, the user agreed to have
@@ -257,6 +264,7 @@ impl Draft {
             guests: event.guests.clone(),
             repeat: None,
             reminder: event.reminder,
+            color: event.color,
             video: false,
             agreed: 0,
         }
@@ -272,6 +280,7 @@ struct Changes<'a> {
     place: Option<&'a str>,
     notes: Option<&'a str>,
     reminder: Option<Option<u32>>,
+    color: Option<Option<u32>>,
     /// New to it, or no longer optional, or optional from now on.
     invited: Vec<&'a Guest>,
     /// Their addresses.
@@ -325,6 +334,7 @@ impl<'a> Changes<'a> {
             place: text_changed(&before.place, &draft.place, &now.place, one_line)?,
             notes: text_changed(&before.notes, &draft.notes, &now.notes, lines)?,
             reminder: changed(&before.reminder, &draft.reminder, &now.reminder)?.copied(),
+            color: changed(&before.color, &draft.color, &now.color)?.copied(),
             // Those who are there by now were invited: by the user, whose change was made
             // and its answer lost, or by someone else. Neither is told again.
             invited: draft
@@ -350,10 +360,10 @@ impl<'a> Changes<'a> {
     }
 
     fn is_none(&self) -> bool {
-        !self.concern_guests() && self.reminder.is_none()
+        !self.concern_guests() && self.reminder.is_none() && self.color.is_none()
     }
 
-    /// A reminder is the user's own: nobody hears that it changed.
+    /// A reminder is the user's own, and so is a colour: nobody hears that it changed.
     fn concern_guests(&self) -> bool {
         self.title.is_some()
             || self.times.is_some()

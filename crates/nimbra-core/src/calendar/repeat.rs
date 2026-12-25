@@ -503,6 +503,7 @@ mod tests {
             guests: Vec::new(),
             repeat: Some(Repeat::new(1, On::Weeks(set(&[0])))),
             reminder: None,
+            color: None,
             video: false,
             agreed: 0,
         };
