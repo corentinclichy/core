@@ -12,6 +12,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **The first download of a mailbox writes less to disk.** The messages of a step are kept together, up to about 1 MB at a time, instead of in a write for each conversation: 20 MB instead of 73 MB in 12 seconds of a large mailbox's download. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **Listing and downloading a large IMAP mailbox takes less processor time.** The copies of a page's conversations are found in one pass over the index, not one pass for each. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **A check of a large IMAP mailbox no longer writes its whole index again.** What changed since the last whole write is kept in a record of its own, `imap-index-changes`. With 100,000 messages, one change took 182 ms to save, and now takes 2.5 ms. An older version still opens the index. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Searching a common word in the kept mail is faster.** Matches are taken newest first until the page is full, instead of all of them being sorted: with 58,823 conversations, 17 ms instead of 87 ms for "the". A search given up on (`quota::unless`) stops. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ### Fixed
 

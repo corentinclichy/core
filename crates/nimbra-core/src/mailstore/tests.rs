@@ -2831,6 +2831,24 @@ fn a_search_of_messages_finds_the_kept_message_rows_alone() {
 }
 
 #[test]
+fn a_search_given_up_on_stops() {
+    let db = MailStore::temp();
+    db.write(|tx| {
+        put_thread(tx, &Fake::thread("t0", &["INBOX"], now_ms()), None)?;
+        Ok(())
+    })
+    .unwrap();
+    let query = crate::query::Query::parse("t0").unwrap();
+    let search = || db.search(&query, 10, |_| None);
+    let stop = Arc::new(AtomicBool::new(false));
+    assert!(crate::quota::unless(&stop, search).is_ok());
+    stop.store(true, Ordering::SeqCst);
+    let error = crate::quota::unless(&stop, search).err().unwrap();
+    assert!(error.is::<crate::quota::Held>(), "{error:#}");
+    remove_db(&db);
+}
+
+#[test]
 fn a_search_reads_only_the_newest_rows_it_answers() {
     let db = MailStore::temp();
     // Conversations and message rows, every other one with its contents, some at the same
@@ -2856,20 +2874,11 @@ fn a_search_reads_only_the_newest_rows_it_answers() {
         Ok(())
     })
     .unwrap();
-    let steps = |c: &Connection, sql: &str| -> Result<Vec<String>> {
-        Ok(c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
-            .query_map(
-                params!["Subject*", 5, mail::SHARED, i64::MAX, i64::MAX],
-                |r| r.get(3),
-            )?
-            .collect::<rusqlite::Result<_>>()?)
-    };
     for messages in [false, true] {
-        let sql = search_sql(messages);
-        // The same rows in the same order as every row found, read and sorted.
+        // The same rows in the same order as every row found, read and sorted: a common word,
+        // and one in a few rows (`LOOK_UP`).
         let every = format!(
-            "SELECT {COLUMNS} FROM search s JOIN threads t ON t.rowid = s.rowid
-             LEFT JOIN contents c ON c.thread = t.rowid
+            "SELECT t.rowid FROM search s JOIN threads t ON t.rowid = s.rowid
              WHERE search MATCH ?1 AND {}
                AND NOT EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?3)
                AND (t.timestamp_ms, t.rowid) < (?4, ?5)
@@ -2877,28 +2886,21 @@ fn a_search_reads_only_the_newest_rows_it_answers() {
             rows_of(messages)
         );
         db.read(|c| {
-            let found = |sql: &str, count: i64| -> Result<Vec<(String, Option<Vec<u8>>)>> {
-                Ok(c.prepare(sql)?
-                    .query_map(
-                        params!["Subject*", count, mail::SHARED, i64::MAX, i64::MAX],
-                        |r| Ok((r.get(1)?, r.get(19)?)),
-                    )?
-                    .collect::<rusqlite::Result<_>>()?)
-            };
-            for count in [0, 1, 5, 38, 39, 100] {
-                let rows = found(&sql, count)?;
-                assert_eq!(rows.len() as i64, count.min(39));
-                assert_eq!(rows, found(&every, count)?);
+            for (word, kept) in [("Subject*", 39), ("t3*", 10), ("nothing", 0)] {
+                for count in [0, 1, 5, 38, 39, 100] {
+                    let sorted = c
+                        .prepare(&every)?
+                        .query_map(
+                            params![word, count, mail::SHARED, i64::MAX, i64::MAX],
+                            |r| r.get(0),
+                        )?
+                        .collect::<rusqlite::Result<Vec<i64>>>()?;
+                    let found =
+                        newest_found(c, word, messages, count as usize, (i64::MAX, i64::MAX))?;
+                    assert_eq!(found, sorted, "{word} {count}");
+                    assert_eq!(found.len(), kept.min(count as usize), "{word}");
+                }
             }
-            // The contents are looked up once the rows are sorted and cut.
-            let plan = steps(c, &sql)?;
-            let at = |start: &str| plan.iter().position(|step| step.starts_with(start));
-            let (sorted, read) = (at("USE TEMP B-TREE FOR ORDER BY"), at("SEARCH c "));
-            assert!(sorted.is_some() && sorted < read, "{plan:?}");
-            assert!(
-                plan.iter().all(|step| !step.starts_with("SCAN t")),
-                "{plan:?}"
-            );
             Ok(())
         })
         .unwrap();
@@ -3797,7 +3799,11 @@ fn a_long_search_answer_pages_from_the_kept_mail() {
 fn questions_of_every_row_read_the_small_index() {
     let db = MailStore::temp();
     db.read(|c| {
-        for sql in [kept_sql(), "SELECT max(fetched_ms) FROM threads".into()] {
+        for sql in [
+            newest_first_sql(rows_of(false)),
+            kept_sql(),
+            "SELECT max(fetched_ms) FROM threads".into(),
+        ] {
             let plan: Vec<String> = c
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
                 .query_map([], |r| r.get(3))?
