@@ -11,6 +11,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Fixed
 
 - **A narrowed search of the kept mail finds older matches too.** `MailStore::search` settled `is:`, `from:`, `in:` or a date on the newest few matches of its words only, so "invoice is:starred" could find nothing. It now goes on until the page is full or the mail ends. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A search of an IMAP folder goes past its newest 200 matches.** Each page after the first now takes the next 200 the index does not have, so a long answer lists all of them (#360). Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.127] - 2026-12-25
 

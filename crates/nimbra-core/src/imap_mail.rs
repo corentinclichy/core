@@ -4806,8 +4806,8 @@ impl Client {
             // From the index alone: a first page searched every folder for the tag
             // (`tag_folder`), and the feed keeps what it found up to date. The limit: a
             // folder's matches older than its newest `SEARCH_MATCHES` are listed only when
-            // indexed otherwise (that folder opened and scrolled, the background fill), as
-            // a search's are; the count (`tag_counts`) is of the same rows.
+            // indexed otherwise (that folder opened and scrolled, the background fill);
+            // the count (`tag_counts`) is of the same rows.
             let takes = Shown::new(view, label_id, &shown);
             return self.rows(&all, view, messages, &takes, after, needed);
         }
