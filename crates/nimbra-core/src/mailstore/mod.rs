@@ -707,16 +707,7 @@ impl MailStore {
 
     fn thread_in(&self, thread_id: &str, view: Option<View>) -> Result<Option<Row>> {
         let id = thread_id.to_string();
-        self.read(move |db| {
-            let mut statement = db.prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM threads t LEFT JOIN contents c ON c.thread = t.rowid
-                 WHERE t.id = ?1"
-            ))?;
-            Ok(statement
-                .query_row(params![id], |row| read_row(row, false, view))
-                .optional()?
-                .map(|(_, row)| row))
-        })
+        self.read(move |db| kept_row(db, &id, view))
     }
 
     /// The kept threads a search surely finds (`Query::matches`), newest first: its words
@@ -882,6 +873,29 @@ impl MailStore {
         let content = Content::of(row);
         let html = row.html.clone();
         self.write(move |tx| put_content(tx, &id, &content, html.as_deref()))
+    }
+
+    /// Keeps the messages the fill read, together: a write of its own for each thread writes
+    /// several times as much to the disk. A thread whose row changed since is left, and so
+    /// is one that has its messages by now. Blocking (disk).
+    fn keep_read(&self, read: Vec<Read>) -> Result<()> {
+        if read.is_empty() {
+            return Ok(());
+        }
+        let read = Arc::new(read);
+        let all = read.clone();
+        if self
+            .write(move |tx| all.iter().try_for_each(|read| put_read(tx, read)))
+            .is_ok()
+        {
+            return Ok(());
+        }
+        // One that cannot be kept does not take the ones before it along.
+        for n in 0..read.len() {
+            let read = read.clone();
+            self.write(move |tx| put_read(tx, &read[n]))?;
+        }
+        Ok(())
     }
 
     /// `keep_content` without waiting, after what was handed to the writer before. For the
@@ -2551,6 +2565,18 @@ fn stored_thread(db: &Connection, id: &str) -> Result<Option<Kept>> {
     Ok(statement.query_row(params![id], read_stored).optional()?)
 }
 
+/// A thread's row, with its messages when they are kept and still current.
+fn kept_row(db: &Connection, id: &str, view: Option<View>) -> Result<Option<Row>> {
+    let mut statement = db.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM threads t LEFT JOIN contents c ON c.thread = t.rowid
+         WHERE t.id = ?1"
+    ))?;
+    Ok(statement
+        .query_row(params![id], |row| read_row(row, false, view))
+        .optional()?
+        .map(|(_, row)| row))
+}
+
 /// Keeps a thread's row (and, from Sent or Drafts, its recipient's name), and its search
 /// entry. A kept content made for another snippet or message count goes: the thread
 /// changed. So does one of a thread whose date moved with neither (a draft saved again,
@@ -2821,11 +2847,66 @@ fn index(tx: &Transaction, rowid: i64) -> Result<()> {
     Ok(())
 }
 
+/// A thread's messages as the fill read them, and what its row said then.
+struct Read {
+    id: String,
+    snippet: String,
+    message_count: usize,
+    content: Content,
+    /// `content`, as it is kept.
+    data: Vec<u8>,
+    html: Option<crate::listing::Shared<str>>,
+}
+
+impl Read {
+    /// The messages of `row`, now that it has them (`Row::fill`), as listed in `listed`.
+    fn of(id: String, listed: &Row, row: Row) -> Result<Read> {
+        let content = Content::of(&row);
+        Ok(Read {
+            id,
+            snippet: listed.snippet.clone(),
+            message_count: listed.message_count,
+            data: serde_json::to_vec(&content)?,
+            content,
+            html: row.html,
+        })
+    }
+
+    fn size(&self) -> usize {
+        self.data.len() + self.html.as_ref().map_or(0, |html| html.len())
+    }
+}
+
+fn put_read(tx: &Transaction, read: &Read) -> Result<()> {
+    let as_listed = kept_row(tx, &read.id, None)?.is_some_and(|row| {
+        !row.loaded && row.snippet == read.snippet && row.message_count == read.message_count
+    });
+    if as_listed {
+        put_data(
+            tx,
+            &read.id,
+            &read.content,
+            &read.data,
+            read.html.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
 fn put_content(tx: &Transaction, id: &str, content: &Content, html: Option<&str>) -> Result<bool> {
+    put_data(tx, id, content, &serde_json::to_vec(content)?, html)
+}
+
+fn put_data(
+    tx: &Transaction,
+    id: &str,
+    content: &Content,
+    data: &[u8],
+    html: Option<&str>,
+) -> Result<bool> {
     let Some(kept) = stored_thread(tx, id)? else {
         return Ok(false);
     };
-    let data = serde_json::to_vec(content)?;
     let bytes = data.len() + html.map_or(0, str::len);
     tx.execute(
         "INSERT INTO contents (thread, snippet, message_count, data, html, bytes, opened_ms)

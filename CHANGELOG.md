@@ -9,6 +9,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **A JMAP check that brings nothing new writes nothing to disk.** It wrote the account's whole index each time. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **The people learnt from mail received are saved every 10 seconds at most**, not two or three times for each message. Someone the user writes to is still saved at once. In a full book, a new stranger no longer has the inbox's mail sorted again. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **Opening a label for the first time is faster with a lot of kept mail**, and so is the count of the mail kept. Both read a small index instead of every conversation's row: with 58,823 conversations, 0.15 s instead of 2.5 s for the label. The index is made the first time the store opens. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **The first download of a mailbox writes less to disk.** The messages of a step are kept together, up to about 1 MB at a time, instead of in a write for each conversation: 20 MB instead of 73 MB in 12 seconds of a large mailbox's download. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.129] - 2026-12-25
 

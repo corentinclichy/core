@@ -1503,6 +1503,69 @@ fn the_fill_keeps_every_threads_messages_newest_first_after_the_rows() {
 }
 
 #[test]
+fn what_the_fill_read_is_kept_together_but_not_for_a_row_that_changed() {
+    let db = MailStore::temp();
+    let now = now_ms();
+    let fake = Fake::new("me@example.com");
+    for n in 0..4 {
+        fake.add(Fake::thread(&format!("t{n}"), &["INBOX"], now - n * 60_000));
+    }
+    assert_eq!(backfill_step(&*fake, &db).unwrap(), Step::More);
+    let read = |id: &str| {
+        let listed = db.thread(id).unwrap().unwrap();
+        let mut row = listed.clone();
+        row.fill(fake.thread(id).unwrap());
+        Read::of(id.into(), &listed, row).unwrap()
+    };
+    let all = vec![read("t0"), read("t1"), read("t2"), read("t3")];
+    // While the fill had them on their way: one changed, one went, one was opened.
+    db.write(|tx| {
+        tx.execute("UPDATE threads SET snippet = 'Newer' WHERE id = 't1'", [])?;
+        delete_thread(tx, "t2")
+    })
+    .unwrap();
+    let mut opened = db.thread("t3").unwrap().unwrap();
+    opened.fill(fake.thread("t3").unwrap());
+    assert!(db.keep_content(&opened).unwrap());
+    db.keep_read(all).unwrap();
+    let loaded = |id: &str| db.thread(id).unwrap().map(|row| row.loaded);
+    assert_eq!(loaded("t0"), Some(true));
+    assert_eq!(loaded("t1"), Some(false), "read again in a later step");
+    assert_eq!(loaded("t2"), None);
+    assert_eq!(loaded("t3"), Some(true));
+    while backfill_step(&*fake, &db).unwrap() == Step::More {}
+    assert_eq!(loaded("t1"), Some(true));
+    remove_db(&db);
+}
+
+#[test]
+fn a_thread_that_cannot_be_kept_does_not_take_those_before_it_along() {
+    let db = MailStore::temp();
+    let now = now_ms();
+    let fake = Fake::new("me@example.com");
+    for n in 0..3 {
+        fake.add(Fake::thread(&format!("t{n}"), &["INBOX"], now - n * 60_000));
+    }
+    assert_eq!(backfill_step(&*fake, &db).unwrap(), Step::More);
+    db.write(|tx| {
+        Ok(tx.execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON contents
+             WHEN NEW.thread = (SELECT rowid FROM threads WHERE id = 't1')
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )?)
+    })
+    .unwrap();
+    assert!(backfill_step(&*fake, &db).is_err());
+    assert!(db.thread("t0").unwrap().unwrap().loaded);
+    assert!(!db.thread("t1").unwrap().unwrap().loaded);
+    db.write(|tx| Ok(tx.execute_batch("DROP TRIGGER refuse")?))
+        .unwrap();
+    while backfill_step(&*fake, &db).unwrap() == Step::More {}
+    assert_eq!(db.counts().unwrap(), (3, 3));
+    remove_db(&db);
+}
+
+#[test]
 fn a_fill_job_waits_once_the_days_budget_is_used_and_keeps_what_it_used() {
     let db = MailStore::temp();
     let fake = inbox(30);
