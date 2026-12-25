@@ -67,6 +67,7 @@ fn what_a_copy_would_lose_is_named_and_the_move_keeps_it() {
     };
     assert_eq!(ways("etag", json!("\"8\"")), nothing);
     assert_eq!(ways("transparency", json!("transparent")), nothing);
+    assert_eq!(ways("visibility", json!("private")), nothing);
     assert_eq!(ways("colorId", json!("5")), nothing);
     assert_eq!(
         ways(
@@ -88,7 +89,8 @@ fn what_a_copy_would_lose_is_named_and_the_move_keeps_it() {
             Stays::Video,
         ),
         ("description", json!("<b>Card</b>"), Stays::Notes),
-        ("visibility", json!("private"), Stays::Details),
+        ("visibility", json!("public"), Stays::Details),
+        ("visibility", json!("confidential"), Stays::Details),
         (
             "extendedProperties",
             json!({"private": {"a": "b"}}),
@@ -204,6 +206,7 @@ fn a_move_whose_answer_got_lost_is_looked_for_and_not_asked_again() {
 fn a_copy_whose_answer_got_lost_is_found_by_its_own_id_or_not_at_all() {
     let mut free = alone();
     free["transparency"] = json!("transparent");
+    free["visibility"] = json!("private");
     let event = seen(&free);
     let mut copy = free.clone();
     copy["id"] = json!("0a1b2c3d");
@@ -214,7 +217,7 @@ fn a_copy_whose_answer_got_lost_is_found_by_its_own_id_or_not_at_all() {
             (_, 200) => Reply::json(200, &copy),
             _ => Reply::status(there),
         });
-        match google().copied(&event, "team", &draft(&event)) {
+        match google().copied("team", &draft(&event)) {
             Ok(copy) => assert_eq!((copy.id.as_str(), there), ("0a1b2c3d", 200)),
             Err(error) => assert!(there != 200 && error.is::<Unsure>()),
         }
@@ -225,8 +228,9 @@ fn a_copy_whose_answer_got_lost_is_found_by_its_own_id_or_not_at_all() {
             .collect();
         assert_eq!(ids, ["0a1b2c3d", "0a1b2c3d"]);
         assert_eq!(sent[0].json()["transparency"], "transparent");
+        assert_eq!(sent[0].json()["visibility"], "private");
     }
     let server = serve(|_| Reply::status(403));
-    let refused = google().copied(&event, "team", &draft(&event)).unwrap_err();
+    let refused = google().copied("team", &draft(&event)).unwrap_err();
     assert!(refused.is::<NotAllowed>() && sent(&server).len() == 1);
 }

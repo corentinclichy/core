@@ -62,11 +62,8 @@ impl Microsoft {
         }
     }
 
-    pub(super) fn copied(&self, event: &Event, calendar: &str, draft: &Draft) -> Result<Event> {
-        let mut body = made(draft)?;
-        if event.free {
-            body["showAs"] = json!("free");
-        }
+    pub(super) fn copied(&self, calendar: &str, draft: &Draft) -> Result<Event> {
+        let body = made(draft)?;
         let path = format!("/calendars/{}/events", segment(calendar));
         let ask = || self.0.ask("POST", &path, &[], &READ, Some(&body));
         let is_lost = |error: &anyhow::Error| error.is::<Unsure>() || error.is::<Changed>();
@@ -123,7 +120,7 @@ fn lost(item: &Value, known: &Event) -> Option<Stays> {
     };
     let places = item["locations"].as_array().map_or(&[][..], Vec::as_slice);
     let is_kept = item["importance"] == "normal"
-        && item["sensitivity"] == "normal"
+        && matches!(item["sensitivity"].as_str(), Some("normal" | "private"))
         && matches!(item["showAs"].as_str(), Some("busy" | "free"))
         && places.len() <= 1
         && places.iter().chain([&item["location"]]).all(is_named)

@@ -80,11 +80,8 @@ impl Google {
         })
     }
 
-    pub(super) fn copied(&self, event: &Event, calendar: &str, draft: &Draft) -> Result<Event> {
-        let mut body = self.made(calendar, draft);
-        if event.free {
-            body["transparency"] = json!("transparent");
-        }
+    pub(super) fn copied(&self, calendar: &str, draft: &Draft) -> Result<Event> {
+        let body = self.made(calendar, draft);
         let ask = || {
             self.0.ask(
                 "POST",
@@ -139,7 +136,7 @@ fn lost(item: &Value, known: &Event) -> Option<Stays> {
                 "summary" => (text(value) == known.title, Stays::Details),
                 "location" => (text(value) == known.place, Stays::Details),
                 "status" => (value == "confirmed", Stays::Details),
-                "visibility" => (value == "default", Stays::Details),
+                "visibility" => (value == "default" || value == "private", Stays::Details),
                 "transparency" => (value == "opaque" || known.free, Stays::Details),
                 "start" | "end" => (is_here(value), Stays::Details),
                 "reminders" => (is_one_popup(&value["overrides"]), Stays::Details),

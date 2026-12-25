@@ -63,16 +63,13 @@ impl Zoho {
         }
     }
 
-    pub(super) fn copied(&self, event: &Event, calendar: &str, draft: &Draft) -> Result<Event> {
+    pub(super) fn copied(&self, calendar: &str, draft: &Draft) -> Result<Event> {
         if draft.place.chars().count() > LONGEST_PLACE
             || draft.notes.chars().count() > LONGEST_NOTES
         {
             return Err(NotAllowed.into());
         }
-        let mut data = made(draft);
-        if event.free {
-            data["transparency"] = json!(1);
-        }
+        let data = made(draft);
         let path = format!("/calendars/{}/events", segment(calendar));
         let answer = self.change("POST", &path, &data)?;
         self.changed(calendar, &answer).map_err(|_| Unsure.into())
@@ -101,7 +98,6 @@ fn lost(item: &Value, known: &Event) -> Option<Stays> {
     };
     let is_kept = is_one
         && is_blank(&item["url"])
-        && is_blank(&item["isprivate"])
         && matches!(item["etype"].as_str(), None | Some("EVENT"))
         && text(&item["title"]) == known.title
         && text(&item["location"]) == known.place

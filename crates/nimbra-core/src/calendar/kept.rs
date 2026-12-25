@@ -265,6 +265,7 @@ mod tests {
             reminds: Default::default(),
             own_reminders: false,
             deletable: true,
+            keeps_private: true,
         }
     }
 
@@ -290,6 +291,9 @@ mod tests {
             answer: None,
             free: false,
             private: false,
+            marked_private: false,
+            can_set_free: true,
+            can_set_private: true,
             reminder: None,
             color: None,
         }

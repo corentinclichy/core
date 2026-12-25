@@ -513,6 +513,8 @@ mod tests {
             was: None,
             reminder: None,
             color: None,
+            free: false,
+            marked_private: false,
             video: false,
             agreed: 0,
         };

@@ -51,6 +51,7 @@ fn what_a_copy_would_lose_is_named_and_the_move_keeps_it() {
         copied: None,
     };
     assert_eq!(ways("transparency", json!(1)), nothing);
+    assert_eq!(ways("isprivate", json!(true)), nothing);
     assert_eq!(
         ways("richtext_description", json!("<div><br></div>")),
         nothing
@@ -66,7 +67,6 @@ fn what_a_copy_would_lose_is_named_and_the_move_keeps_it() {
             Stays::Notes,
         ),
         ("url", json!("https://example.com"), Stays::Details),
-        ("isprivate", json!(true), Stays::Details),
         (
             "reminders",
             json!([{"minutes": "-10", "action": "email"}]),
@@ -121,7 +121,7 @@ fn a_copy_whose_answer_got_lost_is_not_taken_for_one_that_looks_the_same() {
         "POST" => Reply::status(502),
         _ => Reply::json(200, &json!({"events": [alone()]})),
     });
-    let error = zoho().copied(&event, "new", &draft).unwrap_err();
+    let error = zoho().copied("new", &draft).unwrap_err();
     assert!(error.is::<Unsure>());
     assert_eq!(server.requests(), 1);
     // Longer than Zoho takes, it would be cut.
@@ -129,11 +129,6 @@ fn a_copy_whose_answer_got_lost_is_not_taken_for_one_that_looks_the_same() {
         notes: "a".repeat(LONGEST_NOTES + 1),
         ..draft
     };
-    assert!(
-        zoho()
-            .copied(&event, "new", &long)
-            .unwrap_err()
-            .is::<NotAllowed>()
-    );
+    assert!(zoho().copied("new", &long).unwrap_err().is::<NotAllowed>());
     assert_eq!(server.requests(), 1);
 }
