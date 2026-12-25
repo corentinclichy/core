@@ -563,7 +563,8 @@ impl MailStore {
 
     /// Keeps whether threads have files attached and invitations (`Summary::has_attachments`,
     /// `Summary::has_invite`), as `attachment_flags` found, for those the store keeps; the
-    /// others, and what was not found, are left alone. Blocking (disk).
+    /// others, what was not found, and those kept with their messages (which settle it:
+    /// `Content::attached`) are left alone. Blocking (disk).
     pub fn keep_attachment_flags(&self, flags: Vec<(String, mail::Attached)>) -> Result<()> {
         if flags.is_empty() {
             return Ok(());
@@ -571,12 +572,39 @@ impl MailStore {
         self.write(move |tx| {
             let mut statement = tx.prepare_cached(
                 "UPDATE threads SET attachments = coalesce(?2, attachments),
-                   invite = coalesce(?3, invite) WHERE id = ?1",
+                   invite = coalesce(?3, invite)
+                 WHERE id = ?1 AND rowid NOT IN (SELECT thread FROM contents)",
             )?;
             for (id, found) in &flags {
                 statement.execute(params![id, found.files, found.invite])?;
             }
             Ok(())
+        })
+    }
+
+    /// Settles whether threads kept with their messages have files attached and an
+    /// invitation (`Content::attached`) where the row does not say: those kept before
+    /// `put_content` settled it, most on Gmail, whose rows only know it once shown. Up to
+    /// `most` a call; how many it settled. Blocking (disk).
+    pub(crate) fn settle_attachments(&self, most: usize) -> Result<usize> {
+        self.write(move |tx| {
+            let unsettled: Vec<(i64, Vec<u8>)> = tx
+                .prepare_cached(
+                    "SELECT c.thread, c.data FROM contents c JOIN threads t ON t.rowid = c.thread
+                     WHERE t.attachments IS NULL OR t.invite IS NULL LIMIT ?1",
+                )?
+                .query_map([most as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut put = tx.prepare_cached(
+                "UPDATE threads SET attachments = ?2, invite = ?3 WHERE rowid = ?1",
+            )?;
+            for (rowid, data) in &unsettled {
+                // One that no longer reads shows none, rather than being read again each time.
+                let (files, invite) = serde_json::from_slice::<Content>(data)
+                    .map_or((false, false), |content| content.attached());
+                put.execute(params![rowid, files, invite])?;
+            }
+            Ok(unsettled.len())
         })
     }
 
@@ -737,6 +765,25 @@ impl MailStore {
         self.search_rows(query, count, label, false, Some(after))
     }
 
+    /// How many kept threads `search` finds in all. Blocking (disk).
+    pub fn search_count(
+        &self,
+        query: &Query,
+        label: impl Fn(&str) -> Option<String>,
+    ) -> Result<usize> {
+        let Some((matching, rest)) = kept_query(query) else {
+            return Ok(0);
+        };
+        if rest.is_empty() {
+            let first = (i64::MAX, i64::MAX);
+            return self
+                .read(|db| Ok(newest_found(db, &matching, false, usize::MAX, first)?.len()));
+        }
+        let mut count = 0;
+        self.search_each(query, usize::MAX, label, false, None, |_| count += 1)?;
+        Ok(count)
+    }
+
     /// `search` of the messages kept one by one (`mail::message_row_id`), for a list of
     /// messages (conversations off): each message the search surely finds, newest first,
     /// never a conversation. Only messages listed before are kept so. Blocking (disk).
@@ -758,8 +805,24 @@ impl MailStore {
         messages: bool,
         after: Option<&str>,
     ) -> Result<Vec<Row>> {
-        let Some((matching, rest)) = fts_query(query) else {
-            return Ok(Vec::new());
+        let mut found = Vec::new();
+        self.search_each(query, count, label, messages, after, |row| found.push(row))?;
+        Ok(found)
+    }
+
+    /// Hands `each` the rows a search finds (`search_rows`), one after the other, `count` at
+    /// most.
+    fn search_each(
+        &self,
+        query: &Query,
+        count: usize,
+        label: impl Fn(&str) -> Option<String>,
+        messages: bool,
+        after: Option<&str>,
+        mut each: impl FnMut(Row),
+    ) -> Result<()> {
+        let Some((matching, rest)) = kept_query(query) else {
+            return Ok(());
         };
         // A row still to be settled may not be found in the end: they are read one after the
         // other, newest first, until enough are found or the index has no more.
@@ -781,14 +844,14 @@ impl MailStore {
                         .optional()?;
                     match place {
                         Some(place) => place,
-                        None => return Ok(Vec::new()),
+                        None => return Ok(()),
                     }
                 }
                 None => (i64::MAX, i64::MAX),
             };
-            let mut found = Vec::new();
+            let mut found = 0;
             for rowid in newest_found(&db, &matching, messages, most, past)? {
-                if found.len() == count {
+                if found == count {
                     break;
                 }
                 // Given up on: something else is typed by now (`quota::unless`).
@@ -798,10 +861,11 @@ impl MailStore {
                     || rest.matches(&row, &crate::query::haystack(&row), today, &label)
                         == Some(true)
                 {
-                    found.push(row);
+                    found += 1;
+                    each(row);
                 }
             }
-            Ok(found)
+            Ok(())
         })
     }
 
@@ -2401,26 +2465,41 @@ fn kept_sql() -> String {
 /// kept, and looking all of that up to sort it takes far longer.
 const LOOK_UP: usize = if cfg!(test) { 10 } else { 1000 };
 
-/// The rows a search finds (`matching`, an FTS5 query), newest first: `most` at most, none a
-/// shared mailbox's, and only those listed after `past` (a row's time and rowid).
+/// The rows a search finds (`matching`), newest first: `most` at most, none a shared
+/// mailbox's, and only those listed after `past` (a row's time and rowid).
 fn newest_found(
     db: &Connection,
-    matching: &str,
+    matching: &Found,
     messages: bool,
     most: usize,
     past: (i64, i64),
 ) -> Result<Vec<i64>> {
-    crate::quota::go_on()?;
-    let mut found = db
-        .prepare_cached("SELECT rowid FROM search WHERE search MATCH ?1")?
-        .query_map([matching], |row| row.get(0))?
-        .collect::<rusqlite::Result<Vec<i64>>>()?;
     crate::quota::go_on()?;
     let listed = format!(
         "{} AND NOT EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?1)
          AND (timestamp_ms, rowid) < (?2, ?3)",
         rows_of(messages)
     );
+    let words = match matching {
+        Found::Words(words) => words,
+        // Without words, the rows with files or an invitation, or with neither.
+        Found::Files(files) => {
+            let files = match files {
+                true => "(attachments = 1 OR invite = 1)",
+                false => "attachments = 0 AND invite = 0",
+            };
+            return Ok(db
+                .prepare_cached(&newest_first_sql(&format!("{files} AND {listed}")))?
+                .query_map(params![mail::SHARED, past.0, past.1], |row| row.get(0))?
+                .take(most)
+                .collect::<rusqlite::Result<_>>()?);
+        }
+    };
+    let mut found = db
+        .prepare_cached("SELECT rowid FROM search WHERE search MATCH ?1")?
+        .query_map([words], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    crate::quota::go_on()?;
     if found.len() <= LOOK_UP {
         let mut look = db.prepare_cached(&format!(
             "SELECT timestamp_ms, rowid FROM threads WHERE rowid = ?4 AND {listed}"
@@ -2645,10 +2724,13 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
            attachments = CASE
              WHEN excluded.timestamp_ms <> timestamp_ms
                OR excluded.message_count <> message_count THEN excluded.attachments
+             WHEN attachments IS NOT NULL AND rowid IN (SELECT thread FROM contents)
+               THEN attachments
              ELSE coalesce(excluded.attachments, attachments) END,
            invite = CASE
              WHEN excluded.timestamp_ms <> timestamp_ms
                OR excluded.message_count <> message_count THEN excluded.invite
+             WHEN invite IS NOT NULL AND rowid IN (SELECT thread FROM contents) THEN invite
              ELSE coalesce(excluded.invite, invite) END,
            message_id = coalesce(excluded.message_id, message_id),
            people = coalesce(excluded.people, people),
@@ -2955,6 +3037,11 @@ fn put_data(
         .chain(content.aside.iter().map(|e| &e.header));
     put_message_ids(tx, kept.rowid, headers.map(|h| h.message_id.as_str()))?;
     put_decrypted(tx, kept.rowid, content)?;
+    let (files, invite) = content.attached();
+    tx.execute(
+        "UPDATE threads SET attachments = ?2, invite = ?3 WHERE rowid = ?1",
+        params![kept.rowid, files, invite],
+    )?;
     index(tx, kept.rowid)?;
     Ok(true)
 }
@@ -3060,6 +3147,25 @@ impl Content {
         row.protect_subject();
     }
 
+    /// Whether its messages have files attached, and an invitation, as the reader lists
+    /// them (`mime`: never a picture the text shows, nor a signature): what the row's
+    /// paperclip and `has:attachment` go by once its messages are kept, whatever the
+    /// server guessed.
+    fn attached(&self) -> (bool, bool) {
+        let mut found = (false, false);
+        let headers = std::iter::once(&self.header)
+            .chain(self.earlier.iter().map(|m| &m.header))
+            .chain(self.aside.iter().map(|m| &m.header));
+        for file in headers.flat_map(|h| &h.attachments) {
+            if mail::is_invite_file(&file.name, &file.mime) {
+                found.1 = true;
+            } else {
+                found.0 = true;
+            }
+        }
+        found
+    }
+
     /// The Subject its messages' encryption hid, newest first (`Row::protect_subject`).
     fn protected_subject(&self) -> Option<&str> {
         std::iter::once(&self.header)
@@ -3144,7 +3250,7 @@ impl Content {
 /// in the index (a word, a phrase, `with:`, `from:`, `to:`, `cc:` or `subject:`), and none
 /// it could only guess at (a word in an `OR` with other kinds of words).
 pub fn can_search(query: &Query) -> bool {
-    fts_query(query).is_some()
+    kept_query(query).is_some()
 }
 
 /// Whether the kept mail answers a search whole, not only surely: words the index finds
@@ -3154,7 +3260,8 @@ pub fn answers_whole(query: &Query) -> bool {
     use crate::query::{Place, Term};
     // What each kept row settles for sure: its people (with its messages kept, as they all
     // are then), subject, flags, date and folders. Not Bcc (others' copies don't show it),
-    // Trash, Spam or Done (the kept mail may not hold them), nor files or Gmail words.
+    // Trash, Spam or Done (the kept mail may not hold them), nor file names or Gmail words.
+    // Files attached are settled by the messages kept (`Content::attached`).
     let settled = |term: &Term| match &term.what {
         What::In(place) => matches!(
             place,
@@ -3167,14 +3274,55 @@ pub fn answers_whole(query: &Query) -> bool {
         | What::Subject(_)
         | What::Is(_)
         | What::Since(_)
-        | What::Before(_) => true,
+        | What::Before(_)
+        | What::Attachment => true,
         _ => false,
     };
-    fts_query(query).is_some_and(|(_, rest)| {
+    kept_query(query).is_some_and(|(_, rest)| {
         rest.groups
             .iter()
             .all(|group| matches!(group.0.as_slice(), [term] if settled(term)))
     })
+}
+
+/// What the kept mail is asked for a search: its words as `fts_query` has them, and the
+/// rest for each row; with no words, a search for files attached (`has:attachment`) or
+/// none reads the rows that say so, newest first, the rest settled by each. `None` when the
+/// kept mail cannot answer it.
+fn kept_query(query: &Query) -> Option<(Found, Query)> {
+    if let Some((matching, rest)) = fts_query(query) {
+        return Some((Found::Words(matching), rest));
+    }
+    let (at, files) =
+        query
+            .groups
+            .iter()
+            .enumerate()
+            .find_map(|(at, group)| match group.0.as_slice() {
+                [
+                    Term {
+                        not,
+                        what: What::Attachment,
+                    },
+                ] => Some((at, !not)),
+                _ => None,
+            })?;
+    let words = query
+        .terms()
+        .any(|term| matches!(term.what, What::Text(_) | What::With(_)));
+    (!words && query.groups.len() <= SEARCH_WORDS).then(|| {
+        let mut rest = query.clone();
+        rest.groups.remove(at);
+        (Found::Files(files), rest)
+    })
+}
+
+/// What the kept mail reads for a search (`kept_query`): the rows its words find, or with
+/// none, those with files attached (or without).
+#[derive(Clone)]
+enum Found {
+    Words(String),
+    Files(bool),
 }
 
 /// An FTS5 query for a search's words, and the rest of the search, for each row found: each

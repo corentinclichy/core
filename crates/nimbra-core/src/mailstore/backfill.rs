@@ -275,6 +275,10 @@ impl Progress {
     }
 }
 
+/// How many threads kept before their messages settled whether they have files are settled
+/// a step (`MailStore::settle_attachments`): from the disk alone, no network.
+const SETTLE_A_STEP: usize = 2_000;
+
 /// A step that takes this long is said in the log, with what it was at.
 const SLOW_STEP: Duration = Duration::from_secs(60);
 /// The messages kept in one write, in bytes, once past it: a larger one would hold up what
@@ -304,7 +308,11 @@ fn step(
 ) -> Result<Step> {
     let now = progress(db)?;
     if now.done {
-        return Ok(Step::Done);
+        // Last, from what is kept: whether each thread has files (`settle_attachments`).
+        return Ok(match db.settle_attachments(SETTLE_A_STEP)? {
+            0 => Step::Done,
+            _ => Step::More,
+        });
     }
     note_done(client, db)?;
     let background = |work: &mut dyn FnMut() -> Result<Step>| match hold {
