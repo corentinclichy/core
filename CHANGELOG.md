@@ -17,6 +17,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - `calendar::Provider::update` takes which `Times` of a repeating event it changes: this one, this one and the following, or all of them, and `delete` takes the following too. `calendar::series` says which of these a provider can do (`choices`), which times changed or cancelled one by one would be lost (`lost`), and why a series was not changed, or only half (`Refused`, `Loses`, `HalfDone`). Thanks, [corentinclichy](https://github.com/corentinclichy).
 - `calendar::moving` puts an event on another calendar: `Provider::move_to` where Google or Zoho moves it, else `Provider::copy`, then a delete once the copy is certain. `Provider::ways` says what stands in the way, such as guests or attachments, and `moving::Halfway` what was only done in part. Thanks, [corentinclichy](https://github.com/corentinclichy).
 - `calendar::Provider` makes a calendar in an account and deletes one that is the user's (`create_calendar`, `delete_calendar`), never the account's own; `Calendar::deletable` says which. A new sign-in asks Google and Zoho for it, and one from before goes on working: `SignInAgain` says when it does not cover this. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- The calendar's sign-in asks Google and Zoho to see when people are busy, never what they do. One from before goes on working without it.
 
 ## [0.1.130] - 2026-12-25
 

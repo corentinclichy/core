@@ -38,13 +38,17 @@ const GOOGLE_SCOPES: [&str; 2] = [
     "https://www.googleapis.com/auth/calendar.events",
     "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
 ];
-/// Making and deleting calendars: asked for too, and the rest works without it.
-const GOOGLE_MANAGE_SCOPE: &str = "https://www.googleapis.com/auth/calendar.calendars";
+/// Making and deleting calendars, and when guests are busy without what they do: asked for
+/// too, and the rest works without them.
+const GOOGLE_MORE_SCOPES: [&str; 2] = [
+    "https://www.googleapis.com/auth/calendar.calendars",
+    "https://www.googleapis.com/auth/calendar.events.freebusy",
+];
 const MICROSOFT_SCOPE: &str =
     "https://graph.microsoft.com/Calendars.ReadWrite offline_access openid email profile";
 const ZOHO_SCOPE: &str = "ZohoCalendar.calendar.READ,ZohoCalendar.calendar.CREATE,\
                           ZohoCalendar.calendar.DELETE,ZohoCalendar.event.ALL,\
-                          AaaServer.profile.READ";
+                          ZohoCalendar.freebusy.READ,AaaServer.profile.READ";
 /// How long the browser may take to say what it came back with.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -292,7 +296,7 @@ impl Config {
         hint: Option<&str>,
     ) -> Result<String> {
         let challenge = pkce_challenge(verifier);
-        let google_scope = format!("{} {GOOGLE_MANAGE_SCOPE}", GOOGLE_SCOPES.join(" "));
+        let google_scope = [GOOGLE_SCOPES, GOOGLE_MORE_SCOPES].concat().join(" ");
         let (page, scope, more): (&str, &str, &[(&str, &str)]) = match self.service {
             Service::Google => (
                 "https://accounts.google.com/o/oauth2/v2/auth",
@@ -929,8 +933,8 @@ impl SignIn {
     }
 }
 
-/// Google lets the user untick what an app asks for: both of these are needed, and not
-/// `GOOGLE_MANAGE_SCOPE`.
+/// Google lets the user untick what an app asks for: both of `GOOGLE_SCOPES` are needed, and not
+/// `GOOGLE_MORE_SCOPES`.
 fn allows(granted: Option<&str>) -> bool {
     granted.is_some_and(|granted| {
         GOOGLE_SCOPES
@@ -1005,11 +1009,10 @@ mod tests {
         assert!(allows(Some(&all)));
         assert!(!allows(Some(GOOGLE_SCOPES[0])));
         assert!(!allows(None));
-        // Making calendars is asked for, and can be left out.
-        assert!(!all.contains(GOOGLE_MANAGE_SCOPE));
+        // Making calendars and seeing when guests are busy are asked for, and can be left out.
         let url = config(Service::Google).page_url("http://localhost:1", "v", "s1", None);
         let asked = param(&url.unwrap(), "scope").unwrap();
-        assert_eq!(asked, format!("{all} {GOOGLE_MANAGE_SCOPE}"));
+        assert_eq!(asked, format!("{all} {}", GOOGLE_MORE_SCOPES.join(" ")));
     }
 
     #[test]
