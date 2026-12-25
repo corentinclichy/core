@@ -387,6 +387,18 @@ impl Job {
         })
     }
 
+    /// Calls it back while it waits to be sent: from here on it is for Drafts (`save_draft`),
+    /// as `Stage::Writing`, and is never sent. False when it does not wait: a request is
+    /// out, or it is over. It does not block, so the caller writes it down after (`keep`).
+    pub fn call_back(&self) -> bool {
+        let mut state = self.state();
+        let waits = state.stage == Stage::Held;
+        if waits {
+            state.stage = Stage::Writing;
+        }
+        waits
+    }
+
     /// Puts it in Gmail's Drafts. Until that works it stays on disk. Blocking.
     pub fn to_drafts(&self) -> bool {
         self.saved_as_draft().is_some()
@@ -394,14 +406,15 @@ impl Job {
 
     /// The same, for who needs the draft's id.
     pub fn saved_as_draft(&self) -> Option<String> {
+        self.save_draft().ok()
+    }
+
+    /// The same, for who needs to know why it did not work.
+    pub fn save_draft(&self) -> anyhow::Result<String> {
         let (draft_id, outgoing) = self.mail();
-        let id = self
-            .client
-            .keep_as_draft(draft_id.as_deref(), &outgoing)
-            .ok()?
-            .id;
+        let draft = self.client.keep_as_draft(draft_id.as_deref(), &outgoing)?;
         self.forget();
-        Some(id)
+        Ok(draft.id)
     }
 
     /// Deletes what was saved of a discarded message. Until that works it stays on disk.
@@ -698,6 +711,55 @@ mod tests {
         assert_eq!(sent.len(), 3);
         assert_eq!(sent[2][0], "ana-left@example.com");
         assert_eq!(sent[2][2], "");
+    }
+
+    #[test]
+    fn a_message_called_back_goes_to_drafts_with_its_files_and_is_never_sent() {
+        use crate::testing::Fake;
+        let store = Arc::new(Store::temp());
+        let fake = Fake::new("me@example.com");
+        let client: Arc<mail::Client> = fake.clone();
+        let mail = with_file(vec![7; 9]);
+        let job = Job::new(String::new(), 1, client.clone(), Some(store.clone()), mail).unwrap();
+        fake.offline.store(true, Ordering::SeqCst);
+        assert!(job.send().unwrap().unwrap_err().is::<mail::Offline>());
+        assert!(job.call_back() && job.keep());
+        assert!(!job.call_back(), "once");
+        assert!(job.save_draft().unwrap_err().is::<mail::Offline>());
+        // The app ended there: the next run finds it for Drafts.
+        drop(job);
+        let found = Job::left_behind("", &client, &store);
+        assert_eq!(found[0].stage(), Stage::Writing);
+        fake.offline.store(false, Ordering::SeqCst);
+        assert!(found[0].send().is_none());
+        let id = found[0].save_draft().unwrap();
+        assert_eq!(fake.drafts.lock().unwrap()[&id].files[0].bytes, [7; 9]);
+        assert!(fake.sent.lock().unwrap().is_empty());
+        assert!(Job::left_behind("", &client, &store).is_empty());
+    }
+
+    #[test]
+    fn a_message_called_back_as_it_goes_is_sent_or_called_back_never_both() {
+        use crate::testing::Fake;
+        for _ in 0..200 {
+            let fake = Fake::new("me@example.com");
+            let store = Some(Arc::new(Store::temp()));
+            let mail = with_file(vec![1]);
+            let job = Job::new(String::new(), 1, fake.clone(), store, mail).unwrap();
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let sending = std::thread::spawn({
+                let (job, start) = (job.clone(), start.clone());
+                move || {
+                    start.wait();
+                    job.send().is_some()
+                }
+            });
+            start.wait();
+            let called_back = job.call_back();
+            let sent = sending.join().unwrap();
+            assert_ne!(sent, called_back);
+            assert_eq!(fake.sent.lock().unwrap().len(), usize::from(sent));
+        }
     }
 
     #[test]

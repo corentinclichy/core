@@ -7,6 +7,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Added
 
 - `MailStore::search_count` says how many conversations of the kept mail a search finds. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `sending::Job::call_back` stops a message that waits to be sent, and `save_draft` puts it in Drafts, saying why when it can't. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ### Changed
 
