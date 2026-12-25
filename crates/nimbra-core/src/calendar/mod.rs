@@ -5,6 +5,7 @@
 //! - `signin`: the sign-in in the browser, apart from the mail's own, and its tokens.
 //! - `google`, `microsoft`, `zoho`: each provider's calls, as a `Provider`.
 //! - `kept`: the copy in the encrypted store that opens at once and works offline.
+//! - `search`: finding an event by its words, in what is kept and at the providers.
 //! - `planning`: which events overlap, and when everyone asked about is free.
 //!
 //! Invitations go out from the provider: an event saved with guests is sent to them by it,
@@ -16,6 +17,7 @@ mod google;
 pub mod kept;
 mod microsoft;
 pub mod planning;
+pub mod search;
 pub mod signin;
 mod zoho;
 mod zones;
@@ -413,6 +415,10 @@ pub trait Provider: Send + Sync {
     /// own. Cancelled ones are left out.
     fn events(&self, calendar: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Event>>;
 
+    /// The events of `calendar` that have the words asked for, at any time as far as the
+    /// provider can say, and what it did not look in. Of a repeating event, its next time.
+    fn search(&self, calendar: &str, asked: &search::Asked) -> Result<search::Found>;
+
     /// Makes an event. Its guests get their invitation from the provider. Of a repeating one,
     /// its first time is returned.
     fn create(&self, calendar: &str, draft: &Draft) -> Result<Event>;
@@ -461,7 +467,7 @@ pub fn provider(account: &Account, tokens: Arc<Tokens>) -> Box<dyn Provider> {
     match account.service {
         Service::Google => Box::new(google::Google(api)),
         Service::Microsoft => Box::new(microsoft::Microsoft(api)),
-        Service::Zoho => Box::new(zoho::Zoho(api)),
+        Service::Zoho => Box::new(zoho::Zoho(api, search::Scanned::default())),
     }
 }
 

@@ -6,6 +6,7 @@ use html2text::render::RichAnnotation;
 use serde_json::{Value, json};
 
 use super::api::{Api, MAX_PAGES, segment, text};
+use super::search::{Asked, Found, MOST_SERIES};
 use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Repeat, Times, When};
 use super::{Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Unsure};
 use super::{around_first, color, deleted, first, join_in, knows_who_loses, line, link};
@@ -16,6 +17,15 @@ pub(super) struct Google(pub Api);
 
 /// The most HTML read of an event's notes: far more than `MOST_NOTES` of text needs.
 const MOST_HTML: usize = 256 * 1024;
+
+/// The events asked for. Where someone works that day is not one: it is left out.
+const KINDS: [(&str, &str); 5] = [
+    ("eventTypes", "default"),
+    ("eventTypes", "focusTime"),
+    ("eventTypes", "fromGmail"),
+    ("eventTypes", "outOfOffice"),
+    ("eventTypes", "birthday"),
+];
 
 /// How the id of a calendar made besides someone's own ends. Their own has their address.
 const MADE: &str = "@group.calendar.google.com";
@@ -203,6 +213,54 @@ impl Google {
         let times = answer["items"].as_array()?.iter();
         first(times.filter_map(|item| self.read(calendar, item)).collect())
     }
+
+    /// The time of the repeating event `uid` that comes after `now`, else its last one.
+    fn next_of(
+        &self,
+        calendar: &str,
+        uid: &str,
+        now: DateTime<Utc>,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Option<Event>> {
+        let path = format!("/calendars/{}/events", segment(calendar));
+        let now = stamp(now);
+        for (bound, most) in [("timeMin", "10"), ("timeMax", "2500")] {
+            let (mut last, mut page) = (None, String::new());
+            for _ in 0..MAX_PAGES {
+                if !wanted() {
+                    return Ok(None);
+                }
+                let mut query = vec![
+                    ("iCalUID", uid),
+                    ("singleEvents", "true"),
+                    ("orderBy", "startTime"),
+                    ("maxResults", most),
+                    (bound, now.as_str()),
+                ];
+                if !page.is_empty() {
+                    query.push(("pageToken", &page));
+                }
+                let answer = self.0.get(&path, &query)?;
+                let items = answer["items"].as_array().into_iter().flatten();
+                let mut times = items.filter_map(|item| self.read(calendar, item));
+                if bound == "timeMin" {
+                    if let Some(next) = times.next() {
+                        return Ok(Some(next));
+                    }
+                } else {
+                    last = times.next_back().or(last);
+                }
+                page = text(&answer["nextPageToken"]);
+                if page.is_empty() {
+                    break;
+                }
+            }
+            if last.is_some() {
+                return Ok(last);
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn stamp(at: DateTime<Utc>) -> String {
@@ -275,18 +333,13 @@ impl Provider for Google {
         let mut events = Vec::new();
         let mut page = String::new();
         for _ in 0..MAX_PAGES {
-            // Where someone works that day is not an event: it is left out.
             let mut query = vec![
                 ("singleEvents", "true"),
                 ("maxResults", "2500"),
                 ("timeMin", from.as_str()),
                 ("timeMax", to.as_str()),
-                ("eventTypes", "default"),
-                ("eventTypes", "focusTime"),
-                ("eventTypes", "fromGmail"),
-                ("eventTypes", "outOfOffice"),
-                ("eventTypes", "birthday"),
             ];
+            query.extend(KINDS);
             if !page.is_empty() {
                 query.push(("pageToken", &page));
             }
@@ -307,6 +360,51 @@ impl Provider for Google {
             }
         }
         Err(self.0.too_long())
+    }
+
+    /// Google searches titles, notes, places, guests and organizers, at any time (`q`). A
+    /// repeating event is asked for whole, then for its next time: each of its times would
+    /// be a result otherwise.
+    fn search(&self, calendar: &str, asked: &Asked) -> Result<Found> {
+        let path = format!("/calendars/{}/events", segment(calendar));
+        let mut found = Found::default();
+        let mut series: Vec<Event> = Vec::new();
+        let mut page = String::new();
+        for turn in 0..=MAX_PAGES {
+            if turn == MAX_PAGES || !(asked.wanted)() {
+                found.limits.more = true;
+                break;
+            }
+            let mut query = vec![("q", asked.words.typed()), ("maxResults", "2500")];
+            query.extend(KINDS);
+            if !page.is_empty() {
+                query.push(("pageToken", &page));
+            }
+            let answer = self.0.get(&path, &query)?;
+            for item in answer["items"].as_array().into_iter().flatten() {
+                let Some(event) = self.read(calendar, item) else {
+                    continue;
+                };
+                // Google also finds what it calls some events in other languages.
+                if !asked.words.find(&event) {
+                    continue;
+                }
+                match item["recurrence"].is_array() {
+                    true => series.push(event),
+                    false => found.events.push(event),
+                }
+            }
+            page = text(&answer["nextPageToken"]);
+            if page.is_empty() {
+                break;
+            }
+        }
+        found.limits.more |= series.len() > MOST_SERIES;
+        for whole in series.iter().take(MOST_SERIES) {
+            let next = self.next_of(calendar, &whole.uid, asked.now, asked.wanted)?;
+            found.events.extend(next);
+        }
+        Ok(found)
     }
 
     fn create(&self, calendar: &str, draft: &Draft) -> Result<Event> {
@@ -644,6 +742,7 @@ fn close(text: &mut String, open: Option<(&str, usize)>) {
 mod tests {
     use super::*;
     use crate::calendar::api::for_tests;
+    use crate::calendar::search::Words;
     use crate::calendar::{MOST_IN_A_LINE, Service};
     use crate::fetching::serve::{Reply, Server};
 
@@ -1363,5 +1462,73 @@ mod tests {
         let at = "2026-12-01T00:00:00Z".parse().unwrap();
         assert!(google().events("c", at, at).is_err());
         assert_eq!(server.requests(), MAX_PAGES);
+    }
+
+    fn asked(words: &Words) -> Asked<'_> {
+        Asked {
+            words,
+            now: "2026-12-22T09:00:00Z".parse().unwrap(),
+            wanted: &|| true,
+        }
+    }
+
+    #[test]
+    fn a_search_reads_any_time_and_gives_a_series_its_next_time() {
+        let server = Server::start(&["www.googleapis.com"]);
+        server.handle(|asked| {
+            let mut one = invited();
+            let answer = if asked.path.contains("iCalUID=") {
+                one["id"] = json!("whole_20261228T100000Z");
+                one["recurringEventId"] = json!("whole");
+                json!({"items": [one]})
+            } else {
+                let mut whole = invited();
+                whole["id"] = json!("whole");
+                whole["recurrence"] = json!(["RRULE:FREQ=WEEKLY"]);
+                let mut other = invited();
+                other["summary"] = json!("Out of office");
+                other["description"] = json!("");
+                json!({"items": [one, whole, other]})
+            };
+            Some(Reply::json(200, &answer))
+        });
+        let title = invited()["summary"].as_str().unwrap().to_uppercase();
+        let words = Words::new(&title).unwrap();
+        let found = google().search("ana@example.com", &asked(&words)).unwrap();
+        assert_eq!(found.limits, Default::default());
+        let ids: Vec<&str> = found.events.iter().map(|event| event.id.as_str()).collect();
+        assert_eq!(ids.len(), 2, "what does not have the words is left out");
+        assert_eq!(ids[1], "whole_20261228T100000Z");
+        let log = server.log();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].path.contains("q=") && !log[0].path.contains("timeMin"));
+        assert!(log[1].path.contains("timeMin=2026-12-22T09"));
+        assert!(log[1].path.contains("orderBy=startTime"));
+    }
+
+    #[test]
+    fn a_series_that_is_over_is_found_at_its_last_time() {
+        let server = Server::start(&["www.googleapis.com"]);
+        server.handle(|asked| {
+            let at = |id: &str| {
+                let mut one = invited();
+                one["id"] = json!(id);
+                one
+            };
+            Some(Reply::json(
+                200,
+                &match asked.path.contains("timeMax") {
+                    true => json!({"items": [at("first"), at("last")]}),
+                    false => json!({"items": []}),
+                },
+            ))
+        });
+        let now = "2026-12-22T09:00:00Z".parse().unwrap();
+        let last = google().next_of("ana@example.com", "u", now, &|| true);
+        assert_eq!(last.unwrap().unwrap().id, "last");
+        let requests = server.requests();
+        let none = google().next_of("ana@example.com", "u", now, &|| false);
+        assert_eq!(none.unwrap(), None);
+        assert_eq!(server.requests(), requests, "nobody waits for it");
     }
 }
