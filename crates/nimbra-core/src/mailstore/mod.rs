@@ -532,22 +532,14 @@ impl MailStore {
     /// What the database keeps: its threads, their messages, and the oldest thread's
     /// time. Blocking (disk).
     pub fn kept(&self) -> Result<KeptMail> {
-        let kind = rows_of(false);
         self.read(|db| {
-            let (threads, messages, oldest_ms) = db.query_row(
-                &format!(
-                    "SELECT count(*), coalesce(sum(message_count), 0), min(timestamp_ms)
-                     FROM threads WHERE {kind}"
-                ),
-                [],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, Option<i64>>(2)?,
-                    ))
-                },
-            )?;
+            let (threads, messages, oldest_ms) = db.query_row(&kept_sql(), [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })?;
             Ok(KeptMail {
                 threads: threads.max(0) as u64,
                 messages: messages.max(0) as u64,
@@ -1387,6 +1379,7 @@ const LEFT_SPAM_AND_TRASH: &str = "left_spam_and_trash";
 /// version, so a database tidied this way still opens in those versions.
 fn tidy(connection: &mut Connection) -> Result<()> {
     keep_columns(connection)?;
+    keep_brief(connection)?;
     keep_decrypted(connection)?;
     keep_listed(connection)?;
     keep_message_ids(connection)?;
@@ -1461,6 +1454,19 @@ fn keep_columns(connection: &mut Connection) -> Result<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+/// Adds the index that has what is asked of every row kept: when, which kind of row
+/// (`rows_of`), its labels, its messages and when it was kept. Answered from it, a question
+/// of them all (`MailStore::kept`, `kept_for`) reads a few pages of a large database, where
+/// the rows themselves are most of it. An index older versions do not name but keep up, so
+/// the database still opens in them.
+fn keep_brief(connection: &Connection) -> Result<()> {
+    connection.execute_batch(
+        "CREATE INDEX IF NOT EXISTS threads_brief
+           ON threads (timestamp_ms DESC, id, message_count, labels, fetched_ms);",
+    )?;
     Ok(())
 }
 
@@ -2028,9 +2034,10 @@ fn kept_for(db: &Connection, kept: &Mailbox, since: Option<i64>) -> Result<Vec<K
         .flatten()
         .filter(|_| since.is_none());
     let mut every = db.prepare(&format!(
-        "SELECT {COLUMNS} FROM threads t {NO_CONTENTS}
-         WHERE {} AND (?1 IS NULL OR EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?1))
-           AND (?2 IS NULL OR t.fetched_ms >= ?2)",
+        "SELECT {COLUMNS} FROM threads t {NO_CONTENTS} WHERE t.rowid IN (
+           SELECT rowid FROM threads WHERE {}
+             AND (?1 IS NULL OR EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?1))
+             AND (?2 IS NULL OR fetched_ms >= ?2))",
         rows_of(kept.messages)
     ))?;
     let threads = every
@@ -2370,6 +2377,15 @@ const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain
     t.message_id, t.people, t.decrypted,
     (SELECT json_group_array(m.message_id) FROM message_ids m WHERE m.thread = t.rowid),
     t.received_ms";
+
+/// What `MailStore::kept` asks: how many conversations, their messages, the oldest's time.
+fn kept_sql() -> String {
+    format!(
+        "SELECT count(*), coalesce(sum(message_count), 0), min(timestamp_ms)
+         FROM threads WHERE {}",
+        rows_of(false)
+    )
+}
 
 /// The newest rows the index finds (`found_sql`), with their contents. They are picked first
 /// and only those are read: a common word is in most of the mail kept, which would all be

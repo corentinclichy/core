@@ -3214,10 +3214,6 @@ fn rows_of_one_kind_are_found_through_the_index_on_their_ids() {
     let (threads, messages) = (rows_of(false), rows_of(true));
     for sql in [
         format!("SELECT count(*) FROM threads WHERE {threads} AND ?1 <> ?2"),
-        format!(
-            "SELECT count(*), sum(message_count), min(timestamp_ms) FROM threads
-             WHERE {threads} AND ?1 <> ?2"
-        ),
         format!("SELECT id FROM threads WHERE {messages} AND ?1 <> ?2"),
         "SELECT thread FROM members WHERE mailbox >= ?1 AND mailbox < ?2".into(),
     ] {
@@ -3730,5 +3726,26 @@ fn a_long_search_answer_pages_from_the_kept_mail() {
         .map(|n| format!("t{n}"))
         .collect();
     assert_eq!(seen, every);
+    remove_db(&db);
+}
+
+/// What is asked of every row kept is answered from the small index, not from the rows.
+#[test]
+fn questions_of_every_row_read_the_small_index() {
+    let db = MailStore::temp();
+    db.read(|c| {
+        for sql in [kept_sql(), "SELECT max(fetched_ms) FROM threads".into()] {
+            let plan: Vec<String> = c
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map([], |r| r.get(3))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert!(
+                plan[0].contains("COVERING INDEX threads_brief"),
+                "{sql}: {plan:?}"
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
     remove_db(&db);
 }
