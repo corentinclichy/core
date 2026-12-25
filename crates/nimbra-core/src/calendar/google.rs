@@ -1,4 +1,5 @@
-//! Google Calendar (API v3), with `calendar.events` and `calendar.calendarlist.readonly`.
+//! Google Calendar (API v3), with `calendar.events`, `calendar.calendarlist.readonly` and
+//! `calendar.calendars`, which a sign-in may lack: it is only for making and deleting calendars.
 
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Local, NaiveDate, SecondsFormat, Utc};
@@ -9,7 +10,7 @@ use super::api::{Api, MAX_PAGES, segment, text};
 use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Repeat, Times, When};
 use super::{Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Unsure};
 use super::{around_first, color, deleted, first, join_in, knows_who_loses, line, link};
-use super::{same_address, short};
+use super::{manage, same_address, short};
 use super::{stretch, twice, zone};
 
 pub(super) struct Google(pub Api);
@@ -224,6 +225,21 @@ fn soonest(reminders: &Value) -> Option<u32> {
 }
 
 impl Provider for Google {
+    fn create_calendar(&self, name: &str) -> Result<Calendar> {
+        let body = json!({"summary": name});
+        let ask = || self.0.ask("POST", "/calendars", &[], &[], Some(&body));
+        manage::make(self, name, ask, |made| {
+            made["id"].as_str().map(String::from)
+        })
+    }
+
+    fn delete_calendar(&self, calendar: &str) -> Result<()> {
+        let path = format!("/calendars/{}", segment(calendar));
+        manage::delete(self, calendar, || {
+            self.0.ask("DELETE", &path, &[], &[], None)
+        })
+    }
+
     fn calendars(&self) -> Result<Vec<Calendar>> {
         let mut calendars = Vec::new();
         let mut page = String::new();
@@ -259,6 +275,8 @@ impl Provider for Google {
                         .is_some_and(|kinds| kinds.iter().any(|kind| kind == "hangoutsMeet")),
                     own: primary || (role == "owner" && id.ends_with(MADE)),
                     answers: primary,
+                    // Many can have an owner's rights: one alone, its data owner, can delete it.
+                    deletable: !primary && same_address(&text(&item["dataOwner"]), &self.0.email),
                 });
             }
             page = text(&answer["nextPageToken"]);

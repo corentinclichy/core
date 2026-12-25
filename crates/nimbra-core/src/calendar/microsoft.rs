@@ -11,7 +11,7 @@ use super::api::{Api, MAX_PAGES, segment, text};
 use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Repeat, Times, When};
 use super::{Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Unsure};
 use super::{around_first, color, deleted, first, join_in, known_zone, knows_who_loses};
-use super::{line, link, one_line, same_address, short, stretch, twice, zones};
+use super::{line, link, manage, one_line, same_address, short, stretch, twice, zones};
 
 /// Times in UTC and notes as text, whatever the mailbox is set to.
 const READ: [(&str, &str); 2] = [
@@ -280,6 +280,21 @@ fn guest(guest: &Guest) -> Value {
 }
 
 impl Provider for Microsoft {
+    fn create_calendar(&self, name: &str) -> Result<Calendar> {
+        let body = json!({"name": name});
+        let ask = || self.0.ask("POST", "/calendars", &[], &[], Some(&body));
+        manage::make(self, name, ask, |made| {
+            made["id"].as_str().map(String::from)
+        })
+    }
+
+    fn delete_calendar(&self, calendar: &str) -> Result<()> {
+        let path = format!("/calendars/{}", segment(calendar));
+        manage::delete(self, calendar, || {
+            self.0.ask("DELETE", &path, &[], &[], None)
+        })
+    }
+
     fn calendars(&self) -> Result<Vec<Calendar>> {
         let mut calendars = Vec::new();
         let mut answer = self.0.get("/calendars", &[("$top", "100")])?;
@@ -310,6 +325,10 @@ impl Provider for Microsoft {
                     video,
                     own,
                     answers: own,
+                    deletable: !primary
+                        && own
+                        && item["isRemovable"] == true
+                        && item["isSharedWithMe"] != true,
                 });
             }
             match answer["@odata.nextLink"].as_str() {

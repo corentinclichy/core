@@ -1,4 +1,5 @@
-//! Zoho Calendar (API v1), with `ZohoCalendar.calendar.READ` and `ZohoCalendar.event.ALL`. An
+//! Zoho Calendar (API v1), with `ZohoCalendar.calendar.READ` and `ZohoCalendar.event.ALL`, and
+//! `ZohoCalendar.calendar.CREATE` and `.DELETE`, which a sign-in may lack. An
 //! event is written as JSON in the `eventdata` parameter. It is changed with PATCH, which
 //! leaves what is not named as it is; PUT would take the guests and the notes away.
 //!
@@ -17,8 +18,8 @@ use super::google::{plain, rule};
 use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Times, When};
 use super::{Changed, Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Unsure};
 use super::{
-    color, deleted, join_in, knows_who_hears, knows_who_loses, line, link, one_line, same_address,
-    short,
+    color, deleted, join_in, knows_who_hears, knows_who_loses, line, link, manage, one_line,
+    same_address, short,
 };
 use super::{stretch, twice, zone};
 
@@ -388,7 +389,35 @@ fn kept_guest(known: &Value) -> Value {
     guest
 }
 
+/// Zoho wants a colour for a new calendar: the first of these that no other has.
+const COLORS: [&str; 6] = [
+    "#8CBF40", "#2F8FD8", "#E0852B", "#A514D8", "#E0508C", "#1FA97A",
+];
+
 impl Provider for Zoho {
+    fn create_calendar(&self, name: &str) -> Result<Calendar> {
+        let most = self.0.service.longest_calendar_name();
+        if name.chars().count() > most {
+            return Err(anyhow!("Zoho takes {most} characters at most in a name."));
+        }
+        let taken = self.calendars()?;
+        let is_free = |hex: &&&str| !taken.iter().any(|c| c.color == color(hex));
+        let color = COLORS.iter().find(is_free).unwrap_or(&COLORS[0]);
+        let data = json!({"name": name, "color": color, "timezone": zone()}).to_string();
+        let query = [("calendarData", data.as_str())];
+        let ask = || self.0.ask("POST", "/calendars", &query, &[], None);
+        manage::make(self, name, ask, |made| {
+            made["calendars"][0]["uid"].as_str().map(String::from)
+        })
+    }
+
+    fn delete_calendar(&self, calendar: &str) -> Result<()> {
+        let path = format!("/calendars/{}", segment(calendar));
+        manage::delete(self, calendar, || {
+            self.0.ask("DELETE", &path, &[], &[], None)
+        })
+    }
+
     fn calendars(&self) -> Result<Vec<Calendar>> {
         let answer = self.0.get(
             "/calendars",
@@ -411,6 +440,9 @@ impl Provider for Zoho {
                     video: false,
                     own: matches!(privilege.as_str(), "" | "owner"),
                     answers: false,
+                    deletable: item["isdefault"] != true
+                        && privilege == "owner"
+                        && item["category"] == "own",
                 })
             })
             .collect())

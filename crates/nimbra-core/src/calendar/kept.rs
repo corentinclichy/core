@@ -250,6 +250,7 @@ mod tests {
             video: false,
             own: true,
             answers: true,
+            deletable: true,
         }
     }
 
@@ -280,6 +281,14 @@ mod tests {
     }
 
     impl Provider for Two {
+        fn create_calendar(&self, _: &str) -> Result<Calendar> {
+            unreachable!()
+        }
+
+        fn delete_calendar(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+
         fn calendars(&self) -> Result<Vec<Calendar>> {
             Ok(vec![calendar("a"), calendar("b")])
         }

@@ -9,7 +9,7 @@ use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
 
 use super::signin::{Account, Service, Tokens};
-use super::{Changed, Gone, NotAllowed, Unsure};
+use super::{Changed, Gone, NotAllowed, SignInAgain, Unsure};
 use crate::mail::{Offline, RateLimited};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -25,7 +25,7 @@ const LONGEST_REST: Duration = Duration::from_secs(10);
 pub(super) struct Api {
     pub account: String,
     pub email: String,
-    service: Service,
+    pub service: Service,
     root: String,
     tokens: Arc<Tokens>,
     /// Asked to slow down: nothing is read before.
@@ -159,8 +159,12 @@ impl Api {
                 || (status == 403 && is_limit(&reason(&text)));
             return match status {
                 200..300 if text.trim().is_empty() => Ok(Value::Null),
-                200..300 => serde_json::from_str(&text)
-                    .map_err(|_| anyhow!("{name}'s answer was not readable")),
+                200..300 => serde_json::from_str(&text).map_err(|_| match reads {
+                    true => anyhow!("{name}'s answer was not readable"),
+                    // Done, most likely: not to be told as if it was not.
+                    false => lost(false).context(format!("{name}'s answer was not readable")),
+                }),
+                400..500 if is_scope(&text) => Err(SignInAgain.into()),
                 401 if !renewed => {
                     self.tokens.refused(&token);
                     renewed = true;
@@ -173,6 +177,8 @@ impl Api {
                     }
                     Err(RateLimited.into())
                 }
+                // Reads go on with the same sign-in: it is this that it does not cover.
+                401 if !reads => Err(SignInAgain.into()),
                 // Refused right after it was renewed: not the calendar's doing.
                 401 => bail!("{name} refused a sign-in it had just renewed"),
                 403 => Err(NotAllowed.into()),
@@ -209,6 +215,26 @@ fn is_limit(reason: &str) -> bool {
     ["ratelimit", "quotaexceeded", "limitexceeded"]
         .iter()
         .any(|limit| reason.contains(limit))
+}
+
+/// Whether a refusal is about what the sign-in covers: Google's reason, and Zoho's codes,
+/// which it does not write in one place.
+fn is_scope(text: &str) -> bool {
+    let answer: Value = serde_json::from_str(text).unwrap_or_default();
+    let said = [
+        &answer["code"],
+        &answer["data"]["errorCode"],
+        &answer["error"],
+    ];
+    let said = said.into_iter().filter_map(Value::as_str).map(code);
+    said.chain([reason(text)]).any(|said| {
+        [
+            "insufficientpermissions",
+            "invalid_oauthscope",
+            "oauth_scope_mismatch",
+        ]
+        .contains(&said.to_ascii_lowercase().as_str())
+    })
 }
 
 /// A refusal's code, as it may be shown or logged: a word of letters. Anything else

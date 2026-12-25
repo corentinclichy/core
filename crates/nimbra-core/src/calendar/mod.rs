@@ -14,6 +14,7 @@
 mod api;
 mod google;
 pub mod kept;
+mod manage;
 mod microsoft;
 pub mod planning;
 pub mod signin;
@@ -114,6 +115,10 @@ pub struct Calendar {
     pub own: bool,
     /// An answer can be given from here. Where it cannot, it is given on the event's page.
     pub answers: bool,
+    /// The user may delete it: it is theirs, and not the account's own. One shared with them
+    /// is its owner's to delete.
+    #[serde(default)]
+    pub deletable: bool,
 }
 
 /// One event as it falls on the calendar: a repeating one is one `Event` per time.
@@ -431,6 +436,16 @@ pub trait Provider: Send + Sync {
     /// organizer gets the answer from the provider. `NotAllowed` where that cannot be done
     /// from here (`Calendar::answers`).
     fn answer(&self, event: &Event, answer: Answer, times: Times) -> Result<()>;
+
+    /// Makes a calendar in the account. `Unsure` when it may have been made: never asked for
+    /// again by itself, as that could make a second one. `SignInAgain` with a sign-in from
+    /// before this was asked for, here and in `delete_calendar`.
+    fn create_calendar(&self, name: &str) -> Result<Calendar>;
+
+    /// Deletes a calendar and every event in it, for good and for everyone it is shared with.
+    /// `NotAllowed` for the account's own, and for one that is not the user's
+    /// (`Calendar::deletable`).
+    fn delete_calendar(&self, calendar: &str) -> Result<()>;
 }
 
 /// Asks again when no answer came: only for what is done once however often it is asked. Not
@@ -512,6 +527,19 @@ impl std::fmt::Display for NotAllowed {
 }
 
 impl std::error::Error for NotAllowed {}
+
+/// The sign-in was given before Nimbra asked for what this needs, or without it: signing in
+/// again allows it. Everything else goes on as before.
+#[derive(Debug)]
+pub struct SignInAgain;
+
+impl std::fmt::Display for SignInAgain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sign in to this calendar again to allow this.")
+    }
+}
+
+impl std::error::Error for SignInAgain {}
 
 /// The longest title or place, and notes, read of an event. They come from anyone who sends
 /// an invitation.
