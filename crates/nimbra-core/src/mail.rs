@@ -216,10 +216,20 @@ impl View {
     }
 
     /// Whether a changed thread is in this mailbox. A shared mailbox's (`SHARED`) is in its
-    /// own folders' alone.
+    /// own folders' alone. Done is Gmail's: see `takes_on` for an account whose Done is
+    /// its Archive folder.
     pub fn takes(&self, thread: &Summary, label_id: Option<&str>) -> bool {
+        self.takes_on(thread, label_id, false)
+    }
+
+    /// `takes`, on an account whose Done is its Archive folder alone when `archive_done`
+    /// (`Provider::done_is_archive`): mail filed in another folder is not in it.
+    pub fn takes_on(&self, thread: &Summary, label_id: Option<&str>, archive_done: bool) -> bool {
         if !matches!(self, View::Label(_)) && thread.labels.iter().any(|l| l == SHARED) {
             return false;
+        }
+        if archive_done && *self == View::Done {
+            return thread.labels.iter().any(|l| l == "ARCHIVE");
         }
         // Gmail searches message by message: one that qualifies brings its thread.
         let none_of = |out: &[&str]| {
@@ -3241,6 +3251,13 @@ pub trait Provider: Send + Sync {
     /// not one it is added to, so the app offers Move to rather than labels. Not blocking:
     /// what is known so far.
     fn folders_only(&self) -> bool {
+        false
+    }
+    /// Whether Done is the account's Archive folder alone (an IMAP server that keeps mail in
+    /// folders), rather than all mail outside Inbox, Sent, Drafts, Spam and Trash (Gmail,
+    /// JMAP): mail filed in another folder is then not in Done (`View::takes_on`). Not
+    /// blocking.
+    fn done_is_archive(&self) -> bool {
         false
     }
     /// The folder doing each job that Settings can give another one (`settings::Mailboxes`),

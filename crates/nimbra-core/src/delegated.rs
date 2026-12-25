@@ -801,6 +801,9 @@ impl Provider for Delegated {
     fn folders_only(&self) -> bool {
         self.own.folders_only()
     }
+    fn done_is_archive(&self) -> bool {
+        self.own.done_is_archive()
+    }
     fn keeps_tags(&self) -> bool {
         self.own.keeps_tags()
     }

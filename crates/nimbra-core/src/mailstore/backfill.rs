@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use super::network::{Extended, extend};
 use super::{
-    MailStore, Read, WITH_CONTENTS, all_mail_of, down_to_window, locked, mailboxes, rows_of,
+    MailStore, Read, WITH_CONTENTS, all_mail_of, down_to_window, locked, mailboxes, note_done,
+    rows_of,
 };
 use crate::mail::{self, View};
 
@@ -305,6 +306,7 @@ fn step(
     if now.done {
         return Ok(Step::Done);
     }
+    note_done(client, db)?;
     let background = |work: &mut dyn FnMut() -> Result<Step>| match hold {
         Some(hold) => crate::quota::background_unless(hold, work),
         None => crate::quota::background(work),

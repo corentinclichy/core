@@ -1943,13 +1943,16 @@ struct Mailbox {
     /// It lists messages one by one (`stored_messages_name`): only message rows go in it,
     /// and only conversations' in the others.
     messages: bool,
+    /// Done is the account's Archive folder alone (`DONE_IS_ARCHIVE`).
+    archive_done: bool,
 }
 
 impl Mailbox {
     /// A mailbox not kept yet: nothing of it known.
-    fn new(name: &str, view: View, label_id: Option<&str>) -> Self {
+    fn new(name: &str, view: View, label_id: Option<&str>, archive_done: bool) -> Self {
         Mailbox {
             messages: lists_messages(name),
+            archive_done,
             name: name.to_string(),
             view,
             label_id: label_id.map(String::from),
@@ -1963,8 +1966,35 @@ impl Mailbox {
 
     fn takes(&self, summary: &Summary) -> bool {
         mail::is_message_row(&summary.id) == self.messages
-            && self.view.takes(summary, self.label_id.as_deref())
+            && self
+                .view
+                .takes_on(summary, self.label_id.as_deref(), self.archive_done)
     }
+}
+
+/// Set while the account's Done is its Archive folder alone (`Provider::done_is_archive`),
+/// as the connection last said (`note_done`): its kept Done takes no mail filed elsewhere.
+const DONE_IS_ARCHIVE: &str = "done_is_archive";
+
+fn archive_done(db: &Connection) -> Result<bool> {
+    Ok(get_value(db, DONE_IS_ARCHIVE)?.unwrap_or(false))
+}
+
+/// Keeps what the account's Done is (`Provider::done_is_archive`), before anything is
+/// listed in it. When that is new, the kept Done is listed again from the threads kept: a
+/// store kept before took mail filed in any folder. Blocking (disk, only when new).
+pub(crate) fn note_done(client: &mail::Client, db: &MailStore) -> Result<()> {
+    let now = client.done_is_archive();
+    if db.read(archive_done)? == now {
+        return Ok(());
+    }
+    db.write(move |tx| {
+        set_value(tx, DONE_IS_ARCHIVE, &now)?;
+        for kept in mailboxes(tx)?.iter().filter(|m| m.view == View::Done) {
+            place_in(tx, kept, &kept_for(tx, kept, None)?)?;
+        }
+        Ok(())
+    })
 }
 
 fn mailboxes(db: &Connection) -> Result<Vec<Mailbox>> {
@@ -1972,6 +2002,7 @@ fn mailboxes(db: &Connection) -> Result<Vec<Mailbox>> {
         "SELECT name, view, label_id, edge_ms, edge_id, next_page, complete, stale, at_window
          FROM mailboxes",
     )?;
+    let archive_done = archive_done(db)?;
     let all = statement
         .query_map([], |row| {
             let edge = match (row.get::<_, Option<i64>>(3)?, row.get::<_, Option<i64>>(4)?) {
@@ -1992,6 +2023,7 @@ fn mailboxes(db: &Connection) -> Result<Vec<Mailbox>> {
                 complete: row.get(6)?,
                 stale: row.get(7)?,
                 at_window: row.get(8)?,
+                archive_done,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2032,7 +2064,7 @@ fn insert_mailbox(
         "INSERT OR IGNORE INTO mailboxes (name, view, label_id, listed_ms) VALUES (?1, ?2, ?3, ?4)",
         params![name, view.number() as i64, label_id, now_ms()],
     )?;
-    Ok(Mailbox::new(name, view, label_id))
+    Ok(Mailbox::new(name, view, label_id, archive_done(tx)?))
 }
 
 /// The kept threads a mailbox may take (each still to be asked, `Mailbox::takes`): of its
@@ -2111,7 +2143,7 @@ fn adoption(
     }
     let seen_ms: Option<i64> =
         db.query_row("SELECT max(fetched_ms) FROM threads", [], |r| r.get(0))?;
-    let wanted = Mailbox::new(name, view, label_id);
+    let wanted = Mailbox::new(name, view, label_id, archive_done(db)?);
     let members = kept_for(db, &wanted, None)?
         .into_iter()
         .filter(|kept| wanted.takes(&kept.summary))

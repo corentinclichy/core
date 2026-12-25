@@ -73,6 +73,9 @@ pub struct Fake {
     /// Changes and sending fail as `Busy` (the server had no room for them) while the
     /// server answers the rest.
     pub busy: AtomicBool,
+    /// Done is the Archive folder alone, as on an IMAP server that keeps mail in folders
+    /// (`Provider::done_is_archive`).
+    pub done_is_archive: AtomicBool,
     /// `wait_for_change` says there was one.
     pub changed: AtomicBool,
     /// How many times `counts` was asked.
@@ -132,6 +135,7 @@ impl Fake {
             kept_copies: AtomicUsize::new(0),
             send_answer_lost: AtomicBool::new(false),
             busy: AtomicBool::new(false),
+            done_is_archive: AtomicBool::new(false),
             changed: AtomicBool::new(false),
             counts_asked: AtomicU64::new(0),
             keeps_tags: AtomicBool::new(false),
@@ -313,6 +317,7 @@ impl Fake {
 
     /// `threads_page`'s choice and paging, of these rows.
     fn listed(
+        &self,
         rows: &[Summary],
         view: View,
         label_id: Option<&str>,
@@ -324,7 +329,7 @@ impl Fake {
             .filter(|t| match view {
                 View::Search => label_id.is_some_and(|q| t.subject.contains(q)),
                 View::Snoozed | View::Reminders | View::Scheduled => false,
-                view => view.takes(t, label_id),
+                view => view.takes_on(t, label_id, self.done_is_archive()),
             })
             .cloned()
             .collect();
@@ -388,6 +393,9 @@ fn relabelled(row: &mut Summary, add: &[&str], remove: &[&str]) {
 }
 
 impl Provider for Fake {
+    fn done_is_archive(&self) -> bool {
+        self.done_is_archive.load(Ordering::SeqCst)
+    }
     fn profile(&self) -> Result<(String, String)> {
         self.online()?;
         Ok((self.email.clone(), locked(&self.latest).clone()))
@@ -476,7 +484,7 @@ impl Provider for Fake {
     ) -> Result<(Vec<Summary>, Option<String>)> {
         self.online()?;
         let threads = locked(&self.threads).clone();
-        Ok(Fake::listed(&threads, view, label_id, limit, page))
+        Ok(self.listed(&threads, view, label_id, limit, page))
     }
     /// Once a message was added (`add_message`).
     fn lists_messages(&self) -> bool {
@@ -497,7 +505,7 @@ impl Provider for Fake {
     ) -> Result<(Vec<Summary>, Option<String>)> {
         self.online()?;
         let messages = locked(&self.messages).clone();
-        Ok(Fake::listed(&messages, view, label_id, limit, page))
+        Ok(self.listed(&messages, view, label_id, limit, page))
     }
     fn message_rows(
         &self,

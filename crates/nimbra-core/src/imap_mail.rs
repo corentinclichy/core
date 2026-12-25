@@ -8544,6 +8544,11 @@ impl Provider for Client {
             .collect()
     }
 
+    fn done_is_archive(&self) -> bool {
+        // Gmail's servers list Done from All Mail (`view_folders`).
+        !self.servers.is_gmail()
+    }
+
     fn folders_only(&self) -> bool {
         // Gmail keeps a message in every folder of its labels, whatever a copy to its
         // Trash (which takes it out of every label) once seemed to say.

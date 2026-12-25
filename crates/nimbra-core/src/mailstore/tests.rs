@@ -3812,3 +3812,62 @@ fn questions_of_every_row_read_the_small_index() {
     .unwrap();
     remove_db(&db);
 }
+
+#[test]
+fn mail_filed_in_a_folder_never_joins_a_done_that_is_the_archive_folder() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("arch", &["ARCHIVE"], 3_000),
+        ("filed", &["Label_1"], 2_000),
+        ("moved", &["ARCHIVE"], 1_000),
+    ]);
+    fake.done_is_archive.store(true, Ordering::SeqCst);
+    let done = |db: &MailStore| ids(&db.page(View::Done, None, None, 10).unwrap().rows);
+    page(&*fake, &db, View::Done, None, None, 10).unwrap();
+    assert_eq!(done(&db), ["arch", "moved"]);
+    // Elsewhere: the filed one is read, and one archived is filed in the folder.
+    fake.relabel("moved", &["Label_1"], &["ARCHIVE"]).unwrap();
+    changed(&fake, &["filed", "moved"]);
+    sync(&*fake, &db, &[]).unwrap();
+    assert_eq!(done(&db), ["arch"]);
+    remove_db(&db);
+}
+
+#[test]
+fn a_done_kept_with_filed_mail_lets_it_go_once_done_is_the_archive_folder() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("arch", &["ARCHIVE"], 3_000),
+        ("filed", &["Label_1"], 2_000),
+    ]);
+    page(&*fake, &db, View::Done, None, None, 10).unwrap();
+    assert_eq!(
+        ids(&db.page(View::Done, None, None, 10).unwrap().rows),
+        ["arch", "filed"]
+    );
+    // A version that took filed mail into Done kept it there.
+    fake.done_is_archive.store(true, Ordering::SeqCst);
+    sync(&*fake, &db, &[]).unwrap();
+    assert_eq!(
+        ids(&db.page(View::Done, None, None, 10).unwrap().rows),
+        ["arch"]
+    );
+    remove_db(&db);
+}
+
+#[test]
+fn a_done_that_is_the_archive_folder_opens_from_the_fill_without_filed_mail() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("inbox", &["INBOX"], 3_000),
+        ("arch", &["ARCHIVE"], 2_000),
+        ("filed", &["Label_1"], 1_000),
+    ]);
+    fake.done_is_archive.store(true, Ordering::SeqCst);
+    while backfill_step(&*fake, &db).unwrap() == Step::More {}
+    fake.offline.store(true, Ordering::SeqCst);
+    let done = page(&*fake, &db, View::Done, None, None, 10).unwrap();
+    assert!(!done.fetched);
+    assert_eq!(ids(&done.rows), ["arch"]);
+    remove_db(&db);
+}

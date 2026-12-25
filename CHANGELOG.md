@@ -13,6 +13,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **Listing and downloading a large IMAP mailbox takes less processor time.** The copies of a page's conversations are found in one pass over the index, not one pass for each. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **A check of a large IMAP mailbox no longer writes its whole index again.** What changed since the last whole write is kept in a record of its own, `imap-index-changes`. With 100,000 messages, one change took 182 ms to save, and now takes 2.5 ms. An older version still opens the index. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
+### Fixed
+
+- **On IMAP servers other than Gmail, Done shows only what is in the Archive folder.** Mail filed in another folder joined it once it was read or answered, and stayed there. What joined it before is taken out at the next check. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.129] - 2026-12-25
 
 ### Breaking

@@ -1202,7 +1202,8 @@ pub fn first_page(
 pub struct Synced {
     /// The next sync point.
     pub latest: String,
-    /// Each changed thread with its row now; `None` when it is gone.
+    /// Each changed thread with its row now; `None` when it is gone, or, in a Done that is
+    /// the Archive folder alone (`Provider::done_is_archive`), when it is not in it.
     pub updates: Vec<(String, Option<Summary>)>,
     /// The sidebar counts, when asked for and something changed or they were due
     /// (`counts_due`).
@@ -1234,8 +1235,18 @@ pub fn sync(
     let recipient = matches!(view, View::Sent | View::Drafts);
     // Every changed thread's row in one go (Gmail: one batch request); `None` when gone.
     let rows = client.summaries(&changes.threads, recipient)?;
-    let updates: Vec<(String, Option<Summary>)> =
-        changes.threads.iter().cloned().zip(rows).collect();
+    // `apply_updates` takes Done as Gmail's: one outside the Archive folder leaves it.
+    let archive_done = view.base() == View::Done && client.done_is_archive();
+    let updates: Vec<(String, Option<Summary>)> = changes
+        .threads
+        .iter()
+        .cloned()
+        .zip(rows)
+        .map(|(id, row)| {
+            let row = row.filter(|row| !archive_done || View::Done.takes_on(row, None, true));
+            (id, row)
+        })
+        .collect();
     // When something changed, and once a session (and every `COUNT_EVERY`) when not.
     let counts = (counts_wanted && (!updates.is_empty() || counts_due(client, count_ids)))
         .then(|| client.counts(count_ids));
