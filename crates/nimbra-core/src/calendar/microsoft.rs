@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::api::{Api, MAX_PAGES, segment, text};
 use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Repeat, Times, When};
-use super::{Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Unsure};
+use super::{Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Reminds, Unsure};
 use super::{around_first, color, deleted, first, join_in, known_zone, knows_who_loses};
 use super::{line, link, one_line, same_address, short, stretch, twice, zones};
 
@@ -310,6 +310,10 @@ impl Provider for Microsoft {
                     video,
                     own,
                     answers: own,
+                    // Graph does not say what Outlook gives new events.
+                    reminds: Reminds::Unsaid,
+                    // An invitation is the user's own copy, and so is its reminder.
+                    own_reminders: own,
                 });
             }
             match answer["@odata.nextLink"].as_str() {
@@ -763,6 +767,40 @@ mod tests {
         let body = asked.json();
         let fields: Vec<&String> = body.as_object().unwrap().keys().collect();
         assert_eq!(fields, ["end", "isAllDay", "start"]);
+    }
+
+    #[test]
+    fn a_reminder_is_asked_for_alone_and_turned_off_for_none() {
+        let server = Server::start(&["graph.microsoft.com"]);
+        let mut item = invited();
+        item["isReminderOn"] = json!(true);
+        item["reminderMinutesBeforeStart"] = json!(15);
+        let now = item.clone();
+        server.handle(move |_| Some(Reply::json(200, &now)));
+        // Someone else's meeting: the reminder is on the user's own copy.
+        let event = microsoft().read("cal", &item).unwrap();
+        assert!(!event.mine);
+        assert_eq!(event.reminder, Some(15));
+        for (reminder, body) in [
+            (
+                Some(900),
+                json!({"isReminderOn": true, "reminderMinutesBeforeStart": 900}),
+            ),
+            (None, json!({"isReminderOn": false})),
+        ] {
+            let draft = Draft {
+                reminder,
+                ..Draft::of(&event)
+            };
+            microsoft().update(&event, &draft).unwrap();
+            assert_eq!(sent(&server).last().unwrap().json(), body);
+            let new = made(&draft);
+            assert_eq!(new["isReminderOn"], reminder.is_some());
+            assert_eq!(new["reminderMinutesBeforeStart"], json!(reminder));
+        }
+        // Off, the minutes Graph still names are no reminder.
+        item["isReminderOn"] = json!(false);
+        assert_eq!(microsoft().read("cal", &item).unwrap().reminder, None);
     }
 
     #[test]

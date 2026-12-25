@@ -6,8 +6,9 @@ use html2text::render::RichAnnotation;
 use serde_json::{Value, json};
 
 use super::api::{Api, MAX_PAGES, segment, text};
+use super::remind::Way;
 use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Repeat, Times, When};
-use super::{Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Unsure};
+use super::{Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Reminds, Unsure};
 use super::{around_first, color, deleted, first, join_in, knows_who_loses, line, link};
 use super::{same_address, short};
 use super::{stretch, twice, zone};
@@ -82,7 +83,7 @@ impl Google {
                 .map(|own| answer(&own["responseStatus"])),
             free: item["transparency"] == "transparent",
             private,
-            reminder: soonest(&item["reminders"]["overrides"]),
+            reminder: REMINDERS.shown(&item["reminders"]["overrides"]),
         })
     }
 
@@ -100,7 +101,7 @@ impl Google {
             "description": draft.notes,
             "start": time(draft.start, &zone),
             "end": time(draft.end, &zone),
-            "reminders": reminders(draft.reminder),
+            "reminders": reminders(REMINDERS.with(&Value::Null, draft.reminder)),
             "attendees": guests,
         });
         if let Some(rule) = rule(draft.repeat) {
@@ -117,7 +118,7 @@ impl Google {
 
     /// Only what changes, in the event as it is `now` at Google: notes it keeps as HTML, and
     /// guests with their answers, are left as they are unless the user touched them.
-    fn changed(&self, calendar: &str, changes: &Changes, now: &Value) -> Value {
+    fn changed(&self, calendar: &str, changes: &Changes, now: &Value) -> Result<Value> {
         let mut body = json!({});
         if let Some(title) = changes.title {
             body["summary"] = json!(title);
@@ -137,7 +138,8 @@ impl Google {
             body["description"] = json!(notes);
         }
         if let Some(reminder) = changes.reminder {
-            body["reminders"] = reminded(reminder, &now["reminders"]);
+            let there = self.reminders_of(calendar, now)?;
+            body["reminders"] = reminders(REMINDERS.with(&there, reminder));
         }
         if changes.change_guests() {
             let mut guests = changes.invite(
@@ -155,7 +157,22 @@ impl Google {
             }
             body["attendees"] = json!(guests);
         }
-        body
+        Ok(body)
+    }
+
+    /// Those of an event as it is `now`: its own, or the ones its calendar gives every event,
+    /// which a reminder of its own takes it out of.
+    fn reminders_of(&self, calendar: &str, now: &Value) -> Result<Value> {
+        if !as_the_others(now) {
+            return Ok(now["reminders"]["overrides"].clone());
+        }
+        let path = format!("/users/me/calendarList/{}", segment(calendar));
+        match self.0.get(&path, &[]) {
+            Ok(mut listed) => Ok(listed["defaultReminders"].take()),
+            // Not in the user's list: it gives none.
+            Err(error) if error.is::<Gone>() => Ok(Value::Null),
+            Err(error) => Err(error),
+        }
     }
 
     /// The account's own calendar, which has its address: in one made besides it, the
@@ -214,14 +231,11 @@ fn as_the_others(item: &Value) -> bool {
     item["reminders"]["useDefault"] == true
 }
 
-/// How long before the event the last of its reminders is.
-fn soonest(reminders: &Value) -> Option<u32> {
-    let reminders = reminders.as_array().into_iter().flatten();
-    let minutes = reminders.filter_map(|reminder| reminder["minutes"].as_u64());
-    minutes
-        .min()
-        .and_then(|minutes| u32::try_from(minutes).ok())
-}
+const REMINDERS: Way = Way {
+    kind: "method",
+    before: |one| u32::try_from(one["minutes"].as_u64()?).ok(),
+    popup: |minutes| json!({"method": "popup", "minutes": minutes}),
+};
 
 impl Provider for Google {
     fn calendars(&self) -> Result<Vec<Calendar>> {
@@ -259,6 +273,12 @@ impl Provider for Google {
                         .is_some_and(|kinds| kinds.iter().any(|kind| kind == "hangoutsMeet")),
                     own: primary || (role == "owner" && id.ends_with(MADE)),
                     answers: primary,
+                    reminds: match REMINDERS.shown(&item["defaultReminders"]) {
+                        Some(minutes) => Reminds::Before(minutes),
+                        None if item["defaultReminders"].is_array() => Reminds::Never,
+                        None => Reminds::Unsaid,
+                    },
+                    own_reminders: true,
                 });
             }
             page = text(&answer["nextPageToken"]);
@@ -291,7 +311,7 @@ impl Provider for Google {
                 query.push(("pageToken", &page));
             }
             let answer = self.0.get(&path, &query)?;
-            let usual = soonest(&answer["defaultReminders"]);
+            let usual = REMINDERS.shown(&answer["defaultReminders"]);
             for item in answer["items"].as_array().into_iter().flatten() {
                 let Some(mut event) = self.read(calendar, item) else {
                     continue;
@@ -342,7 +362,11 @@ impl Provider for Google {
         let path = Self::event_path(&event.calendar, Times::This.id_of(event)?);
         twice(|| {
             let now = self.0.get(&path, &[])?;
-            let known = self.again(event, &now)?;
+            let mut known = self.again(event, &now)?;
+            let there = &now["reminders"]["overrides"];
+            if REMINDERS.is_made(there, event.reminder, draft.reminder) {
+                known.reminder = draft.reminder;
+            }
             let changes = Changes::between(event, draft, &known)?;
             if changes.is_none() {
                 return Ok(known);
@@ -360,7 +384,7 @@ impl Provider for Google {
                 &path,
                 &[("sendUpdates", tell)],
                 &version(&now),
-                Some(&self.changed(&event.calendar, &changes, &now)),
+                Some(&self.changed(&event.calendar, &changes, &now)?),
             )?;
             self.again(event, &answer)
         })
@@ -441,33 +465,8 @@ fn own(item: &Value) -> Option<&Value> {
     guests.iter().find(|guest| guest["self"] == true)
 }
 
-fn reminders(reminder: Option<u32>) -> Value {
-    let overrides: Vec<Value> = reminder
-        .map(|minutes| json!({"method": "popup", "minutes": minutes}))
-        .into_iter()
-        .collect();
-    json!({"useDefault": false, "overrides": overrides})
-}
-
-/// `reminder` in place of the one that was shown, the soonest of those there are `now`. Those
-/// before it (an email the day before) stay, unless there is to be none.
-fn reminded(reminder: Option<u32>, now: &Value) -> Value {
-    let mut all = reminders(reminder);
-    if let (Some(minutes), false) = (reminder, now["useDefault"] == true)
-        && let Some(list) = all["overrides"].as_array_mut()
-    {
-        let shown = soonest(&now["overrides"]).map(u64::from);
-        let before = now["overrides"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|one| {
-                let its = one["minutes"].as_u64();
-                its > Some(minutes.into()) && its != shown
-            });
-        list.extend(before.cloned());
-    }
-    all
+fn reminders(all: Vec<Value>) -> Value {
+    json!({"useDefault": false, "overrides": all})
 }
 
 fn when(value: &Value) -> Option<When> {
@@ -970,20 +969,103 @@ mod tests {
         draft.reminder = Some(5);
         google().update(&event, &draft).unwrap();
         let popup = json!({"method": "popup", "minutes": 5});
+        let email = json!({"method": "email", "minutes": 60});
         assert_eq!(
-            sent(&server)[1].json()["reminders"],
-            json!({"useDefault": false, "overrides": [popup]})
+            sent(&server)[1].json(),
+            json!({"reminders": {"useDefault": false, "overrides": [popup, email]}})
         );
-        let email = json!({"method": "email", "minutes": 1440});
-        let there = json!({"overrides": [{"method": "popup", "minutes": 10}, email]});
+        assert!(sent(&server)[1].path.ends_with("sendUpdates=none"));
+    }
+
+    #[test]
+    fn only_the_reminder_shown_changes_and_none_leaves_none() {
+        let popup = |minutes: u32| json!({"method": "popup", "minutes": minutes});
+        let email = |minutes: u32| json!({"method": "email", "minutes": minutes});
+        let there = json!([popup(10), email(10), email(1440)]);
+        assert_eq!(REMINDERS.shown(&there), Some(10));
+        for (chosen, left) in [
+            (Some(5), vec![popup(5), email(10), email(1440)]),
+            (Some(2000), vec![popup(2000), email(10), email(1440)]),
+            (None, vec![]),
+        ] {
+            assert_eq!(REMINDERS.with(&there, chosen), left);
+        }
+        // Chosen twice, it is there once.
+        let two = json!([popup(10), popup(60)]);
+        assert_eq!(REMINDERS.with(&two, Some(60)), [popup(60)]);
+        // Google takes five at most.
+        let five = json!([popup(10), popup(20), popup(30), email(40), email(50)]);
+        assert_eq!(REMINDERS.with(&five, Some(0)).len(), 5);
+    }
+
+    #[test]
+    fn a_reminder_before_another_whose_reply_got_lost_is_not_said_to_be_changed_elsewhere() {
+        let server = Server::start(&["www.googleapis.com"]);
+        let mut item = invited();
+        item["reminders"] = json!({"useDefault": false, "overrides": [
+            {"method": "popup", "minutes": 10}, {"method": "email", "minutes": 60}]});
+        let event = google().read("ana@example.com", &item).unwrap();
+        let now = std::sync::Mutex::new(item);
+        server.handle(move |asked| {
+            let mut now = now.lock().unwrap();
+            if asked.method != "PATCH" {
+                return Some(Reply::json(200, &now));
+            }
+            now["reminders"] = asked.json()["reminders"].clone();
+            Some(Reply::status(502))
+        });
+        let mut draft = Draft::of(&event);
+        draft.reminder = Some(1440);
+        google().update(&event, &draft).unwrap();
+        assert_eq!(sent(&server).len(), 1);
+    }
+
+    #[test]
+    fn a_new_event_has_the_reminder_chosen_or_none_at_all() {
+        let made = |reminder| {
+            let draft = Draft {
+                reminder,
+                ..draft()
+            };
+            google().made("ana@example.com", &draft)["reminders"].clone()
+        };
+        let popup = json!([{"method": "popup", "minutes": 30}]);
         assert_eq!(
-            reminded(Some(5), &there)["overrides"],
-            json!([popup, email])
+            made(Some(30)),
+            json!({"useDefault": false, "overrides": popup})
         );
-        assert_eq!(reminded(None, &there)["overrides"], json!([]));
-        // What is chosen is the soonest there is: it is what is shown then.
-        let two = reminded(Some(2000), &there);
-        assert_eq!(soonest(&two["overrides"]), Some(2000));
+        assert_eq!(made(None), json!({"useDefault": false, "overrides": []}));
+    }
+
+    #[test]
+    fn a_calendar_says_what_it_reminds_by_and_a_guest_sets_their_own() {
+        let server = Server::start(&["www.googleapis.com"]);
+        server.handle(|_| {
+            Some(Reply::json(
+                200,
+                &json!({"items": [
+                    {"id": "ana@example.com", "accessRole": "owner", "primary": true,
+                     "defaultReminders": [{"method": "popup", "minutes": 30}]},
+                    {"id": "gym@group.calendar.google.com", "accessRole": "owner",
+                     "defaultReminders": []},
+                    {"id": "leo@example.com", "accessRole": "writer"},
+                ]}),
+            ))
+        });
+        let calendars = google().calendars().unwrap();
+        let reminds: Vec<_> = calendars.iter().map(|c| c.reminds).collect();
+        assert_eq!(
+            reminds,
+            [Reminds::Before(30), Reminds::Never, Reminds::Unsaid]
+        );
+        let event = google().read("ana@example.com", &invited()).unwrap();
+        assert!(!event.editable(&calendars[0]) && event.remindable(&calendars[0]));
+        assert!(!event.remindable(&calendars[2]), "a colleague's");
+        let mut whole = invited();
+        whole["recurringEventId"] = json!(null);
+        whole["recurrence"] = json!(["RRULE:FREQ=WEEKLY"]);
+        let whole = google().read("ana@example.com", &whole).unwrap();
+        assert!(!whole.remindable(&calendars[0]), "every time at once");
     }
 
     #[test]

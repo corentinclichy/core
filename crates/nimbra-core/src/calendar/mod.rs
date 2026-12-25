@@ -16,6 +16,7 @@ mod google;
 pub mod kept;
 mod microsoft;
 pub mod planning;
+mod remind;
 pub mod signin;
 mod zoho;
 mod zones;
@@ -114,6 +115,24 @@ pub struct Calendar {
     pub own: bool,
     /// An answer can be given from here. Where it cannot, it is given on the event's page.
     pub answers: bool,
+    /// What its new events are reminded by.
+    #[serde(default)]
+    pub reminds: Reminds,
+    /// The user can set their own reminder on someone else's meeting there: nobody else has
+    /// it, nor hears of it.
+    #[serde(default)]
+    pub own_reminders: bool,
+}
+
+/// The reminder a calendar gives its events, as its provider says it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reminds {
+    /// The provider does not say.
+    #[default]
+    Unsaid,
+    Never,
+    /// Minutes before they start.
+    Before(u32),
 }
 
 /// One event as it falls on the calendar: a repeating one is one `Event` per time.
@@ -152,7 +171,9 @@ pub struct Event {
     pub free: bool,
     /// Its title is hidden from the user ("Busy").
     pub private: bool,
-    /// Minutes before it starts.
+    /// Minutes before it starts, or before the first minute of its first day: the last of its
+    /// reminders, for one that has several. `None` when it has none, and nothing is to tell
+    /// of it.
     pub reminder: Option<u32>,
 }
 
@@ -160,6 +181,20 @@ impl Event {
     /// The user can move or edit it themselves.
     pub fn editable(&self, calendar: &Calendar) -> bool {
         calendar.writable && self.can_change && !self.private
+    }
+
+    /// The user can choose when they are reminded of it: it is theirs to change, or their
+    /// reminder is their own there.
+    pub fn remindable(&self, calendar: &Calendar) -> bool {
+        // Of a whole series, no single time is known.
+        let is_one_time = self.series.as_ref() != Some(&self.id);
+        self.editable(calendar)
+            || (calendar.own_reminders
+                && calendar.own
+                && calendar.writable
+                && !self.mine
+                && !self.private
+                && is_one_time)
     }
 
     /// The same time of the same meeting, in whichever calendar its copies are.

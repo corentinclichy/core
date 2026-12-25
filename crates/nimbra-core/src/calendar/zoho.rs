@@ -14,8 +14,9 @@ use serde_json::{Value, json};
 
 use super::api::{Api, segment, text};
 use super::google::{plain, rule};
+use super::remind::Way;
 use super::{Answer, Calendar, Changes, Draft, Event, Guest, Provider, Times, When};
-use super::{Changed, Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Unsure};
+use super::{Changed, Gone, MOST_GUESTS, MOST_NOTES, NotAllowed, Reminds, Unsure};
 use super::{
     color, deleted, join_in, knows_who_hears, knows_who_loses, line, link, one_line, same_address,
     short,
@@ -137,14 +138,7 @@ impl Zoho {
             answer,
             free: item["transparency"] == 1 || item["transparency"] == "1",
             private: item["title"].is_null(),
-            reminder: item["reminders"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|reminder| number(&reminder["minutes"]))
-                .map(i64::unsigned_abs)
-                .min()
-                .and_then(|minutes| u32::try_from(minutes).ok()),
+            reminder: REMINDERS.shown(&item["reminders"]),
         })
     }
 
@@ -328,7 +322,7 @@ fn made(draft: &Draft) -> Value {
         "description": draft.notes,
         "isallday": draft.start.is_day(),
         "dateandtime": times(draft.start, draft.end, &zone()),
-        "reminders": reminders(draft.reminder),
+        "reminders": REMINDERS.with(&Value::Null, draft.reminder),
         "attendees": draft.guests.iter().map(new_guest).collect::<Vec<_>>(),
     });
     if !draft.guests.is_empty() {
@@ -351,12 +345,16 @@ fn times(start: When, end: When, zone: &str) -> Value {
     })
 }
 
-fn reminders(reminder: Option<u32>) -> Value {
-    reminder
-        .map(|minutes| json!({"action": "popup", "minutes": minutes}))
-        .into_iter()
-        .collect()
-}
+/// Zoho counts them from the start: ten minutes before is `-10`, and `+5` is once it has
+/// started.
+const REMINDERS: Way = Way {
+    kind: "action",
+    before: |one| {
+        let minutes = number(&one["minutes"]).filter(|minutes| *minutes <= 0)?;
+        u32::try_from(minutes.unsigned_abs()).ok()
+    },
+    popup: |minutes| json!({"action": "popup", "minutes": -i64::from(minutes)}),
+};
 
 fn attendance(optional: bool) -> Value {
     json!(if optional { 2 } else { 1 })
@@ -411,6 +409,10 @@ impl Provider for Zoho {
                     video: false,
                     own: matches!(privilege.as_str(), "" | "owner"),
                     answers: false,
+                    // What Zoho lists there is not documented as given to new events, nor a
+                    // guest's reminder as theirs alone.
+                    reminds: Reminds::Unsaid,
+                    own_reminders: false,
                 })
             })
             .collect())
@@ -461,7 +463,10 @@ impl Provider for Zoho {
 
     fn update(&self, event: &Event, draft: &Draft) -> Result<Event> {
         twice(|| {
-            let (known, now) = self.now(event, Some(draft.start))?;
+            let (mut known, now) = self.now(event, Some(draft.start))?;
+            if REMINDERS.is_made(&now["reminders"], event.reminder, draft.reminder) {
+                known.reminder = draft.reminder;
+            }
             let changes = Changes::between(event, draft, &known)?;
             if changes.is_none() {
                 return Ok(known);
@@ -488,7 +493,7 @@ impl Provider for Zoho {
                 data["description"] = json!(notes);
             }
             if let Some(reminder) = changes.reminder {
-                data["reminders"] = reminders(reminder);
+                data["reminders"] = json!(REMINDERS.with(&now["reminders"], reminder));
             }
             if changes.change_guests() {
                 data["attendees"] = json!(changes.invite(
@@ -1058,6 +1063,52 @@ mod tests {
         assert_eq!(data["rrule"], "FREQ=YEARLY;INTERVAL=1");
         assert_eq!(data["notify_attendee"], 1);
         assert_eq!(data["attendees"][0]["email"], "zoe@example.com");
+    }
+
+    #[test]
+    fn a_reminder_is_before_the_start_and_tells_no_guest() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        let mut item = repeating();
+        item["role"] = json!("organizer");
+        item["reminders"] = json!([
+            {"minutes": "-10", "action": "popup"}, {"minutes": "+5", "action": "email"},
+            {"minutes": "-60", "action": "email"}]);
+        let now = item.clone();
+        server.handle(move |_| Some(Reply::json(200, &json!({"events": [now]}))));
+        let event = zoho().read("c", &item).unwrap();
+        assert_eq!(event.reminder, Some(10));
+        let kept = [
+            json!({"minutes": "+5", "action": "email"}),
+            json!({"minutes": "-60", "action": "email"}),
+        ];
+        let with = |minutes: i64| {
+            let popup = json!({"minutes": minutes, "action": "popup"});
+            json!([popup, kept[0], kept[1]])
+        };
+        for (reminder, sent_as) in [(Some(30), with(-30)), (Some(0), with(0)), (None, json!([]))] {
+            let draft = Draft {
+                reminder,
+                ..Draft::of(&event)
+            };
+            zoho().update(&event, &draft).unwrap();
+            let (_, data) = sent(&server).pop().unwrap();
+            assert_eq!(
+                data,
+                json!({
+                    "uid": "05bc@zoho.com",
+                    "reminders": sent_as,
+                    "recurrenceid": "20261222T090000Z",
+                    "recurrence_edittype": "only",
+                    "notify_attendee": 0,
+                })
+            );
+            let new = reminder
+                .map(|minutes: u32| json!({"minutes": -i64::from(minutes), "action": "popup"}));
+            assert_eq!(
+                made(&draft)["reminders"],
+                json!(new.into_iter().collect::<Vec<_>>())
+            );
+        }
     }
 
     #[test]

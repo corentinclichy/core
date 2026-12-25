@@ -250,6 +250,8 @@ mod tests {
             video: false,
             own: true,
             answers: true,
+            reminds: Default::default(),
+            own_reminders: false,
         }
     }
 
@@ -363,6 +365,26 @@ mod tests {
         remove(&store, "abc123").unwrap();
         crate::store::flush_store(&store, Instant::now() + Duration::from_secs(5));
         assert_eq!(load(&store, &account, &months), Agenda::default());
+    }
+
+    #[test]
+    fn a_copy_kept_before_calendars_said_their_reminders_still_opens() {
+        let mut kept = serde_json::to_value(calendar("a")).unwrap();
+        let fields = kept.as_object_mut().unwrap();
+        assert!(fields.remove("reminds").is_some() && fields.remove("own_reminders").is_some());
+        let opened: Calendar = serde_json::from_value(kept).unwrap();
+        assert_eq!(opened, calendar("a"));
+        for reminds in [
+            crate::calendar::Reminds::Never,
+            crate::calendar::Reminds::Before(30),
+        ] {
+            let said = Calendar {
+                reminds,
+                ..calendar("a")
+            };
+            let kept = serde_json::to_vec(&said).unwrap();
+            assert_eq!(serde_json::from_slice::<Calendar>(&kept).unwrap(), said);
+        }
     }
 
     #[test]
