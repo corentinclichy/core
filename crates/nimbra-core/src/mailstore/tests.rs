@@ -2778,7 +2778,7 @@ fn a_search_reads_only_the_newest_rows_it_answers() {
     let steps = |c: &Connection, sql: &str| -> Result<Vec<String>> {
         Ok(c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
             .query_map(
-                params!["Subject*", 5, mail::SHARED, 0, i64::MAX, i64::MAX],
+                params!["Subject*", 5, mail::SHARED, i64::MAX, i64::MAX],
                 |r| r.get(3),
             )?
             .collect::<rusqlite::Result<_>>()?)
@@ -2791,15 +2791,15 @@ fn a_search_reads_only_the_newest_rows_it_answers() {
              LEFT JOIN contents c ON c.thread = t.rowid
              WHERE search MATCH ?1 AND {}
                AND NOT EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?3)
-               AND (t.timestamp_ms, t.rowid) < (?5, ?6)
-             ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2 OFFSET ?4",
+               AND (t.timestamp_ms, t.rowid) < (?4, ?5)
+             ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2",
             rows_of(messages)
         );
         db.read(|c| {
             let found = |sql: &str, count: i64| -> Result<Vec<(String, Option<Vec<u8>>)>> {
                 Ok(c.prepare(sql)?
                     .query_map(
-                        params!["Subject*", count, mail::SHARED, 0, i64::MAX, i64::MAX],
+                        params!["Subject*", count, mail::SHARED, i64::MAX, i64::MAX],
                         |r| Ok((r.get(1)?, r.get(19)?)),
                     )?
                     .collect::<rusqlite::Result<_>>()?)
@@ -3673,6 +3673,11 @@ fn a_search_narrowed_past_its_words_finds_older_matches_too() {
     assert!(answers_whole(&query));
     let found = db.search(&query, 30, |_| None).unwrap();
     assert_eq!(ids(&found), ["t197", "t198", "t199"]);
+    // Read a few at a time, and no more of them than asked for.
+    for (count, expected) in [(0, 0), (1, 1), (2, 2), (3, 3), (4, 3)] {
+        let found = db.search(&query, count, |_| None).unwrap();
+        assert_eq!(ids(&found), ["t197", "t198", "t199"][..expected]);
+    }
     remove_db(&db);
 }
 

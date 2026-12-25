@@ -796,8 +796,7 @@ impl MailStore {
             None => (i64::MAX, i64::MAX),
         };
         // More than asked for when each row is still to be settled: some may not be found
-        // in the end. Too few settled while the index had more: the next as many after
-        // them, so older matches are found too, and only a batch is held at a time.
+        // in the end.
         let asked = if rest.is_empty() {
             count
         } else {
@@ -805,42 +804,59 @@ impl MailStore {
         };
         let today = crate::query::today();
         let mut found = Vec::new();
-        let mut skipped = 0;
-        loop {
-            let matching = matching.clone();
+        let mut settle = |rows: Vec<Row>| {
+            let settled = rows.into_iter().filter(|row| {
+                rest.is_empty()
+                    || rest.matches(row, &crate::query::haystack(row), today, &label) == Some(true)
+            });
+            found.extend(settled.take(count - found.len()));
+            found.len() == count
+        };
+        let words = matching.clone();
+        let (rows, last) = self.read(move |db| {
+            let mut last = None;
+            let rows = db
+                .prepare_cached(&search_sql(messages))?
+                .query_map(
+                    params![words, asked as i64, mail::SHARED, past.0, past.1],
+                    |row| {
+                        last = Some((row.get(9)?, row.get(0)?));
+                        read_row(row, false, None)
+                    },
+                )?
+                .map(|row| row.map(|(_, row)| row))
+                .collect::<rusqlite::Result<Vec<Row>>>()?;
+            Ok((rows, last))
+        })?;
+        let every = rows.len() < asked;
+        let last: Option<(i64, i64)> = last;
+        let (false, false, Some(past)) = (settle(rows), every, last) else {
+            return Ok(found);
+        };
+        // Too few settled while the index had more: the older ones too. They are picked and
+        // sorted once, then read as many at a time, as only so many are to be held.
+        let older: Vec<i64> = self.read(move |db| {
+            Ok(db
+                .prepare_cached(&found_sql(messages))?
+                .query_map(params![matching, -1, mail::SHARED, past.0, past.1], |row| {
+                    row.get(0)
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        })?;
+        for batch in older.chunks(asked) {
+            let batch = serde_json::to_string(batch)?;
             let rows = self.read(move |db| {
-                let mut statement = db.prepare_cached(&search_sql(messages))?;
-                let rows = statement
-                    .query_map(
-                        params![
-                            matching,
-                            asked as i64,
-                            mail::SHARED,
-                            skipped as i64,
-                            past.0,
-                            past.1
-                        ],
-                        |row| read_row(row, false, None),
-                    )?
+                Ok(db
+                    .prepare_cached(&rows_sql("SELECT value AS found FROM json_each(?1)"))?
+                    .query_map([batch], |row| read_row(row, false, None))?
                     .map(|row| row.map(|(_, row)| row))
-                    .collect::<rusqlite::Result<Vec<Row>>>()?;
-                Ok(rows)
+                    .collect::<rusqlite::Result<Vec<Row>>>()?)
             })?;
-            let all = rows.len() < asked;
-            skipped += rows.len();
-            found.extend(
-                rows.into_iter()
-                    .filter(|row| {
-                        rest.is_empty()
-                            || rest.matches(row, &crate::query::haystack(row), today, &label)
-                                == Some(true)
-                    })
-                    .take(count - found.len()),
-            );
-            if all || found.len() == count {
-                return Ok(found);
+            if settle(rows) {
+                break;
             }
         }
+        Ok(found)
     }
 
     /// How many threads are kept, and how many with their messages. Blocking (disk).
@@ -2337,18 +2353,31 @@ const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain
     (SELECT json_group_array(m.message_id) FROM message_ids m WHERE m.thread = t.rowid),
     t.received_ms";
 
-/// The newest rows the index finds (`MailStore::search`), with their contents: of `?1` (an
-/// FTS5 query), `?2` at most past the newest `?4`, none labelled `?3`. They are picked first and only those are
-/// read: a common word is in most of the mail kept, which would all be read to keep a few.
+/// The newest rows the index finds (`found_sql`), with their contents. They are picked first
+/// and only those are read: a common word is in most of the mail kept, which would all be
+/// read to keep a few.
 fn search_sql(messages: bool) -> String {
+    rows_sql(&found_sql(messages))
+}
+
+/// Which rows the index finds (`MailStore::search`), newest first: of `?1` (an FTS5 query),
+/// `?2` at most (all with -1), none labelled `?3`, listed after the row of time `?4` and
+/// rowid `?5`. (`+`: that is no reason to go through the rows by time, not by the index.)
+fn found_sql(messages: bool) -> String {
     let kind = rows_of(messages);
     format!(
-        "SELECT {COLUMNS} FROM (
-           SELECT t.rowid AS found FROM search s JOIN threads t ON t.rowid = s.rowid
+        "SELECT t.rowid AS found FROM search s JOIN threads t ON t.rowid = s.rowid
            WHERE search MATCH ?1 AND {kind}
              AND NOT EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?3)
-             AND (t.timestamp_ms, t.rowid) < (?5, ?6)
-           ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2 OFFSET ?4)
+             AND (+t.timestamp_ms, t.rowid) < (?4, ?5)
+           ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2"
+    )
+}
+
+/// The rows whose rowids `found` selects, with their contents, newest first.
+fn rows_sql(found: &str) -> String {
+    format!(
+        "SELECT {COLUMNS} FROM ({found})
          JOIN threads t ON t.rowid = found LEFT JOIN contents c ON c.thread = t.rowid
          ORDER BY t.timestamp_ms DESC, t.rowid DESC"
     )
