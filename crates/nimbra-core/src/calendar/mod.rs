@@ -18,6 +18,7 @@
 mod api;
 mod google;
 pub mod kept;
+mod manage;
 mod microsoft;
 pub mod moving;
 pub mod planning;
@@ -118,6 +119,10 @@ pub struct Calendar {
     /// it, nor hears of it.
     #[serde(default)]
     pub own_reminders: bool,
+    /// The user may delete it: it is theirs, and not the account's own. One shared with them
+    /// is its owner's to delete.
+    #[serde(default)]
+    pub deletable: bool,
 }
 
 /// The reminder a calendar gives its events, as its provider says it.
@@ -501,6 +506,16 @@ pub trait Provider: Send + Sync {
     fn copy(&self, _event: &Event, _calendar: &str, _draft: &Draft) -> Result<Event> {
         Err(NotAllowed.into())
     }
+
+    /// Makes a calendar in the account. `Unsure` when it may have been made: never asked for
+    /// again by itself, as that could make a second one. `SignInAgain` with a sign-in from
+    /// before this was asked for, here and in `delete_calendar`.
+    fn create_calendar(&self, name: &str) -> Result<Calendar>;
+
+    /// Deletes a calendar and every event in it, for good and for everyone it is shared with.
+    /// `NotAllowed` for the account's own, and for one that is not the user's
+    /// (`Calendar::deletable`).
+    fn delete_calendar(&self, calendar: &str) -> Result<()>;
 }
 
 /// Asks again when no answer came: only for what is done once however often it is asked. Not
@@ -582,6 +597,19 @@ impl std::fmt::Display for NotAllowed {
 }
 
 impl std::error::Error for NotAllowed {}
+
+/// The sign-in was given before Nimbra asked for what this needs, or without it: signing in
+/// again allows it. Everything else goes on as before.
+#[derive(Debug)]
+pub struct SignInAgain;
+
+impl std::fmt::Display for SignInAgain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sign in to this calendar again to allow this.")
+    }
+}
+
+impl std::error::Error for SignInAgain {}
 
 /// The longest title or place, and notes, read of an event. They come from anyone who sends
 /// an invitation.

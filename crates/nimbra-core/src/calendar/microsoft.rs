@@ -15,7 +15,7 @@ use super::{
     Provider, Reminds, Service, Times, Unsure, When, series, stretch, twice, zones,
 };
 use super::{around_first, color, deleted, first, join_in, known_zone, knows_who_loses};
-use super::{line, link, one_line, same_address, short};
+use super::{line, link, manage, one_line, same_address, short};
 use series::{On as Every, Refused, Shift};
 
 /// Times in UTC and notes as text, whatever the mailbox is set to.
@@ -755,6 +755,21 @@ fn guest(guest: &Guest) -> Value {
 }
 
 impl Provider for Microsoft {
+    fn create_calendar(&self, name: &str) -> Result<Calendar> {
+        let body = json!({"name": name});
+        let ask = || self.0.ask("POST", "/calendars", &[], &[], Some(&body));
+        manage::make(self, name, ask, |made| {
+            made["id"].as_str().map(String::from)
+        })
+    }
+
+    fn delete_calendar(&self, calendar: &str) -> Result<()> {
+        let path = format!("/calendars/{}", segment(calendar));
+        manage::delete(self, calendar, || {
+            self.0.ask("DELETE", &path, &[], &[], None)
+        })
+    }
+
     fn calendars(&self) -> Result<Vec<Calendar>> {
         let mut calendars = Vec::new();
         let mut answer = self.0.get("/calendars", &[("$top", "100")])?;
@@ -789,6 +804,10 @@ impl Provider for Microsoft {
                     reminds: Reminds::Unsaid,
                     // An invitation is the user's own copy, and so is its reminder.
                     own_reminders: own,
+                    deletable: !primary
+                        && own
+                        && item["isRemovable"] == true
+                        && item["isSharedWithMe"] != true,
                 });
             }
             match answer["@odata.nextLink"].as_str() {

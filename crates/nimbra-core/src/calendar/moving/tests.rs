@@ -114,6 +114,12 @@ impl Provider for Told {
     fn answer(&self, _: &Event, _: Answer, _: Times) -> Result<()> {
         unreachable!()
     }
+    fn create_calendar(&self, _: &str) -> Result<Calendar> {
+        unreachable!()
+    }
+    fn delete_calendar(&self, _: &str) -> Result<()> {
+        unreachable!()
+    }
     fn ways(&self, _: &Event) -> Result<Ways> {
         let at = self.note("ways");
         let answer = self.ways.get(at).or(self.ways.last());
@@ -351,6 +357,7 @@ fn each_provider_moves_what_it_documents_and_the_rest_is_copied() {
         answers: own,
         reminds: Default::default(),
         own_reminders: false,
+        deletable: false,
     };
     let (mine, shared, other) = (
         calendar("a", true),
