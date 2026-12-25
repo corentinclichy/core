@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.126] - 2026-12-25
+
 ### Breaking
 - `mail::Message` and `listing::Header` have a new public field, `one_click`, so code that builds one with a struct literal must add it. See Added.
 
