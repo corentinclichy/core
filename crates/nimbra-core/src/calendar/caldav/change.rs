@@ -208,35 +208,26 @@ pub(super) fn leave_out(calendar: &mut Component, at: When, is_told: bool) -> Re
     Ok(())
 }
 
-/// Whether there is any time of it left.
+/// Whether there is any time of it left, or may be.
 pub(super) fn has_any(file: &File) -> bool {
-    const FAR: i64 = 366 * 200;
     if file.alone().any(|event| !event.is("STATUS", "CANCELLED")) {
         return true;
     }
     let Some(whole) = file.whole() else {
         return false;
     };
-    let is_endless = |line: &Line| {
-        Rule::parse(&line.value)
-            .is_ok_and(|rule| rule.get("COUNT").is_none() && rule.get("UNTIL").is_none())
-    };
-    if !is_repeating(whole) || whole.all("RRULE").any(is_endless) {
-        return true;
-    }
     let zones = Zones::of(&file.calendar);
-    let span = times::span(whole, &zones);
-    let (Some(times), Some((start, _))) = (times::Times::of(whole, &zones), span) else {
+    let Some(times) = times::Times::of(whole, &zones).filter(|_| is_repeating(whole)) else {
         return true;
     };
-    let from = start.moment().to_utc() - Duration::days(1);
-    let gone: Vec<When> = file
+    let Some(every) = times.every() else {
+        return true;
+    };
+    let gone = file
         .alone()
-        .filter_map(|event| zones.when(event.get("RECURRENCE-ID")?))
-        .collect();
-    let left = times.between(from, from + Duration::days(FAR));
-    let is_gone = |at: &When| gone.iter().any(|gone| is_same(*gone, *at, times.zone));
-    !left.iter().all(is_gone)
+        .filter_map(|event| zones.when(event.get("RECURRENCE-ID")?));
+    let gone = times::Among::new(gone, times.zone);
+    !every.into_iter().all(|at| gone.has(at))
 }
 
 /// The user's own answer, on the line that names them.

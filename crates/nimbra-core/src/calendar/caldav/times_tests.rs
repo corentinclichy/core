@@ -288,3 +288,53 @@ fn whole_days_are_written_with_the_day_after_the_last() {
         }
     }
 }
+
+#[test]
+fn an_hour_that_repeats_has_each_of_its_minutes() {
+    let clocks = |rule: &str| {
+        let found = all(&format!("DTSTART:19970902T093000Z\nRRULE:{rule}"));
+        let hours = found
+            .iter()
+            .map(|at| at.split(' ').nth(1).unwrap().to_string());
+        hours.collect::<Vec<_>>().join(" ")
+    };
+    for (rule, expected) in [
+        (
+            "FREQ=HOURLY;BYMINUTE=0,30;COUNT=4",
+            "09:30 10:00 10:30 11:00",
+        ),
+        (
+            "FREQ=HOURLY;BYMINUTE=0,30;UNTIL=19970902T100000Z",
+            "09:30 10:00",
+        ),
+        ("FREQ=HOURLY;INTERVAL=2;COUNT=3", "09:30 11:30 13:30"),
+        (
+            "FREQ=MINUTELY;INTERVAL=15;BYHOUR=9,11;COUNT=4",
+            "09:30 09:45 11:00 11:15",
+        ),
+        ("FREQ=SECONDLY;BYSECOND=0;COUNT=3", "09:30 09:31 09:32"),
+    ] {
+        assert_eq!(clocks(rule), expected, "{rule}");
+    }
+}
+
+#[test]
+fn a_rule_made_to_never_end_is_given_up_soon() {
+    let many: String = (0..60)
+        .cycle()
+        .take(9_000)
+        .map(|n| format!("{n},"))
+        .collect();
+    let start = std::time::Instant::now();
+    for rule in [
+        format!("FREQ=YEARLY;BYDAY=MO,TU;BYHOUR={many};BYMINUTE={many};BYSECOND={many}"),
+        format!("FREQ=YEARLY;BYMINUTE={many};BYHOUR={many};BYSETPOS=999999;COUNT=9"),
+        "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30;COUNT=9".into(),
+        "FREQ=SECONDLY;BYMONTH=2;BYMONTHDAY=30;COUNT=9".into(),
+    ] {
+        let event = event(&format!("DTSTART:19970902T093000Z\nRRULE:{rule}"));
+        let times = Times::of(&event, &Zones::default()).unwrap();
+        assert_eq!(times.every(), None, "{rule:.60}");
+    }
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+}

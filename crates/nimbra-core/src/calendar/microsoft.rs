@@ -1655,6 +1655,7 @@ fn person(value: &Value) -> Guest {
         line(&value["emailAddress"]["name"]),
     );
     Guest {
+        unreached: false,
         name: if name.eq_ignore_ascii_case(&email) {
             String::new()
         } else {

@@ -16,7 +16,9 @@
 use anyhow::{Context as _, Result, anyhow, bail};
 use url::Url;
 
+use super::super::Provider;
 use super::super::signin::{Account, Service};
+use super::CalDav;
 use super::dav::{CALDAV, DAV, Dav};
 use crate::mail::{SignedOut, is_account_id, is_address, new_account_id};
 
@@ -109,7 +111,7 @@ pub struct Connected {
 impl Connected {
     /// Saves the password. `known` is every account there is: signing in to one of them again
     /// keeps its id. Blocking (keychain).
-    pub fn save(self, known: &[Account]) -> Result<Account> {
+    pub fn save(self, known: &[Account]) -> Result<Saved> {
         let mut account = Account {
             id: String::new(),
             service: Service::CalDav,
@@ -122,13 +124,59 @@ impl Connected {
             Some(known) => known.id.clone(),
             None => new_account_id()?,
         };
-        crate::secret_store::save(
-            KEYCHAIN_SERVICE,
-            &keychain_user(&account.id)?,
-            &self.password,
-        )
-        .context("saving the calendar's password to the keychain")?;
-        Ok(account)
+        let user = keychain_user(&account.id)?;
+        let before = match crate::secret_store::load(KEYCHAIN_SERVICE, &user) {
+            Ok(password) => Some(password),
+            Err(keyring_core::Error::NoEntry) => None,
+            Err(error) => {
+                return Err(error).context("reading the calendar's password from the keychain");
+            }
+        };
+        let saved = Saved {
+            dav: Dav::new(&account.id, self.principal, &account.email, &self.password),
+            account,
+            password: self.password,
+            before,
+        };
+        if let Err(error) = crate::secret_store::save(KEYCHAIN_SERVICE, &user, &saved.password) {
+            saved.undo().ok();
+            return Err(error).context("saving the calendar's password to the keychain");
+        }
+        Ok(saved)
+    }
+}
+
+/// A sign-in whose password was just saved, until it is known that it is still wanted.
+pub struct Saved {
+    pub account: Account,
+    dav: Dav,
+    password: String,
+    /// The account's password before this one.
+    before: Option<String>,
+}
+
+impl Saved {
+    /// The account's calendars.
+    pub fn open(&self) -> Box<dyn Provider> {
+        Box::new(CalDav::new(
+            &self.account,
+            self.dav.at(self.dav.home.clone()),
+        ))
+    }
+
+    /// Leaves the keychain as it was. Nothing is touched when another sign-in was saved there
+    /// since. Blocking (keychain).
+    pub fn undo(self) -> Result<()> {
+        let user = keychain_user(&self.account.id)?;
+        match crate::secret_store::load(KEYCHAIN_SERVICE, &user) {
+            Ok(password) if password != self.password => return Ok(()),
+            _ => {}
+        }
+        match &self.before {
+            Some(before) => crate::secret_store::save(KEYCHAIN_SERVICE, &user, before)
+                .context("saving the calendar's password to the keychain"),
+            None => forget(&self.account.id),
+        }
     }
 }
 

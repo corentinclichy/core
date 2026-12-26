@@ -23,6 +23,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ANSWER: u64 = 32 * 1024 * 1024;
 /// The most redirects followed, each to where the password may go.
 const MAX_REDIRECTS: usize = 4;
+/// The most pieces of one answer: each takes far more room here than what is written.
+const MAX_PIECES: u32 = 1_000_000;
 
 pub(super) const DAV: &str = "DAV:";
 pub(super) const CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
@@ -44,6 +46,8 @@ pub(super) struct Answer {
     pub text: String,
     /// What the server can do (`DAV`).
     pub can: String,
+    /// Which version of the file it is.
+    pub etag: Option<String>,
 }
 
 impl Dav {
@@ -178,6 +182,7 @@ impl Dav {
             }
             let can: Vec<&str> = response.all("DAV").collect();
             let can = can.join(",").to_ascii_lowercase();
+            let etag = response.header("ETag").map(String::from);
             let mut text = Vec::new();
             response
                 .into_reader()
@@ -193,6 +198,7 @@ impl Dav {
                 status,
                 text: String::from_utf8_lossy(&text).into_owned(),
                 can,
+                etag,
             });
         }
     }
@@ -407,10 +413,18 @@ impl Found {
     }
 }
 
+fn document(text: &str) -> Result<roxmltree::Document<'_>> {
+    let limits = roxmltree::ParsingOptions {
+        nodes_limit: MAX_PIECES,
+        ..Default::default()
+    };
+    roxmltree::Document::parse_with_options(text, limits)
+        .map_err(|_| anyhow!("the calendar server's answer was not readable"))
+}
+
 /// Reads a `multistatus`. What was not found is left out, and so are properties that were not.
 fn found(text: &str) -> Result<Vec<Found>> {
-    let answer = roxmltree::Document::parse(text)
-        .map_err(|_| anyhow!("the calendar server's answer was not readable"))?;
+    let answer = document(text)?;
     let root = answer.root_element();
     if !root.has_tag_name((DAV, "multistatus")) {
         return Err(anyhow!("the calendar server's answer was not readable"));
@@ -478,8 +492,7 @@ fn prop(node: roxmltree::Node) -> Prop {
 /// The calendar data of each answer to a question about people's time (RFC 6638), with who it
 /// is about and whether the server could say.
 pub(super) fn schedules(text: &str) -> Result<Vec<(String, bool, String)>> {
-    let answer = roxmltree::Document::parse(text)
-        .map_err(|_| anyhow!("the calendar server's answer was not readable"))?;
+    let answer = document(text)?;
     let of = |node: &roxmltree::Node, name: &str| {
         let mut inside = node.descendants();
         let found = inside.find(|n| n.has_tag_name((CALDAV, name)))?;
@@ -639,12 +652,14 @@ mod tests {
         assert_eq!(work.has("resourcetype", (CALDAV, "calendar")), Some(true));
         assert_eq!(work.has("owner", (DAV, "href")), None);
         assert_eq!(work.kinds(), Some(&["VEVENT".to_string()][..]));
+        let endless = format!("<multistatus xmlns=\"DAV:\">{}", "<a/>".repeat(1_000_001));
         for bad in [
             "",
             "<html/>",
+            &format!("{endless}</multistatus>"),
             "<!DOCTYPE x [<!ENTITY a \"b\">]><multistatus xmlns=\"DAV:\"/>",
         ] {
-            assert!(found(bad).is_err(), "{bad}");
+            assert!(found(bad).is_err(), "{:.80}", bad);
         }
     }
 }

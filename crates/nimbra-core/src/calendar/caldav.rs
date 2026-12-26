@@ -3,7 +3,8 @@
 //!
 //! An event is a file there (`ical`), with every time of a repeating one that was changed by
 //! itself. A change rewrites that file as it is by then, only while it is the version just
-//! read (`If-Match`), and leaves in it what is not known here.
+//! read (`If-Match`), and leaves in it what is not known here. Where a server does not say
+//! which version a file is, nothing in it is changed or deleted.
 //!
 //! - `signin`: finding the server, and the password.
 //! - `dav`: one request, and what an answer says.
@@ -31,7 +32,7 @@ use super::{
     google, join_in, knows_who_hears, knows_who_loses, link, manage, moving as ways, one_line,
     same_address, short, stretch,
 };
-use dav::{APPLE, CALDAV, CALENDAR, DAV, Dav, xml};
+use dav::{APPLE, CALDAV, CALENDAR, DAV, Dav, Found as Place, xml};
 use ical::{Component, Line};
 use times::{Zones, stamp};
 
@@ -42,7 +43,7 @@ mod moving;
 pub(super) mod signin;
 mod times;
 
-pub use signin::{Asked as SignInAsked, Connected, Refused as SignInRefused, connect};
+pub use signin::{Asked as SignInAsked, Connected, Refused as SignInRefused, Saved, connect};
 
 /// How far each way a search looks: a server is not asked for everything it ever had.
 const SEARCHED: Duration = Duration::days(2 * 366);
@@ -110,6 +111,33 @@ impl File {
     fn repeats(&self) -> bool {
         self.whole().is_some_and(change::is_repeating)
     }
+
+    /// The name of the event it has: one file has one, with all its times.
+    fn uid(&self) -> String {
+        let event = self.calendar.children("VEVENT").next();
+        event
+            .map(|event| event.said("UID").trim().to_string())
+            .unwrap_or_default()
+    }
+
+    /// The version it was read as, which it must still be to be replaced or deleted.
+    /// `NotAllowed` without one: someone else's change could be lost.
+    fn version(&self) -> Result<&str> {
+        let version = self.etag.as_deref().filter(|etag| is_version(etag));
+        version.ok_or_else(|| NotAllowed.into())
+    }
+}
+
+/// Whether an `ETag` names one version of a file and no other. A weak one can name several,
+/// and `*` all of them.
+fn is_version(etag: &str) -> bool {
+    let is_plain = |c: char| !c.is_control();
+    !etag.is_empty() && etag != "*" && !etag.starts_with("W/") && etag.chars().all(is_plain)
+}
+
+/// The same place, however its letters are written.
+fn is_same_path(one: &str, other: &str) -> bool {
+    one == other || crate::mailto::decode(one) == crate::mailto::decode(other)
 }
 
 /// The id of one time of what is at `path`.
@@ -236,12 +264,8 @@ impl Reader<'_> {
                 (Some(times), Some(span)) if series.is_some() => {
                     let lasts = times::length(span);
                     let starts = times.between(from - lasts - Duration::days(1), to);
-                    let is_alone = |at: &When| {
-                        alone
-                            .iter()
-                            .any(|one| times::is_same(*one, *at, times.zone))
-                    };
-                    let starts = starts.into_iter().filter(|at| !is_alone(at));
+                    let alone = times::Among::new(alone, times.zone);
+                    let starts = starts.into_iter().filter(|at| !alone.has(*at));
                     events.extend(starts.filter_map(|at| {
                         let span = (at, times::after(at, lasts));
                         let id = time_id(&file.path, at);
@@ -306,6 +330,10 @@ fn person(line: &Line) -> Guest {
         name: one(&line.param("CN").unwrap_or_default()),
         answer: answer_of(line),
         optional: line.is("ROLE", "OPT-PARTICIPANT"),
+        // What became of the server's email to them (RFC 6638, 3.2.9): 1 and 2 went well.
+        unreached: line
+            .param("SCHEDULE-STATUS")
+            .is_some_and(|status| status.trim().starts_with(['3', '4', '5'])),
     }
 }
 
@@ -371,21 +399,26 @@ impl CalDav {
         });
         let mut addresses: Vec<String> = known.collect();
         let is_named = !addresses.is_empty();
-        if crate::mail::is_address(&self.email) {
+        let dav = page.at(at);
+        let can = dav.ask("OPTIONS", dav.home.path(), &[], None);
+        let can = can.map(|answer| answer.can).unwrap_or_default();
+        let sends = is_named
+            && can
+                .split(',')
+                .any(|one| one.trim() == "calendar-auto-schedule");
+        let is_known = addresses
+            .iter()
+            .any(|known| same_address(known, &self.email));
+        // A server that writes to people does it for the addresses it knows, and no other.
+        if crate::mail::is_address(&self.email) && (is_known || !sends) {
             // The one the user signed in with goes first: it is the one they invite from.
             addresses.retain(|known| !same_address(known, &self.email));
             addresses.insert(0, self.email.clone());
         }
-        let dav = page.at(at);
-        let can = dav.ask("OPTIONS", dav.home.path(), &[], None);
-        let can = can.map(|answer| answer.can).unwrap_or_default();
-        let sends = can
-            .split(',')
-            .any(|one| one.trim() == "calendar-auto-schedule");
         let path = |name: &str| Some(dav.url(found.href_in(CALDAV, name)?)?.path().to_string());
         let now = Arc::new(Home {
             principal: page.home.path().to_string(),
-            sends: sends && is_named,
+            sends,
             outbox: path("schedule-outbox-URL"),
             inbox: path("schedule-inbox-URL"),
             addresses,
@@ -446,7 +479,7 @@ impl CalDav {
         Ok(files)
     }
 
-    fn named(&self, home: &Home, calendar: &str, paths: &[String]) -> Result<Vec<File>> {
+    fn asked_for(&self, home: &Home, calendar: &str, paths: &[String]) -> Result<Vec<Place>> {
         let paths: String = paths
             .iter()
             .map(|path| format!("<d:href>{}</d:href>", xml(path)))
@@ -456,7 +489,11 @@ impl CalDav {
              xmlns:c=\"{CALDAV}\"><d:prop><d:getetag/><c:calendar-data/></d:prop>{paths}\
              </c:calendar-multiget>"
         );
-        let found = home.dav.report(calendar, &body)?;
+        home.dav.report(calendar, &body)
+    }
+
+    fn named(&self, home: &Home, calendar: &str, paths: &[String]) -> Result<Vec<File>> {
+        let found = self.asked_for(home, calendar, paths)?;
         let files = found.iter().filter_map(|one| {
             let path = home.dav.url(&one.href)?.path().to_string();
             let etag = one.text(DAV, "getetag").map(String::from);
@@ -467,17 +504,31 @@ impl CalDav {
 
     /// The file at `path`, as it is by now. `Gone` when there is none.
     fn file(&self, home: &Home, calendar: &str, path: &str) -> Result<File> {
-        let found = self.named(home, calendar, &[path.to_string()])?;
-        // Asked for one, that is the one, however its path is written.
-        found.into_iter().next().map_or_else(
-            || Err(Gone.into()),
-            |file| {
-                Ok(File {
-                    path: path.into(),
-                    ..file
-                })
-            },
-        )
+        let found = self.asked_for(home, calendar, &[path.to_string()])?;
+        let is_it = |one: &&Place| {
+            let url = home.dav.url(&one.href);
+            url.is_some_and(|url| is_same_path(url.path(), path))
+        };
+        let mut found = found.iter().filter(is_it);
+        if let (Some(one), None) = (found.next(), found.next())
+            && let Some(etag) = one.text(DAV, "getetag").filter(|etag| is_version(etag))
+            && let Some(text) = one.text(CALDAV, "calendar-data")
+            && !text.is_empty()
+        {
+            return File::read(path, Some(etag.into()), text);
+        }
+        // Not said in full, or not clearly: the file itself says it, or that it is not there.
+        let answer = home.dav.ask("GET", path, &[], None)?;
+        File::read(path, answer.etag, &answer.text)
+    }
+
+    /// The file `event` is in, at `path`. `Changed` when that is another event's by now.
+    fn file_of(&self, home: &Home, event: &Event, path: &str) -> Result<File> {
+        let file = self.file(home, &event.calendar, path)?;
+        match event.uid.is_empty() || file.uid() == event.uid {
+            true => Ok(file),
+            false => Err(super::Changed.into()),
+        }
     }
 
     /// Writes `now` in place of `file`, once, and only as it was read. `is_done` says whether
@@ -490,24 +541,19 @@ impl CalDav {
         mut now: Component,
         is_done: impl Fn(&File) -> bool,
     ) -> Result<File> {
+        let version = [("If-Match", file.version()?)];
         change::describe_zones(&mut now);
         let text = now.write();
         let put = || {
-            let version = file.etag.as_deref();
-            let version = version.map(|etag| ("If-Match", etag));
-            home.dav.ask(
-                "PUT",
-                &file.path,
-                version.as_slice(),
-                Some((CALENDAR, &text)),
-            )
+            home.dav
+                .ask("PUT", &file.path, &version, Some((CALENDAR, &text)))
         };
         let written = match put() {
             Err(error) if error.is::<Unsure>() => {
                 let there = self.file(home, calendar, &file.path).map_err(|_| Unsure)?;
                 if is_done(&there) {
                     Ok(())
-                } else if there.etag != file.etag || file.etag.is_none() {
+                } else if there.etag != file.etag {
                     Err(Unsure.into())
                 } else {
                     // The first may still get there: refused now, it may be because of that.
@@ -549,7 +595,11 @@ impl CalDav {
         match made {
             // It is taken, or no answer came twice: it is there by that name if it was made.
             Err(error) if error.is::<Unsure>() || error.is::<super::Changed>() => {
-                self.file(home, calendar, &path).map_err(|_| Unsure.into())
+                let there = self.file(home, calendar, &path).map_err(|_| Unsure)?;
+                match there.uid() == key {
+                    true => Ok(there),
+                    false => Err(Unsure.into()),
+                }
             }
             Err(error) => Err(error),
             Ok(()) => Ok(self.file(home, calendar, &path).unwrap_or(File {
@@ -562,8 +612,8 @@ impl CalDav {
 
     /// Deletes `file`, of `calendar`, as it was read, or finds it gone.
     fn drop_file(&self, home: &Home, calendar: &str, file: &File) -> Result<()> {
-        let version = file.etag.as_deref().map(|etag| ("If-Match", etag));
-        let answer = super::twice(|| home.dav.ask("DELETE", &file.path, version.as_slice(), None));
+        let version = [("If-Match", file.version()?)];
+        let answer = super::twice(|| home.dav.ask("DELETE", &file.path, &version, None));
         self.scanned.forget();
         match super::deleted(answer.map(|_| serde_json::Value::Null)) {
             // What is not there is no version of it either: the first try may have deleted it.
@@ -604,12 +654,9 @@ impl CalDav {
         let reader = self.reader(&home, &event.calendar);
         let id = Times::This.id_of(event)?;
         let (path, at) = place_of(id)?;
-        let file = self.file(&home, &event.calendar, path)?;
+        let file = self.file_of(&home, event, path)?;
+        is_still_once(event, &file)?;
         let known = reader.find(&file, id)?;
-        // It repeats since: the user never saw that.
-        if at.is_none() && file.repeats() {
-            return Err(super::Changed.into());
-        }
         let changes = Changes::between(event, draft, &known)?;
         if changes.is_none() {
             return Ok(known);
@@ -632,7 +679,7 @@ impl CalDav {
 
     /// Everything a change to a whole series starts from.
     fn series(&self, home: &Home, event: &Event) -> Result<Series> {
-        let file = self.file(home, &event.calendar, Times::All.id_of(event)?)?;
+        let file = self.file_of(home, event, Times::All.id_of(event)?)?;
         let reader = self.reader(home, &event.calendar);
         let whole = reader.whole(&file).ok_or(Refused::Rule)?;
         if !whole.mine {
@@ -649,6 +696,7 @@ impl CalDav {
         Ok(Series {
             known: reader.find(&file, Times::This.id_of(event)?)?,
             alone: change::alone(&file, &zones),
+            others: others(&reader, &file, &zones),
             file,
             whole,
             zones,
@@ -676,6 +724,8 @@ impl CalDav {
         if is_all {
             let mut rule = None;
             if let Some(shift) = &shift {
+                // None of them stays as it is.
+                all.has_no_other_guests(None)?;
                 (wanted.start, wanted.end) = shift.times(all.whole.start)?;
                 rule = Some(all.rule()?.moved(all.whole.start, original, shift)?);
             }
@@ -743,6 +793,9 @@ impl CalDav {
                 continue;
             };
             let same = change::as_whole(&changes, &was, &all.whole);
+            if same.concern_guests() {
+                has_no_others(&was.guests, &all.whole)?;
+            }
             if !same.is_none() {
                 writer.apply(one, &same, &all.zones)?;
             }
@@ -768,6 +821,9 @@ impl CalDav {
         asks_again: bool,
     ) -> Result<Event> {
         let was = all.rule()?;
+        all.has_no_other_guests(Some(cut))?;
+        // The old one could not be ended then.
+        all.file.version()?;
         let wanted = &Draft {
             start: times.0,
             end: times.1,
@@ -793,8 +849,14 @@ impl CalDav {
         change::name_anew(whole, &key, asks_again);
         change::repeat_anew(&mut new, rule.as_ref())?;
         let calendar = &all.whole.calendar;
+        // Nothing is taken from the old one until the new one is seen there, all of it.
+        let made = self.make(home, calendar, &key, new.clone());
+        let made = made.and_then(|made| match made.etag.is_some() && made.has_all_of(&new) {
+            true => Ok(made),
+            false => Err(Unsure.into()),
+        });
         let file = series::split(
-            self.make(home, calendar, &key, new),
+            made,
             !wanted.guests.is_empty() || !all.whole.guests.is_empty(),
             || self.end(home, all, &was, cut).map(drop),
             |made| self.drop_file(home, calendar, made),
@@ -888,12 +950,14 @@ impl CalDav {
         match &plan.anew {
             Anew::Done => Ok(all.known),
             Anew::EndsBefore(cut) => {
+                all.has_no_other_guests(Some(*cut))?;
                 self.end(home, &all, &all.rule()?, *cut)?;
                 Ok(all.known)
             }
             Anew::Whole(repeat) => {
                 // More dates or a second rule are more than is said.
                 all.rule()?;
+                all.has_no_other_guests(None)?;
                 (wanted.start, wanted.end) = plan.times;
                 let rule = repeat.as_ref().map(rule_of).transpose()?;
                 let written = self.rewrite(home, &all, &wanted, |now| {
@@ -936,7 +1000,7 @@ impl CalDav {
         if place_of(path)?.1.is_some() {
             return Err(NotAllowed.into());
         }
-        let file = self.file(home, &event.calendar, path)?;
+        let file = self.file_of(home, event, path)?;
         let known = reader.find(&file, path)?;
         let is_done = |there: &File| {
             let only = there
@@ -986,6 +1050,8 @@ struct Series {
     /// The time the user changes, as it is by now.
     known: Event,
     alone: Vec<When>,
+    /// The guests of each time changed alone.
+    others: Vec<(When, Vec<Guest>)>,
     zones: Zones,
     zone: chrono_tz::Tz,
 }
@@ -993,6 +1059,45 @@ struct Series {
 impl Series {
     fn rule(&self) -> Result<Rule> {
         change::only_rule(self.file.whole().ok_or(Refused::Rule)?)
+    }
+
+    /// `Refused` when a time changed alone, from `cut` on, has someone the series does not:
+    /// they would hear of a change to all of it, and the user did not see them there.
+    fn has_no_other_guests(&self, cut: Option<When>) -> Result<()> {
+        let is_meant = |at: &When| cut.is_none_or(|cut| at.moment() >= cut.moment());
+        let mut others = self.others.iter().filter(|(at, _)| is_meant(at));
+        others.try_for_each(|(_, guests)| has_no_others(guests, &self.whole))
+    }
+}
+
+/// The guests of each time of `file` that was changed alone.
+fn others(reader: &Reader, file: &File, zones: &Zones) -> Vec<(When, Vec<Guest>)> {
+    let of = |event: &Component| {
+        let at = zones.when(event.get("RECURRENCE-ID")?)?;
+        let span = times::span(event, zones).unwrap_or((at, at));
+        let event = reader.read(event, span, String::new(), None, Some(at))?;
+        Some((at, event.guests))
+    };
+    file.alone().filter_map(of).collect()
+}
+
+fn has_no_others(guests: &[Guest], whole: &Event) -> Result<()> {
+    let is_known = |guest: &Guest| {
+        let mut known = whole.guests.iter().chain(&whole.organizer);
+        known.any(|known| same_address(&known.email, &guest.email))
+    };
+    match guests.iter().all(is_known) {
+        true => Ok(()),
+        false => Err(Refused::Guests.into()),
+    }
+}
+
+/// `Changed` when `event`, seen as one that is there once, repeats since: what is done to it
+/// would be done to times the user never saw.
+fn is_still_once(event: &Event, file: &File) -> Result<()> {
+    match event.series.is_none() && file.repeats() {
+        true => Err(super::Changed.into()),
+        false => Ok(()),
     }
 }
 
@@ -1154,7 +1259,7 @@ impl Provider for CalDav {
     fn repeats(&self, event: &Event) -> Result<Repeats> {
         let home = self.home()?;
         let (path, at) = place_of(Times::All.id_of(event)?)?;
-        let file = self.file(&home, &event.calendar, path)?;
+        let file = self.file_of(&home, event, path)?;
         match self.reader(&home, &event.calendar).whole(&file) {
             Some(whole) if at.is_none() => Ok(self.repeats_of(&file, &whole)),
             _ => Ok(Repeats::Once),
@@ -1163,7 +1268,7 @@ impl Provider for CalDav {
 
     fn changed_alone(&self, event: &Event) -> Result<Option<Vec<When>>> {
         let home = self.home()?;
-        let file = self.file(&home, &event.calendar, Times::All.id_of(event)?)?;
+        let file = self.file_of(&home, event, Times::All.id_of(event)?)?;
         Ok(Some(change::alone(&file, &Zones::of(&file.calendar))))
     }
 
@@ -1177,14 +1282,29 @@ impl Provider for CalDav {
                 let cut = event.original.ok_or(Refused::Rule)?;
                 if cut != all.whole.start {
                     knows_who_loses(event, &all.whole.guests, times)?;
+                    if event.guests.is_empty() {
+                        all.has_no_other_guests(Some(cut))?;
+                    }
                     return self.end(home, &all, &all.rule()?, cut);
                 }
             }
-            let file = self.file(home, &event.calendar, path)?;
+            let file = self.file_of(home, event, path)?;
+            is_still_once(event, &file)?;
             let reader = self.reader(home, &event.calendar);
             let known = reader.find(&file, id)?;
+            // Deleted by its organizer it is cancelled, by a guest it is declined.
+            let is_same = |(one, other): (&Guest, &Guest)| same_address(&one.email, &other.email);
+            let organizers = event.organizer.as_ref().zip(known.organizer.as_ref());
+            if event.mine != known.mine || !organizers.is_none_or(is_same) {
+                return Err(super::Changed.into());
+            }
             if event.mine {
                 knows_who_loses(event, &known.guests, times)?;
+                if at.is_none() && event.guests.is_empty() {
+                    let others = others(&reader, &file, &Zones::of(&file.calendar));
+                    let mut others = others.iter();
+                    others.try_for_each(|(_, guests)| has_no_others(guests, &known))?;
+                }
             }
             let Some(at) = at else {
                 return self.drop_file(home, &event.calendar, &file);
@@ -1219,15 +1339,22 @@ impl Provider for CalDav {
         }
         let id = times.id_of(event)?;
         let (path, at) = place_of(id)?;
-        let file = self.file(home, &event.calendar, path)?;
+        let file = self.file_of(home, event, path)?;
+        is_still_once(event, &file)?;
         let reader = self.reader(home, &event.calendar);
         reader.find(&file, id)?;
         let mut now = file.calendar.clone();
-        let is_own = |line: &Line| reader.is_own(&person(line).email);
-        if at.is_some() {
-            change::answer(change::time_in(&mut now, at)?, answer, is_own)?;
-        } else {
-            change::answer(change::whole_in(&mut now)?, answer, is_own)?;
+        let one = change::time_in(&mut now, at)?;
+        // Invited by two of their addresses, whose answer it would be is not known.
+        let all = one.all("ATTENDEE").map(|line| person(line).email);
+        let own: Vec<String> = all.filter(|email| reader.is_own(email)).collect();
+        let who = own.first().ok_or(NotAllowed)?;
+        if own.iter().any(|other| !same_address(other, who)) {
+            return Err(NotAllowed.into());
+        }
+        let is_own = |line: &Line| same_address(&person(line).email, who);
+        change::answer(one, answer, is_own)?;
+        if at.is_none() {
             // Asked of one time of it alone, it is answered with the rest.
             for one in now
                 .inside
@@ -1253,7 +1380,7 @@ impl Provider for CalDav {
         let home = self.home()?;
         let id = Times::This.id_of(event)?;
         let (path, at) = place_of(id)?;
-        let file = self.file(&home, &event.calendar, path)?;
+        let file = self.file_of(&home, event, path)?;
         let known = self.reader(&home, &event.calendar).find(&file, id)?;
         let mut calendar = file.calendar.clone();
         let is_text = change::notes_are_text(change::time_in(&mut calendar, at)?);

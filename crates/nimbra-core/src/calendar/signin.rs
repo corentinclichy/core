@@ -225,11 +225,16 @@ pub struct Account {
 
 impl Account {
     /// The same person's account at the same provider: by the provider's own name for them,
-    /// or by address where it gives none. At Microsoft an address is no one's alone. A CalDAV
-    /// server has a page for each of its users.
+    /// or by address where it gives none. At Microsoft an address is no one's alone. At a CalDAV
+    /// server it is by the page it gives and the name signed in with: some give everyone the
+    /// same page.
     pub fn is_same_as(&self, other: &Account) -> bool {
         if self.service == Service::CalDav {
-            return other.service == Service::CalDav && self.server == other.server;
+            let is_named = match self.email.contains('@') {
+                true => self.email.eq_ignore_ascii_case(&other.email),
+                false => self.email == other.email,
+            };
+            return other.service == Service::CalDav && self.server == other.server && is_named;
         }
         self.service == other.service
             && match (&self.identity, &other.identity) {

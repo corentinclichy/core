@@ -6,17 +6,19 @@ use anyhow::{Result, anyhow};
 
 /// How far components are looked for in one another. A calendar has two levels, with alarms.
 const DEEPEST: usize = 6;
-/// The most lines read of one file.
+/// The most lines read of one file, and the most parameters of one line.
 const MOST_LINES: usize = 200_000;
+const MOST_PARAMS: usize = 200;
 /// The longest line written, in bytes, as the RFC has it.
 const WIDEST: usize = 75;
 
-/// One line: `NAME;PARAM=VALUE:VALUE`, its value as it is written.
+/// One line: `NAME;PARAM=VALUE:VALUE`, its value as it is written. One that is not written so
+/// has no name, and is all value: it is written back as it was.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Line {
     pub name: String,
-    /// Each as it is written, quotes included.
-    params: Vec<(String, String)>,
+    /// Each as it is written, quotes included. Some have no value at all.
+    params: Vec<(String, Option<String>)>,
     pub value: String,
 }
 
@@ -40,7 +42,12 @@ impl Line {
 
     pub fn param(&self, name: &str) -> Option<String> {
         let (_, value) = self.params.iter().find(|(known, _)| known == name)?;
-        Some(unquoted(value))
+        Some(unquoted(value.as_deref()?))
+    }
+
+    /// The names of its parameters.
+    pub fn params(&self) -> impl Iterator<Item = &str> {
+        self.params.iter().map(|(name, _)| name.as_str())
     }
 
     /// Whether a parameter is this word, whatever its case.
@@ -51,7 +58,7 @@ impl Line {
 
     pub fn set_param(&mut self, name: &str, value: &str) {
         self.unset_param(name);
-        self.params.push((name.into(), quoted(value)));
+        self.params.push((name.into(), Some(quoted(value))));
     }
 
     pub fn unset_param(&mut self, name: &str) {
@@ -63,7 +70,7 @@ impl Line {
         unescaped(&self.value)
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    fn parse(text: &str) -> Result<Self> {
         let mut parts = Vec::new();
         let (mut from, mut is_quoted) = (0, false);
         let mut value = None;
@@ -71,6 +78,9 @@ impl Line {
             match c {
                 '"' => is_quoted = !is_quoted,
                 ';' if !is_quoted => {
+                    if parts.len() > MOST_PARAMS {
+                        return Err(anyhow!("this calendar is broken"));
+                    }
                     parts.push(&text[from..at]);
                     from = at + 1;
                 }
@@ -83,25 +93,30 @@ impl Line {
             }
         }
         let mut parts = parts.into_iter();
-        let name = parts.next()?.trim().to_ascii_uppercase();
-        let params = parts.filter_map(|part| {
-            let (name, value) = part.split_once('=')?;
-            Some((name.trim().to_ascii_uppercase(), value.to_string()))
+        let name = parts.next().unwrap_or_default().trim();
+        let (Some(value), false) = (value, name.is_empty()) else {
+            return Ok(Line::new("", text));
+        };
+        let params = parts.map(|part| match part.split_once('=') {
+            Some((name, value)) => (name.trim().to_ascii_uppercase(), Some(value.to_string())),
+            None => (part.trim().to_ascii_uppercase(), None),
         });
-        Some(Line {
+        Ok(Line {
             params: params.collect(),
-            value: value?.to_string(),
-            name,
+            value: value.to_string(),
+            name: name.to_ascii_uppercase(),
         })
-        .filter(|line| !line.name.is_empty())
     }
 
     fn write(&self, to: &mut String) {
         let mut line = self.name.clone();
         for (name, value) in &self.params {
-            line.push_str(&format!(";{name}={value}"));
+            line.push_str(&format!(";{name}"));
+            line.extend(value.iter().flat_map(|value| ["=", value]));
         }
-        line.push(':');
+        if !self.name.is_empty() {
+            line.push(':');
+        }
         line.push_str(&self.value);
         let mut width = 0;
         for c in line.chars().filter(|c| !matches!(c, '\r' | '\n')) {
@@ -135,12 +150,12 @@ impl Component {
 
     /// The first calendar in `text`.
     pub fn parse(text: &str) -> Result<Self> {
-        let lines = unfolded(text);
         let mut open: Vec<Component> = Vec::new();
-        for text in lines.iter().take(MOST_LINES) {
-            let Some(line) = Line::parse(text) else {
+        for text in unfolded(text).take(MOST_LINES) {
+            if text.trim().is_empty() {
                 continue;
-            };
+            }
+            let line = Line::parse(&text)?;
             match line.name.as_str() {
                 "BEGIN" => {
                     let name = line.value.trim().to_ascii_uppercase();
@@ -238,16 +253,19 @@ impl Component {
 }
 
 /// The lines of a file, those that were folded made one again.
-fn unfolded(text: &str) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for line in text.trim_start_matches('\u{feff}').split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        match (line.strip_prefix([' ', '\t']), lines.last_mut()) {
-            (Some(more), Some(line)) => line.push_str(more),
-            _ => lines.push(line.to_string()),
+fn unfolded(text: &str) -> impl Iterator<Item = String> {
+    let lines = text.trim_start_matches('\u{feff}').split('\n');
+    let mut lines = lines
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .peekable();
+    std::iter::from_fn(move || {
+        let mut whole = lines.next()?.to_string();
+        while let Some(more) = lines.peek().and_then(|line| line.strip_prefix([' ', '\t'])) {
+            whole.push_str(more);
+            lines.next();
         }
-    }
-    lines
+        Some(whole)
+    })
 }
 
 fn unescaped(text: &str) -> String {
@@ -336,6 +354,21 @@ mod tests {
         assert_eq!(guest.param("CN").as_deref(), Some("Kovac; Leo"));
         assert_eq!(guest.value, "mailto:leo@example.org");
         assert!(read.write().contains("X-MOZ-GENERATION:3"));
+    }
+
+    #[test]
+    fn what_is_not_understood_is_written_back_as_it_was() {
+        let odd = "X-ODD;FLAG;A=1:yes\r\nNo colon at all\r\nX-Q;A=\"b:c\r\n:no name\r\n";
+        let text = FILE.replace("X-MOZ", &format!("{odd}X-MOZ"));
+        let written = Component::parse(&text).unwrap().write();
+        for line in odd.lines() {
+            assert!(written.contains(&format!("\r\n{line}\r\n")), "{line}");
+        }
+        let endless = format!(
+            "BEGIN:VCALENDAR\r\nX{}:1\r\nEND:VCALENDAR",
+            ";A=1".repeat(9_000)
+        );
+        assert!(Component::parse(&endless).is_err());
     }
 
     #[test]

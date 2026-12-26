@@ -18,6 +18,27 @@ struct Kept {
     loses: bool,
     /// What moving is refused with.
     stays: Option<u16>,
+    /// What is said of versions.
+    tags: Tags,
+    /// A list of files starts with this one, asked for or not.
+    first: Option<String>,
+    /// A new file is kept without its lines that start so.
+    drops: Option<&'static str>,
+    /// A new file cannot be read back.
+    hides: bool,
+    hidden: Option<String>,
+    /// Whose the calendars are, where it is not only ana@example.com.
+    addresses: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Tags {
+    #[default]
+    Strong,
+    /// Only with the file itself.
+    Alone,
+    Weak,
+    Never,
 }
 
 type Shared = Arc<Mutex<Kept>>;
@@ -48,6 +69,10 @@ impl Kept {
                 .get(path)
                 .map(|(version, _)| format!("\"{version}\""))
         };
+        let tag = |version: &u32| match self.tags {
+            Tags::Weak => format!("W/\"{version}\""),
+            _ => format!("\"{version}\""),
+        };
         let is_refused = asked
             .header("if-match")
             .is_some_and(|tag| version(&path).as_deref() != Some(tag))
@@ -56,11 +81,21 @@ impl Kept {
             one(
                 path,
                 &format!(
-                    "<d:getetag>\"{version}\"</d:getetag><c:calendar-data>{}</c:calendar-data>",
+                    "{}<c:calendar-data>{}</c:calendar-data>",
+                    match self.tags {
+                        Tags::Alone | Tags::Never => String::new(),
+                        _ => format!("<d:getetag>{}</d:getetag>", tag(version)),
+                    },
                     xml_lines(text)
                 ),
             )
         };
+        let hidden = self.hidden.as_ref();
+        if hidden.is_some_and(|hidden| {
+            body.contains(hidden) || (asked.method == "GET" && path == *hidden)
+        }) {
+            return Reply::status(502);
+        }
         match asked.method.as_str() {
             "OPTIONS" => {
                 let mut reply = Reply::ok("");
@@ -76,10 +111,18 @@ impl Kept {
             }
             "PROPFIND" if path == "/principals/ana/" => many(one(
                 &path,
-                "<c:calendar-home-set><d:href>/cal/ana/</d:href></c:calendar-home-set>\
-                 <c:calendar-user-address-set><d:href>mailto:ana@example.com</d:href>\
-                 <d:href>/principals/ana/</d:href></c:calendar-user-address-set>\
-                 <c:schedule-outbox-URL><d:href>/cal/ana/outbox/</d:href></c:schedule-outbox-URL>",
+                &format!(
+                    "<c:calendar-home-set><d:href>/cal/ana/</d:href></c:calendar-home-set>\
+                     <c:calendar-user-address-set>{}\
+                     <d:href>/principals/ana/</d:href></c:calendar-user-address-set>\
+                     <c:schedule-outbox-URL><d:href>/cal/ana/outbox/</d:href>\
+                     </c:schedule-outbox-URL>",
+                    self.addresses
+                        .unwrap_or("ana@example.com")
+                        .split(' ')
+                        .map(|email| format!("<d:href>mailto:{email}</d:href>"))
+                        .collect::<String>()
+                ),
             )),
             "PROPFIND" => many(
                 self.calendars
@@ -100,13 +143,25 @@ impl Kept {
                     )])
                     .collect(),
             ),
-            "REPORT" if body.contains("calendar-multiget") => many(
-                self.files
+            "REPORT" if body.contains("calendar-multiget") => {
+                let is_asked = |path: &String| body.contains(&format!("<d:href>{path}</d:href>"));
+                let first = self
+                    .files
                     .iter()
-                    .filter(|(path, _)| body.contains(&format!("<d:href>{path}</d:href>")))
-                    .map(|(path, file)| data(path, file))
-                    .collect(),
-            ),
+                    .filter(|(p, _)| Some(*p) == self.first.as_ref());
+                let asked = self.files.iter().filter(|(path, _)| is_asked(path));
+                many(first.chain(asked).map(|(p, file)| data(p, file)).collect())
+            }
+            "GET" => match self.files.get(&path) {
+                Some((version, text)) => {
+                    let mut reply = Reply::ok(text.clone());
+                    if self.tags != Tags::Never {
+                        reply.headers.push(("ETag".into(), tag(version)));
+                    }
+                    reply
+                }
+                None => Reply::status(404),
+            },
             "REPORT" => many(
                 self.files
                     .iter()
@@ -123,6 +178,16 @@ impl Kept {
             }
             "PUT" => {
                 let next = self.files.get(&path).map_or(1, |(version, _)| version + 1);
+                let body = match self.drops.filter(|_| next == 1) {
+                    Some(name) => {
+                        let lines = body.split_inclusive("\r\n");
+                        lines.filter(|line| !line.starts_with(name)).collect()
+                    }
+                    None => body,
+                };
+                if self.hides && next == 1 {
+                    self.hidden = Some(path.clone());
+                }
                 self.files.insert(path, (next, body));
                 self.done(201)
             }
@@ -908,4 +973,381 @@ fn busy_people_are_known_where_the_server_can_say() {
         ),
     ];
     assert_eq!(seen, [Seen::Busy(busy), Seen::Hidden, Seen::Unread]);
+}
+
+const HOME: &str = "/cal/ana/home/";
+
+/// The one file there is, its long lines made one again.
+fn only_file(kept: &Shared) -> String {
+    let kept = kept.lock().unwrap();
+    assert_eq!(kept.files.len(), 1, "{:?}", kept.files.keys());
+    kept.files.values().next().unwrap().1.replace("\r\n ", "")
+}
+
+/// Ana's own weekly meeting, on January 8, 15, 22 and 29, with `more` in it and `others` after.
+fn weekly_file(more: &str, others: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:theirs\r\n\
+         DTSTAMP:20261201T000000Z\r\nDTSTART:20270108T090000Z\r\nDTEND:20270108T100000Z\r\n\
+         RRULE:FREQ=WEEKLY;COUNT=4\r\nSUMMARY:Budget\r\n{more}END:VEVENT\r\n{others}\
+         END:VCALENDAR\r\n"
+    )
+}
+
+/// The time on January 15, changed alone, with `more`.
+fn changed_alone(more: &str) -> String {
+    format!(
+        "BEGIN:VEVENT\r\nUID:theirs\r\nDTSTAMP:20261201T000000Z\r\n\
+         RECURRENCE-ID:20270115T090000Z\r\nDTSTART:20270115T110000Z\r\n\
+         DTEND:20270115T120000Z\r\nSUMMARY:Budget\r\n{more}END:VEVENT\r\n"
+    )
+}
+
+const TO_LEO: &str = "ORGANIZER:mailto:ana@example.com\r\nATTENDEE:mailto:ana@example.com\r\n\
+    ATTENDEE:mailto:leo@example.org\r\n";
+const TO_BOTH: &str = "ORGANIZER:mailto:ana@example.com\r\nATTENDEE:mailto:ana@example.com\r\n\
+    ATTENDEE:mailto:leo@example.org\r\nATTENDEE:mailto:mia@example.org\r\n";
+
+fn titled(event: &Event, title: &str) -> Draft {
+    Draft {
+        title: title.into(),
+        ..Draft::of(event)
+    }
+}
+
+#[test]
+fn nothing_is_written_over_without_knowing_its_version() {
+    for tags in [Tags::Weak, Tags::Never] {
+        let (_server, kept) = server(false);
+        let provider = provider();
+        let made = provider.create(WORK, &draft("Here", 8)).unwrap();
+        let series = provider.create(WORK, &weekly("Team", 3)).unwrap();
+        kept.lock().unwrap().tags = tags;
+        let before = kept.lock().unwrap().files.clone();
+        let refused = [
+            provider
+                .update(&made, &titled(&made, "Other"), Times::This)
+                .map(drop),
+            provider.delete(&made, Times::This),
+            provider.move_to(&made, HOME).map(drop),
+            provider
+                .update(&series, &titled(&series, "Other"), Times::All)
+                .map(drop),
+            provider
+                .update(
+                    &on(&provider, WORK, 11),
+                    &titled(&series, "Other"),
+                    Times::Following,
+                )
+                .map(drop),
+            provider.delete(&on(&provider, WORK, 11), Times::Following),
+            provider.delete(&series, Times::All),
+        ];
+        for refused in refused {
+            assert!(refused.unwrap_err().is::<NotAllowed>());
+        }
+        assert_eq!(kept.lock().unwrap().files, before);
+    }
+    // Some only say it with the file itself.
+    let (_server, kept) = server(false);
+    kept.lock().unwrap().tags = Tags::Alone;
+    a_day_of_use(&provider());
+}
+
+#[test]
+fn a_file_is_the_one_asked_for_and_no_other() {
+    let (_server, kept) = server(true);
+    let provider = provider();
+    let made = provider.create(WORK, &draft("Mine", 7)).unwrap();
+    keep(&kept, INVITED);
+    kept.lock().unwrap().first = Some(format!("{WORK}theirs.ics"));
+    let made = provider
+        .update(&made, &titled(&made, "Still mine"), Times::This)
+        .unwrap();
+    assert_eq!(made.title, "Still mine");
+    assert!(kept.lock().unwrap().files[&format!("{WORK}theirs.ics")].1 == INVITED);
+    provider.delete(&made, Times::This).unwrap();
+    assert_eq!(only_file(&kept), INVITED);
+    // Another event has its name since.
+    let seen = on(&provider, WORK, 8);
+    keep(&kept, &INVITED.replace("UID:theirs", "UID:other"));
+    let refused = [
+        provider.answer(&seen, Answer::Yes, Times::This),
+        provider.delete(&seen, Times::This),
+    ];
+    for refused in refused {
+        assert!(refused.unwrap_err().is::<super::super::Changed>());
+    }
+    // Broken, it is still there: not to be told as deleted.
+    keep(&kept, "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nEND:VCALENDAR");
+    let error = provider.delete(&seen, Times::This).unwrap_err();
+    assert!(!error.is::<Gone>());
+    assert_eq!(kept.lock().unwrap().files.len(), 1);
+}
+
+#[test]
+fn an_event_leaves_its_calendar_once_all_of_it_is_seen_in_the_other() {
+    use super::super::moving::Halfway;
+    // What was put there cannot be read, or has not all there was.
+    for (hides, drops) in [
+        (true, None),
+        (false, Some("X-KEPT")),
+        (false, Some("SUMMARY")),
+    ] {
+        let (_server, kept) = server(false);
+        let provider = provider();
+        keep(
+            &kept,
+            &weekly_file("X-KEPT;A=\"b;c\":yes\r\n", &changed_alone("")),
+        );
+        let seen = on(&provider, WORK, 8);
+        {
+            let mut kept = kept.lock().unwrap();
+            (kept.stays, kept.hides, kept.drops) = (Some(405), hides, drops);
+        }
+        let error = provider.move_to(&seen, HOME).unwrap_err();
+        let is_both = matches!(error.downcast_ref(), Some(Halfway::Both(_)));
+        assert!(error.is::<Unsure>() || is_both, "{error:?}");
+        assert!(
+            kept.lock()
+                .unwrap()
+                .files
+                .contains_key(&format!("{WORK}theirs.ics"))
+        );
+    }
+    // A move that was only half done says so.
+    let (_server, kept) = server(false);
+    let provider = provider();
+    keep(&kept, &weekly_file("", ""));
+    let seen = on(&provider, WORK, 8);
+    {
+        let mut kept = kept.lock().unwrap();
+        kept.stays = Some(502);
+        let file = kept.files[&format!("{WORK}theirs.ics")].clone();
+        kept.files.insert(format!("{HOME}theirs.ics"), file);
+    }
+    let error = provider.move_to(&seen, HOME).unwrap_err();
+    assert!(
+        matches!(error.downcast_ref(), Some(Halfway::Both(_))),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_series_is_ended_once_the_one_after_it_is_seen() {
+    for (hides, drops) in [
+        (true, None),
+        (false, Some("X-KEPT")),
+        (false, Some("RRULE")),
+    ] {
+        let (_server, kept) = server(false);
+        let provider = provider();
+        keep(&kept, &weekly_file("X-KEPT:yes\r\n", ""));
+        let third = on(&provider, WORK, 22);
+        {
+            let mut kept = kept.lock().unwrap();
+            (kept.hides, kept.drops) = (hides, drops);
+        }
+        let error = provider
+            .update(&third, &titled(&third, "New"), Times::Following)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast::<series::HalfDone>().unwrap(),
+            series::HalfDone::Both
+        );
+        let kept = kept.lock().unwrap();
+        assert!(
+            kept.files[&format!("{WORK}theirs.ics")]
+                .1
+                .contains("COUNT=4")
+        );
+    }
+}
+
+#[test]
+fn a_series_with_times_left_is_not_deleted_with_one_of_them() {
+    let rule = |rule: &str| weekly_file("", "").replace("FREQ=WEEKLY;COUNT=4", rule);
+    let theirs = |provider: &CalDav| {
+        let (from, to) = january();
+        let mut events = provider.events(WORK, from, to).unwrap();
+        events.sort_by_key(|event| event.start.moment());
+        events
+    };
+    // 9:00 and 9:30, whose second is half way through the hour.
+    let (_server, kept) = server(false);
+    let provider = provider();
+    keep(
+        &kept,
+        &rule("FREQ=HOURLY;BYMINUTE=0,30;UNTIL=20270108T093000Z"),
+    );
+    let events = theirs(&provider);
+    assert_eq!(events.len(), 2);
+    provider.delete(&events[0], Times::This).unwrap();
+    let left = theirs(&provider);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].start, events[1].start);
+    provider.delete(&left[0], Times::This).unwrap();
+    assert!(kept.lock().unwrap().files.is_empty());
+    // What is not understood may have more times than are shown.
+    for more in [
+        "FREQ=WEEKLY;COUNT=1;X-NEW=3",
+        "FREQ=WEEKLY;COUNT=1;BYDAY=XX",
+        "FREQ=SOMETIMES;COUNT=1",
+        "FREQ=YEARLY;UNTIL=whenever",
+        "FREQ=WEEKLY;COUNT=1\r\nRDATE:someday",
+        "FREQ=WEEKLY;COUNT=1\r\nEXRULE:FREQ=DAILY;COUNT=1",
+        "FREQ=SECONDLY;INTERVAL=7;BYMONTH=6;BYMONTHDAY=31;COUNT=3",
+    ] {
+        keep(&kept, &rule(more));
+        let shown = theirs(&provider);
+        provider.delete(&shown[0], Times::This).unwrap();
+        assert!(
+            only_file(&kept).contains("EXDATE:20270108T090000Z"),
+            "{more}"
+        );
+    }
+}
+
+#[test]
+fn what_was_seen_once_is_not_deleted_nor_answered_as_a_series() {
+    let (_server, kept) = server(true);
+    let provider = provider();
+    let once = weekly_file("", "").replace("RRULE:FREQ=WEEKLY;COUNT=4\r\n", "");
+    keep(&kept, &once);
+    let seen = on(&provider, WORK, 8);
+    assert_eq!(seen.series, None);
+    keep(&kept, &weekly_file("", ""));
+    for refused in [
+        provider.delete(&seen, Times::This),
+        provider.move_to(&seen, HOME).map(drop),
+    ] {
+        assert!(refused.unwrap_err().is::<super::super::Changed>());
+    }
+    keep(&kept, INVITED);
+    let seen = on(&provider, WORK, 8);
+    keep(
+        &kept,
+        &INVITED.replace("SUMMARY", "RRULE:FREQ=DAILY;COUNT=3\r\nSUMMARY"),
+    );
+    let refused = provider
+        .answer(&seen, Answer::Yes, Times::This)
+        .unwrap_err();
+    assert!(refused.is::<super::super::Changed>());
+    // Theirs when it was seen, the user's own by now: deleted, it would be cancelled.
+    keep(
+        &kept,
+        &weekly_file(TO_LEO, "").replace("RRULE:FREQ=WEEKLY;COUNT=4\r\n", ""),
+    );
+    let refused = provider.delete(&seen, Times::This).unwrap_err();
+    assert!(refused.is::<super::super::Changed>());
+    assert_eq!(kept.lock().unwrap().files.len(), 1);
+}
+
+#[test]
+fn nobody_hears_of_a_series_who_was_not_seen_on_it() {
+    let (_server, kept) = server(true);
+    let provider = provider();
+    // Mia is invited to January 15 alone.
+    let file = weekly_file(TO_LEO, &changed_alone(TO_BOTH));
+    let is_refused = |refused: Result<()>| {
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.downcast::<Refused>().unwrap(), Refused::Guests);
+        assert_eq!(only_file(&kept), file);
+    };
+    keep(&kept, &file);
+    let seen = on(&provider, WORK, 8);
+    let agreed = |draft: Draft| Draft { agreed: 9, ..draft };
+    is_refused(
+        provider
+            .update(&seen, &titled(&seen, "New"), Times::All)
+            .map(drop),
+    );
+    let later = agreed(Draft {
+        start: at(8, 15),
+        end: at(8, 16),
+        ..Draft::of(&seen)
+    });
+    is_refused(provider.update(&seen, &later, Times::All).map(drop));
+    let daily = agreed(Draft {
+        repeat: Some(Repeat::new(1, On::Days)),
+        was: Some(provider.repeats(&seen).unwrap()),
+        ..Draft::of(&seen)
+    });
+    is_refused(provider.update(&seen, &daily, Times::All).map(drop));
+    // From the 22nd on she is not concerned, nor by a reminder.
+    let remind = Draft {
+        reminder: Some(5),
+        ..Draft::of(&seen)
+    };
+    provider.update(&seen, &remind, Times::All).unwrap();
+    let third = on(&provider, WORK, 22);
+    provider
+        .update(&third, &titled(&third, "New"), Times::Following)
+        .unwrap();
+    // One that seems to have nobody, but does.
+    let file = weekly_file("", &changed_alone(TO_LEO));
+    kept.lock().unwrap().files.clear();
+    keep(&kept, &file);
+    let seen = on(&provider, WORK, 8);
+    let refused = provider.delete(&seen, Times::All).unwrap_err();
+    assert_eq!(refused.downcast::<Refused>().unwrap(), Refused::Guests);
+    assert_eq!(only_file(&kept), file);
+}
+
+#[test]
+fn an_answer_goes_in_the_name_that_was_invited() {
+    let (_server, kept) = server(true);
+    let provider = provider();
+    // Signed in with an address the server does not know: it is not the user's there.
+    kept.lock().unwrap().addresses = Some("ana@work.example zoe@work.example");
+    keep(&kept, INVITED);
+    assert_eq!(on(&provider, WORK, 8).answer, None);
+    let theirs = INVITED.replace("Ana@example.com", "zoe@work.example");
+    keep(&kept, &theirs);
+    let seen = on(&provider, WORK, 8);
+    provider.answer(&seen, Answer::Yes, Times::This).unwrap();
+    assert!(only_file(&kept).contains("PARTSTAT=ACCEPTED:MAILTO:zoe@work.example"));
+    // And a meeting of theirs is made in a name it has.
+    let meeting = Draft {
+        guests: vec![leo()],
+        ..draft("Pricing", 7)
+    };
+    kept.lock().unwrap().files.clear();
+    provider.create(WORK, &meeting).unwrap();
+    assert!(only_file(&kept).contains("ORGANIZER:mailto:ana@work.example"));
+    // Invited twice, whose answer it is is not known.
+    let twice = theirs.replace(
+        "ATTENDEE;CUTYPE",
+        "ATTENDEE:mailto:ana@work.example\r\nATTENDEE;CUTYPE",
+    );
+    kept.lock().unwrap().files.clear();
+    keep(&kept, &twice);
+    let seen = on(&provider, WORK, 8);
+    let refused = provider.answer(&seen, Answer::No, Times::This).unwrap_err();
+    assert!(refused.is::<NotAllowed>());
+    assert_eq!(only_file(&kept), twice);
+}
+
+#[test]
+fn guests_the_server_could_not_write_to_are_known() {
+    let (_server, kept) = server(true);
+    let to = |status: &str| {
+        TO_LEO.replace(
+            "ATTENDEE:mailto:leo",
+            &format!("ATTENDEE;SCHEDULE-STATUS={status}:mailto:leo"),
+        )
+    };
+    for (status, unreached) in [
+        ("1.1", false),
+        ("2.0", false),
+        ("\"3.7\"", true),
+        ("5.1", true),
+    ] {
+        keep(&kept, &weekly_file(&to(status), ""));
+        assert_eq!(
+            on(&provider(), WORK, 8).guests[0].unreached,
+            unreached,
+            "{status}"
+        );
+    }
 }

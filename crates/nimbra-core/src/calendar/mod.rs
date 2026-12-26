@@ -98,6 +98,9 @@ pub struct Guest {
     pub name: String,
     pub answer: Answer,
     pub optional: bool,
+    /// Their provider says it could not write to them: they know nothing of it.
+    #[serde(default)]
+    pub unreached: bool,
 }
 
 impl Guest {

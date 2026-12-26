@@ -1704,6 +1704,7 @@ fn status(answer: Answer) -> &'static str {
 
 fn person(value: &Value) -> Guest {
     Guest {
+        unreached: false,
         email: line(&value["email"]),
         name: line(&value["dName"]),
         answer: answer(&value["status"]),

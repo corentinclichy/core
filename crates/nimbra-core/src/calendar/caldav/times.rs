@@ -2,7 +2,7 @@
 //! A CalDAV server gives a series as its rule. The times are counted here as RFC 5545 has
 //! them, for any rule and not only those that can be chosen in Nimbra.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{
     DateTime, Datelike as _, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime,
@@ -19,6 +19,10 @@ use super::ical::{Component, Line};
 const MOST_TURNS: i64 = 200_000;
 /// The most times of one series in what is asked for at once.
 const MOST_TIMES: usize = 5_000;
+/// The most days and hours tried for them, and the most hours a rule has in one day: one for
+/// each minute.
+const MOST_TRIED: usize = 5_000_000;
+const MOST_HOURS: usize = 1_440;
 
 /// The time zones a file names.
 #[derive(Debug, Default)]
@@ -252,10 +256,45 @@ pub(super) fn is_same(one: When, other: When, zone: Tz) -> bool {
     }
 }
 
+/// Some times of a series, to tell whether one is among them (`is_same`).
+pub(super) struct Among {
+    whens: HashSet<When>,
+    days: HashSet<NaiveDate>,
+    zone: Tz,
+}
+
+impl Among {
+    pub fn new(whens: impl IntoIterator<Item = When>, zone: Tz) -> Self {
+        let whens: HashSet<When> = whens.into_iter().collect();
+        let day = |when: &When| match when {
+            When::At(at) => Some(at.with_timezone(&zone).date_naive()),
+            When::Day(_) => None,
+        };
+        Among {
+            days: whens.iter().filter_map(day).collect(),
+            whens,
+            zone,
+        }
+    }
+
+    pub fn has(&self, when: When) -> bool {
+        self.whens.contains(&when)
+            || match when {
+                When::At(at) => {
+                    let day = at.with_timezone(&self.zone).date_naive();
+                    self.whens.contains(&When::Day(day))
+                }
+                When::Day(day) => self.days.contains(&day),
+            }
+    }
+}
+
 /// Every time a series has, before any was changed by itself.
 pub(super) struct Times {
     first: When,
     pub zone: Tz,
+    /// All that says when it is was understood.
+    is_sure: bool,
     rules: Vec<Rule>,
     added: Vec<When>,
     left_out: Vec<When>,
@@ -270,6 +309,13 @@ impl Times {
             let lines = event.lines.iter().filter(|line| line.name == name);
             lines.flat_map(|line| zones.whens(line)).collect::<Vec<_>>()
         };
+        let added = whens("RDATE");
+        let is_read = |line: &Line| Rule::parse(&line.value).is_ok_and(|rule| is_known(&rule));
+        let said = event.all("RDATE").flat_map(|line| line.value.split(','));
+        let is_sure = event.get("EXRULE").is_none()
+            && event.all("RRULE").all(is_read)
+            && said.count() == added.len()
+            && (start.param("TZID").is_none() || zones.at(start).is_some());
         // A rule that cannot be read leaves the times that are sure.
         let rules = event
             .all("RRULE")
@@ -280,8 +326,9 @@ impl Times {
                 true => Tz::UTC,
                 false => zones.at(start).unwrap_or_else(here),
             },
+            is_sure,
             rules: rules.collect(),
-            added: whens("RDATE"),
+            added,
             left_out: whens("EXDATE"),
         })
     }
@@ -296,6 +343,24 @@ impl Times {
 
     /// Those that start from `from` until before `to`, in order, without those left out.
     pub fn between(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<When> {
+        self.around(from, to).0
+    }
+
+    /// Every one there is, without those left out. `None` when that is not certain: it goes
+    /// on without end, or for too long, or something of it is not understood.
+    pub fn every(&self) -> Option<Vec<When>> {
+        const FAR: i64 = 366 * 200;
+        let far = Duration::days(FAR);
+        let added = self.added.iter().map(|when| when.moment().to_utc());
+        let first = self.first.moment().to_utc();
+        let from = added.clone().chain([first]).min()?;
+        let to = added.chain([first]).max()?.checked_add_signed(far)?;
+        let (all, is_over) = self.around(from, to);
+        (self.is_sure && is_over && all.len() < MOST_TIMES).then_some(all)
+    }
+
+    /// The same, and whether every rule is known to its end.
+    fn around(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> (Vec<When>, bool) {
         let day = Duration::days(1);
         let (first, last) = (
             from.checked_sub_signed(day).unwrap_or(from).naive_utc(),
@@ -303,20 +368,44 @@ impl Times {
         );
         let mut times: BTreeSet<When> = BTreeSet::from([self.first]);
         times.extend(&self.added);
+        let mut are_over = true;
         for rule in &self.rules {
-            let starts = starts(rule, self.clock(self.first), self.zone, first, last);
+            let (starts, is_over) = starts(rule, self.clock(self.first), self.zone, first, last);
+            are_over &= is_over;
             times.extend(starts.into_iter().map(|clock| match self.first {
                 When::Day(_) => When::Day(clock.date()),
                 When::At(_) => When::At(at_clock(clock, self.zone)),
             }));
         }
+        let left_out = Among::new(self.left_out.iter().copied(), self.zone);
         times.retain(|time| {
             let at = time.moment().to_utc();
-            let is_out = |out: &When| is_same(*time, *out, self.zone);
-            (from..to).contains(&at) && !self.left_out.iter().any(is_out)
+            (from..to).contains(&at) && !left_out.has(*time)
         });
-        times.into_iter().take(MOST_TIMES).collect()
+        (times.into_iter().take(MOST_TIMES).collect(), are_over)
     }
+}
+
+/// Whether nothing in `rule` is new here.
+fn is_known(rule: &Rule) -> bool {
+    const KNOWN: [&str; 14] = [
+        "FREQ",
+        "INTERVAL",
+        "COUNT",
+        "UNTIL",
+        "WKST",
+        "BYMONTH",
+        "BYWEEKNO",
+        "BYYEARDAY",
+        "BYMONTHDAY",
+        "BYDAY",
+        "BYSETPOS",
+        "BYHOUR",
+        "BYMINUTE",
+        "BYSECOND",
+    ];
+    let is_number = |text: &str| text.parse::<i64>().is_ok_and(|number| number > 0);
+    rule.names().all(|name| KNOWN.contains(&name)) && rule.get("INTERVAL").is_none_or(is_number)
 }
 
 /// The parts of a rule that say which days and hours it is on.
@@ -396,9 +485,45 @@ impl Parts {
             && is_in(&self.dates, day.day() as i32, in_month)
     }
 
-    fn is_at(&self, clock: NaiveDateTime) -> bool {
+    /// Whether a turn of so many seconds that starts at `clock` is one of its hours, minutes...
+    fn is_at(&self, clock: NaiveDateTime, seconds: i64) -> bool {
         let is_in = |all: &[i32], at: u32| all.is_empty() || all.contains(&(at as i32));
-        is_in(&self.hours, clock.hour()) && is_in(&self.minutes, clock.minute())
+        is_in(&self.hours, clock.hour())
+            && (seconds >= 3_600 || is_in(&self.minutes, clock.minute()))
+            && (seconds >= 60 || is_in(&self.seconds, clock.second()))
+    }
+
+    /// The hours it has in each day, or how far into each turn that is shorter. `None` when
+    /// they are too many.
+    fn clocks(&self, first: NaiveTime, unit: Unit) -> Option<Vec<NaiveTime>> {
+        let turn = match unit {
+            Unit::Less(seconds) => seconds,
+            _ => 86_400,
+        };
+        let or = |all: &[i32], usual: u32, most: u32, longer: i64| -> BTreeSet<u32> {
+            if turn <= longer {
+                return [0].into();
+            }
+            let known = all.iter().filter_map(|part| u32::try_from(*part).ok());
+            match all.is_empty() {
+                true => [usual].into(),
+                false => known.filter(|part| *part < most).collect(),
+            }
+        };
+        let hours = or(&self.hours, first.hour(), 24, 3_600);
+        let minutes = or(&self.minutes, first.minute(), 60, 60);
+        let seconds = or(&self.seconds, first.second(), 60, 1);
+        if hours.len() * minutes.len() * seconds.len() > MOST_HOURS {
+            return None;
+        }
+        let mut clocks = Vec::new();
+        for hour in &hours {
+            for minute in &minutes {
+                let of = |second| NaiveTime::from_hms_opt(*hour, *minute, second);
+                clocks.extend(seconds.iter().filter_map(|second| of(*second)));
+            }
+        }
+        Some(clocks)
     }
 }
 
@@ -413,14 +538,15 @@ enum Unit {
 }
 
 /// The starts `rule` gives a series first at `first`, on its own clock, between `from` and
-/// `to`. More can be given before `from`.
+/// `to`, and whether it gives none after those. More can be given before `from`.
 fn starts(
     rule: &Rule,
     first: NaiveDateTime,
     zone: Tz,
     from: NaiveDateTime,
     to: NaiveDateTime,
-) -> Vec<NaiveDateTime> {
+) -> (Vec<NaiveDateTime>, bool) {
+    let nothing = || (Vec::new(), false);
     let unit = match rule.get("FREQ") {
         Some("YEARLY") => Unit::Year,
         Some("MONTHLY") => Unit::Month,
@@ -429,7 +555,7 @@ fn starts(
         Some("HOURLY") => Unit::Less(3_600),
         Some("MINUTELY") => Unit::Less(60),
         Some("SECONDLY") => Unit::Less(1),
-        _ => return Vec::new(),
+        _ => return nothing(),
     };
     let number = |name: &str| rule.get(name).map(|text| text.parse::<i64>().ok());
     let (Some(mut parts), every, count) = (
@@ -437,23 +563,22 @@ fn starts(
         number("INTERVAL").flatten().unwrap_or(1).max(1),
         number("COUNT"),
     ) else {
-        return Vec::new();
+        return nothing();
     };
     if count == Some(None) {
-        return Vec::new();
+        return nothing();
     }
     let count = count.flatten();
     let until = match rule.get("UNTIL").map(|until| until_of(until, zone)) {
         Some(Some(until)) => until,
         // Until when is not known: only what is sure is.
-        Some(None) => return Vec::new(),
+        Some(None) => return nothing(),
         None => NaiveDateTime::MAX,
     };
-    let to = to.min(
-        until
-            .checked_add_signed(Duration::seconds(1))
-            .unwrap_or(until),
-    );
+    let until = until
+        .checked_add_signed(Duration::seconds(1))
+        .unwrap_or(until);
+    let to = to.min(until);
     // What it does not say is as its first time.
     let has_days = !parts.days.is_empty();
     let has_dates = !parts.dates.is_empty() || !parts.year_days.is_empty();
@@ -489,43 +614,38 @@ fn starts(
         };
         number = (gone / longest / every - 1).max(0);
     }
-    let hours: Vec<NaiveTime> = {
-        let or = |all: &[i32], usual: u32| match all.is_empty() {
-            true => vec![usual as i32],
-            false => all.to_vec(),
-        };
-        let mut hours = BTreeSet::new();
-        for hour in or(&parts.hours, first.hour()) {
-            for minute in or(&parts.minutes, first.minute()) {
-                for second in or(&parts.seconds, first.second()) {
-                    let time = [hour, minute, second].map(|part| u32::try_from(part).unwrap_or(99));
-                    hours.extend(NaiveTime::from_hms_opt(time[0], time[1], time[2]));
-                }
-            }
-        }
-        hours.into_iter().collect()
+    let Some(clocks) = parts.clocks(first.time(), unit) else {
+        return nothing();
     };
-    let (mut found, mut told) = (Vec::new(), 0);
+    let (mut found, mut told, mut tried) = (Vec::new(), 0, 0);
     for number in number..number.saturating_add(MOST_TURNS) {
         let Some((start, days)) = turn(number) else {
             break;
         };
-        if start >= to || count.is_some_and(|count| told >= count) || found.len() > MOST_TIMES {
+        if count.is_some_and(|count| told >= count) || start >= until {
+            return (found, true);
+        }
+        if start >= to || found.len() > MOST_TIMES || tried > MOST_TRIED {
             break;
         }
+        tried += days;
         let mut turn: Vec<NaiveDateTime> = match unit {
-            Unit::Less(_) => {
-                let is_on = parts.is_on(start.date(), unit) && parts.is_at(start);
-                is_on.then_some(start).into_iter().collect()
+            Unit::Less(seconds) => {
+                let is_on = parts.is_on(start.date(), unit) && parts.is_at(start, seconds);
+                let clocks = clocks.iter().filter(|_| is_on);
+                let into = clocks.map(|into| *into - NaiveTime::MIN);
+                into.filter_map(|into| start.checked_add_signed(into))
+                    .collect()
             }
             _ => start
                 .date()
                 .iter_days()
                 .take(days)
                 .filter(|day| parts.is_on(*day, unit))
-                .flat_map(|day| hours.iter().map(move |hour| day.and_time(*hour)))
+                .flat_map(|day| clocks.iter().map(move |hour| day.and_time(*hour)))
                 .collect(),
         };
+        tried += turn.len();
         if !parts.places.is_empty() {
             let last = turn.len() as i32;
             let mut at = 0;
@@ -544,7 +664,7 @@ fn starts(
             }
         }
     }
-    found
+    (found, false)
 }
 
 /// Where the turn that comes `number` days, weeks... after the first starts, and how many
@@ -576,7 +696,9 @@ fn turn_of(
             (start, if start.leap_year() { 366 } else { 365 })
         }
         Unit::Less(seconds) => {
-            let gone = Duration::try_seconds(number.checked_mul(seconds)?)?;
+            // From the start of its hour, or of its minute.
+            let into = i64::from(first.time().num_seconds_from_midnight()) % seconds;
+            let gone = Duration::try_seconds(number.checked_mul(seconds)? - into)?;
             return Some((first.checked_add_signed(gone)?, 1));
         }
     };

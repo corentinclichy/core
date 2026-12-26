@@ -161,14 +161,48 @@ fn a_password_is_kept_and_forgotten_with_its_account() {
         password: "secret".into(),
         principal: Url::parse("https://example.com/principals/ana/").unwrap(),
     };
-    let account = connected("ana@example.com").save(&[]).unwrap();
+    let account = connected("ana@example.com").save(&[]).unwrap().account;
     assert_eq!(account.service, Service::CalDav);
     assert!(saved(&account).is_ok());
-    // The same person there, by another name of theirs.
-    let again = connected("ana")
-        .save(std::slice::from_ref(&account))
-        .unwrap();
-    assert_eq!(again.id, account.id);
+    // The same person there again.
+    let known = std::slice::from_ref(&account);
+    let again = connected("Ana@example.com").save(known).unwrap();
+    assert_eq!(again.account.id, account.id);
+    // Some servers have one page for everyone: another name is another account.
+    let other = connected("leo@example.com").save(known).unwrap().account;
+    assert_ne!(other.id, account.id);
+    crate::calendar::signin::forget(&other.id).unwrap();
+    assert!(saved(&account).is_ok());
     crate::calendar::signin::forget(&account.id).unwrap();
     assert!(saved(&account).err().unwrap().is::<SignedOut>());
+}
+
+#[test]
+fn a_sign_in_that_is_not_wanted_leaves_the_keychain_as_it_was() {
+    let connected = |password: &str| Connected {
+        user: "zoe@example.com".into(),
+        password: password.into(),
+        principal: Url::parse("https://example.com/principals/zoe/").unwrap(),
+    };
+    let kept = |account: &Account| {
+        let user = keychain_user(&account.id).unwrap();
+        crate::secret_store::load(KEYCHAIN_SERVICE, &user).ok()
+    };
+    let new = connected("first").save(&[]).unwrap();
+    let account = new.account.clone();
+    new.undo().unwrap();
+    assert_eq!(kept(&account), None);
+    // Signed in to again, the account keeps the password it had.
+    let first = connected("first").save(&[]).unwrap().account;
+    let known = std::slice::from_ref(&first);
+    let second = connected("second").save(known).unwrap();
+    assert_eq!(kept(&first).as_deref(), Some("second"));
+    second.undo().unwrap();
+    assert_eq!(kept(&first).as_deref(), Some("first"));
+    // One saved since is not touched.
+    let second = connected("second").save(known).unwrap();
+    connected("third").save(known).unwrap();
+    second.undo().unwrap();
+    assert_eq!(kept(&first).as_deref(), Some("third"));
+    crate::calendar::signin::forget(&first.id).unwrap();
 }
