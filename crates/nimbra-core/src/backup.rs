@@ -736,6 +736,13 @@ pub fn only_accounts(settings: &Settings, ids: &[&str]) -> Settings {
     only.accounts.retain(|a| ids.contains(&a.id.as_str()));
     only.signatures
         .retain(|s| !left_out.contains(&s.account.as_str()));
+    // Nor which of their signatures an account that stays used.
+    // Empty is a choice of none.
+    let stays = |id: &str| id.is_empty() || only.signatures.iter().any(|s| s.id == id);
+    only.default_signature.retain(|_, id| stays(id));
+    for chosen in only.alias_signature.values_mut() {
+        chosen.retain(|_, id| stays(id));
+    }
     let used: Vec<String> = only
         .accounts
         .iter()
@@ -745,9 +752,15 @@ pub fn only_accounts(settings: &Settings, ids: &[&str]) -> Settings {
     if !left_out.is_empty() {
         // The names of labels folded or put in order in the sidebar: All inboxes keeps every
         // account's by name alone, so which are whose is not known.
-        let own: Vec<String> = ids.iter().map(|id| format!("fold:labels:{id}:")).collect();
-        only.collapsed
-            .retain(|key| !key.starts_with("fold:") || own.iter().any(|own| key.starts_with(own)));
+        // Any other key with something after a colon may be about an account left out.
+        only.collapsed.retain(|key| {
+            !key.contains(':')
+                || key == "inbox:labels:every"
+                || ids.iter().any(|id| {
+                    *key == format!("inbox:labels:{id}")
+                        || key.starts_with(&format!("fold:labels:{id}:"))
+                })
+        });
         only.sidebar_order.remove("labels:every");
     }
     only
@@ -1371,13 +1384,21 @@ mod tests {
         from.collapsed = ["mailbox", "fold:labels::Ana1", "fold:labels:every:Ana2"]
             .map(str::to_string)
             .to_vec();
-        from.collapsed.push("fold:labels:b1:Work".into());
+        for key in ["fold:labels:b1:Work", "inbox:labels:b1", "inbox:labels:"] {
+            from.collapsed.push(key.into());
+        }
+        from.set_alias_signature("b1", "bo@work.example", Some(None));
+        let anas = from.default_signature["b1"].clone();
         from.sidebar_order
             .insert("labels:every".into(), vec!["Ana3".into()]);
         let only = only_accounts(&from, &["b1"]);
-        assert_eq!(only.collapsed, ["mailbox", "fold:labels:b1:Work"]);
+        assert_eq!(
+            only.collapsed,
+            ["mailbox", "fold:labels:b1:Work", "inbox:labels:b1"]
+        );
+        assert!(only.alias_signature["b1"].contains_key("bo@work.example"));
         let text = String::from_utf8(export(&only, BTreeMap::new()).unwrap()).unwrap();
-        for gone in ["ana@", "Ana", "Office", "Empty"] {
+        for gone in ["ana@", "Ana", "Office", "Empty", &anas] {
             assert!(!text.contains(gone), "{gone} in {text}");
         }
         assert!(text.contains("bo@example.com"));

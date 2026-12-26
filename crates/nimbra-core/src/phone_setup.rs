@@ -12,7 +12,10 @@
 //! 2. The phone (`receive`) answers with its salt and, sealed, its name.
 //! 3. The computer seals the settings. While they are being made again, because an account was
 //!    just ticked or unticked, it waits for the new ones (`Offer::withdraw`, `Offer::put`).
-//! 4. The phone checks that they are settings and says so. Only then is the offer spent.
+//! 4. The phone checks that they are settings and says so.
+//!
+//! The offer is spent from the first byte of the settings, whether or not the phone's word
+//! comes back: it may have them all the same.
 //!
 //! The code is no link (`SCHEME` is registered to no app), and the apps must only take one
 //! from their own camera: a link in an email could otherwise bring someone else's settings.
@@ -21,7 +24,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, anyhow, bail};
 use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
@@ -52,6 +55,8 @@ const EXCHANGE: Duration = Duration::from_secs(30);
 /// Connections answered at once: one phone, and room for strays.
 const MAX_CONNECTIONS: usize = 8;
 const ACCEPT_EVERY: Duration = Duration::from_millis(50);
+/// How often a connection with nothing to read, or no room to write, is looked at again.
+const TICK: Duration = Duration::from_millis(10);
 /// How long the phone looks for the computer. The first time, iOS asks the user whether the
 /// app may use the local network, and every connection fails until they answer.
 const LOOK_FOR: Duration = Duration::from_secs(30);
@@ -149,69 +154,127 @@ fn nonce() -> Nonce {
     Nonce::assume_unique_for_key([0; 12])
 }
 
-fn send(stream: &mut TcpStream, key: &LessSafeKey, message: &[u8], until: Instant) -> Result<()> {
-    let mut sealed = message.to_vec();
-    key.seal_in_place_append_tag(nonce(), Aad::empty(), &mut sealed)
-        .map_err(|_| anyhow!("could not seal"))?;
-    write_all(stream, &u32::try_from(sealed.len())?.to_be_bytes(), until)?;
-    write_all(stream, &sealed, until)
+// ---------------------------------------------------------------- The line
+
+/// A moment that comes even if the computer sleeps meanwhile: `Instant` stands still in a
+/// Mac's sleep, and the clock on the wall can be set back, so the first of the two counts.
+#[derive(Clone, Copy)]
+struct Deadline {
+    awake: Instant,
+    wall: SystemTime,
 }
 
-fn take(stream: &mut TcpStream, key: &LessSafeKey, most: usize, until: Instant) -> Result<Vec<u8>> {
-    let mut length = [0; 4];
-    read_all(stream, &mut length, until)?;
-    let length = u32::from_be_bytes(length) as usize;
-    if !(TAG..=most + TAG).contains(&length) {
-        bail!("a message of {length} bytes");
-    }
-    // Grown as it comes, not at once for a length anyone could claim.
-    let mut sealed = Vec::new();
-    while sealed.len() < length {
-        let start = sealed.len();
-        sealed.resize(length.min(start + 64 * 1024), 0);
-        read_all(stream, &mut sealed[start..], until)?;
-    }
-    let opened = key
-        .open_in_place(nonce(), Aad::empty(), &mut sealed)
-        .map_err(|_| anyhow!("not sealed with this code's key"))?
-        .len();
-    sealed.truncate(opened);
-    Ok(sealed)
-}
-
-fn left(until: Instant) -> Result<Duration> {
-    let left = until.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        bail!("took too long");
-    }
-    Ok(left)
-}
-
-/// `read_exact` that ends by `until`, however slowly the bytes come.
-fn read_all(stream: &mut TcpStream, mut into: &mut [u8], until: Instant) -> Result<()> {
-    while !into.is_empty() {
-        stream.set_read_timeout(Some(left(until)?))?;
-        match stream.read(into) {
-            Ok(0) => bail!("closed"),
-            Ok(n) => into = &mut into[n..],
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.into()),
+impl Deadline {
+    fn after(time: Duration) -> Deadline {
+        Deadline {
+            awake: Instant::now() + time,
+            wall: SystemTime::now() + time,
         }
     }
-    Ok(())
+
+    fn left(&self) -> Duration {
+        let wall = self.wall.duration_since(SystemTime::now());
+        self.awake
+            .saturating_duration_since(Instant::now())
+            .min(wall.unwrap_or_default())
+    }
+
+    fn passed(&self) -> bool {
+        self.left().is_zero()
+    }
 }
 
-fn write_all(stream: &mut TcpStream, mut bytes: &[u8], until: Instant) -> Result<()> {
-    while !bytes.is_empty() {
-        stream.set_write_timeout(Some(left(until)?))?;
-        match stream.write(bytes) {
-            Ok(0) => bail!("closed"),
-            Ok(n) => bytes = &bytes[n..],
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.into()),
+/// A connection that ends by `until`, however slowly the bytes come, and as soon as `stop`
+/// is set.
+struct Line<'a> {
+    stream: TcpStream,
+    until: Deadline,
+    stop: &'a AtomicBool,
+}
+
+impl<'a> Line<'a> {
+    fn new(stream: TcpStream, until: Deadline, stop: &'a AtomicBool) -> Result<Line<'a>> {
+        // Not a read or write timeout: Windows says nothing of what went when one runs out.
+        stream.set_nonblocking(true)?;
+        Ok(Line {
+            stream,
+            until,
+            stop,
+        })
+    }
+
+    fn goes_on(&self) -> Result<()> {
+        if self.stop.load(Ordering::SeqCst) {
+            bail!("stopped");
+        }
+        if self.until.passed() {
+            bail!("took too long");
+        }
+        Ok(())
+    }
+
+    /// What `step` read or wrote, once it could.
+    fn moved(
+        &mut self,
+        mut step: impl FnMut(&mut TcpStream) -> std::io::Result<usize>,
+    ) -> Result<usize> {
+        loop {
+            self.goes_on()?;
+            match step(&mut self.stream) {
+                Ok(0) => bail!("closed"),
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(TICK),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
-    Ok(())
+
+    fn read(&mut self, mut into: &mut [u8]) -> Result<()> {
+        while !into.is_empty() {
+            let n = self.moved(|stream| stream.read(into))?;
+            into = &mut into[n..];
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while !bytes.is_empty() {
+            let n = self.moved(|stream| stream.write(bytes))?;
+            bytes = &bytes[n..];
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, key: &LessSafeKey, message: &[u8]) -> Result<()> {
+        let mut sealed = message.to_vec();
+        key.seal_in_place_append_tag(nonce(), Aad::empty(), &mut sealed)
+            .map_err(|_| anyhow!("could not seal"))?;
+        self.write(&u32::try_from(sealed.len())?.to_be_bytes())?;
+        self.write(&sealed)
+    }
+
+    fn take(&mut self, key: &LessSafeKey, most: usize) -> Result<Vec<u8>> {
+        let mut length = [0; 4];
+        self.read(&mut length)?;
+        let length = u32::from_be_bytes(length) as usize;
+        if !(TAG..=most + TAG).contains(&length) {
+            bail!("a message of {length} bytes");
+        }
+        // Grown as it comes, not at once for a length anyone could claim.
+        let mut sealed = Vec::new();
+        while sealed.len() < length {
+            let start = sealed.len();
+            sealed.resize(length.min(start + 64 * 1024), 0);
+            self.read(&mut sealed[start..])?;
+        }
+        let opened = key
+            .open_in_place(nonce(), Aad::empty(), &mut sealed)
+            .map_err(|_| anyhow!("not sealed with this code's key"))?
+            .len();
+        sealed.truncate(opened);
+        Ok(sealed)
+    }
 }
 
 // ---------------------------------------------------------------- The computer
@@ -223,6 +286,9 @@ pub enum OfferState {
     Waiting,
     /// The phone of this name has the settings. The code no longer works.
     Sent { device: String },
+    /// They went to the phone of this name, which never said it has them: the connection was
+    /// lost, or it left. It may have them, so the code no longer works: make another.
+    Unconfirmed { device: String },
     /// Two minutes went by, or it was closed: make another.
     Expired,
 }
@@ -231,7 +297,7 @@ struct Inside {
     state: OfferState,
     /// Which settings these are: 0 for `Offer::open`'s, then one more for each `put`.
     number: u64,
-    /// The number of those a phone has.
+    /// The number of those a phone has, or may have.
     taken: Option<u64>,
     /// `None` while they are being made again.
     settings: Option<Vec<u8>>,
@@ -241,9 +307,11 @@ struct Inside {
 
 struct Shared {
     key: [u8; KEY],
-    until: Instant,
+    until: Deadline,
     inside: Mutex<Inside>,
     changed: Condvar,
+    /// The offer is over: every connection stops, one being given the settings too.
+    over: AtomicBool,
     connections: AtomicUsize,
 }
 
@@ -254,6 +322,7 @@ impl Shared {
             inside.state = state;
             inside.settings = None;
         }
+        self.over.store(true, Ordering::SeqCst);
         self.changed.notify_all();
     }
 
@@ -291,7 +360,7 @@ impl Offer {
         let port = listener.local_addr()?.port();
         let shared = Arc::new(Shared {
             key,
-            until: Instant::now() + lifetime,
+            until: Deadline::after(lifetime),
             inside: Mutex::new(Inside {
                 state: OfferState::Waiting,
                 number: 0,
@@ -300,6 +369,7 @@ impl Offer {
                 claimed: false,
             }),
             changed: Condvar::new(),
+            over: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
         });
         let listening = shared.clone();
@@ -335,7 +405,7 @@ impl Offer {
         inside.number
     }
 
-    /// Once `Sent`, which settings the phone has: the number `put` gave them, 0 for `open`'s.
+    /// Once `Sent` or `Unconfirmed`, which settings went: the number `put` gave them, 0 for `open`'s.
     /// Not always the last: a choice made while a phone was receiving came too late.
     pub fn taken(&self) -> Option<u64> {
         locked(&self.shared.inside).taken
@@ -347,10 +417,11 @@ impl Offer {
 
     /// How long the code still works.
     pub fn time_left(&self) -> Duration {
-        self.shared.until.saturating_duration_since(Instant::now())
+        self.shared.until.left()
     }
 
-    /// Stops offering. Dropping it does the same.
+    /// Stops offering, and giving the settings to a phone if one is receiving them. Dropping
+    /// it does the same.
     pub fn close(&self) {
         self.shared.finish(OfferState::Expired);
     }
@@ -365,7 +436,7 @@ impl Drop for Offer {
 fn listen(listener: &TcpListener, shared: &Arc<Shared>) {
     while shared.waiting() {
         // A phone that came in time is let finish.
-        if Instant::now() >= shared.until && !locked(&shared.inside).claimed {
+        if shared.until.passed() && !locked(&shared.inside).claimed {
             shared.finish(OfferState::Expired);
             break;
         }
@@ -393,63 +464,52 @@ fn listen(listener: &TcpListener, shared: &Arc<Shared>) {
 }
 
 /// One connection, from the greeting to the phone's word that it has the settings.
-fn answer(mut stream: TcpStream, shared: &Shared) -> Result<()> {
-    let until = Instant::now() + EXCHANGE;
-    // On macOS and Windows a connection takes after its listener, which does not block.
-    stream.set_nonblocking(false)?;
+fn answer(stream: TcpStream, shared: &Shared) -> Result<()> {
+    let mut line = Line::new(stream, Deadline::after(EXCHANGE), &shared.over)?;
     let ours: [u8; KEY] = random()?;
-    write_all(&mut stream, MAGIC, until)?;
-    write_all(&mut stream, &ours, until)?;
+    line.write(MAGIC)?;
+    line.write(&ours)?;
     let mut theirs = [0; KEY];
-    read_all(&mut stream, &mut theirs, until)?;
+    line.read(&mut theirs)?;
     let salts = [ours, theirs].concat();
-    let hello = take(
-        &mut stream,
-        &sealer(&shared.key, &salts, HELLO),
-        MAX_HELLO,
-        until,
-    )?;
+    let hello = line.take(&sealer(&shared.key, &salts, HELLO), MAX_HELLO)?;
     let device = device_name(&String::from_utf8_lossy(&hello));
 
     // It has the code.
     {
         let mut inside = locked(&shared.inside);
-        if inside.claimed || inside.state != OfferState::Waiting || Instant::now() >= shared.until {
+        if inside.claimed || inside.state != OfferState::Waiting || shared.until.passed() {
             bail!("the code was used");
         }
         inside.claimed = true;
     }
-    let given = give(&mut stream, shared, &salts, until);
-    if let Ok(number) = given {
-        locked(&shared.inside).taken = Some(number);
-        shared.finish(OfferState::Sent { device });
-    }
-    locked(&shared.inside).claimed = false;
+    let Some(settings) = ready(shared, line.until) else {
+        locked(&shared.inside).claimed = false;
+        bail!("closed");
+    };
+    // From here on it may have them, whatever comes back.
+    let given = line
+        .send(&sealer(&shared.key, &salts, SETTINGS), &settings)
+        .and_then(|()| line.take(&sealer(&shared.key, &salts, RECEIVED), 0));
+    shared.finish(match given {
+        Ok(_) => OfferState::Sent { device },
+        Err(_) => OfferState::Unconfirmed { device },
+    });
     given.map(drop)
 }
 
-/// The number of the settings the phone now has.
-fn give(stream: &mut TcpStream, shared: &Shared, salts: &[u8], until: Instant) -> Result<u64> {
-    let settings = {
-        let inside = locked(&shared.inside);
-        let (mut inside, _) = shared
-            .changed
-            .wait_timeout_while(inside, left(until)?, |inside| {
-                inside.settings.is_none() && inside.state == OfferState::Waiting
-            })
-            .unwrap_or_else(PoisonError::into_inner);
-        let number = inside.number;
-        inside.settings.as_mut().map(|s| (number, s.clone()))
-    };
-    let (number, settings) = settings.ok_or_else(|| anyhow!("closed"))?;
-    send(
-        stream,
-        &sealer(&shared.key, salts, SETTINGS),
-        &settings,
-        until,
-    )?;
-    take(stream, &sealer(&shared.key, salts, RECEIVED), 0, until)?;
-    Ok(number)
+/// The settings, once they are made, counted as taken. `None` when the offer is over or they
+/// did not come by `until`.
+fn ready(shared: &Shared, until: Deadline) -> Option<Vec<u8>> {
+    let (mut inside, _) = shared
+        .changed
+        .wait_timeout_while(locked(&shared.inside), until.left(), |inside| {
+            inside.settings.is_none() && inside.state == OfferState::Waiting
+        })
+        .unwrap_or_else(PoisonError::into_inner);
+    let settings = inside.settings.clone().filter(|_| !until.passed())?;
+    inside.taken = Some(inside.number);
+    Some(settings)
 }
 
 /// A phone's name as shown: one line, not too long.
@@ -544,8 +604,8 @@ impl std::error::Error for SetupError {}
 /// setting `cancel` ends that early.
 pub fn receive(code: &str, device: &str, cancel: &AtomicBool) -> Result<Vec<u8>, SetupError> {
     let code = Code::read(code)?;
-    let mut stream = connect(&code, cancel, LOOK_FOR)?;
-    let settings = exchange(&mut stream, &code.key, &device_name(device));
+    let stream = connect(&code, cancel, LOOK_FOR)?;
+    let settings = exchange(stream, &code.key, &device_name(device), cancel);
     if cancel.load(Ordering::SeqCst) {
         return Err(SetupError::Cancelled);
     }
@@ -561,7 +621,7 @@ fn connect(code: &Code, cancel: &AtomicBool, wait: Duration) -> Result<TcpStream
             }
             let address = SocketAddr::from((*host, code.port));
             if let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT)
-                && let Some(stream) = greeted(stream)
+                && let Some(stream) = greeted(stream, cancel)
             {
                 return Ok(stream);
             }
@@ -575,33 +635,30 @@ fn connect(code: &Code, cancel: &AtomicBool, wait: Duration) -> Result<TcpStream
 
 /// The connection, if it is Nimbra at the other end: the same address can be someone else's
 /// on this network.
-fn greeted(mut stream: TcpStream) -> Option<TcpStream> {
+fn greeted(stream: TcpStream, cancel: &AtomicBool) -> Option<TcpStream> {
     let mut magic = [0; MAGIC.len()];
-    read_all(&mut stream, &mut magic, Instant::now() + CONNECT).ok()?;
-    (&magic == MAGIC).then_some(stream)
+    let mut line = Line::new(stream, Deadline::after(CONNECT), cancel).ok()?;
+    line.read(&mut magic).ok()?;
+    (&magic == MAGIC).then_some(line.stream)
 }
 
-fn exchange(stream: &mut TcpStream, key: &[u8; KEY], device: &str) -> Result<Vec<u8>> {
-    let until = Instant::now() + EXCHANGE;
+fn exchange(
+    stream: TcpStream,
+    key: &[u8; KEY],
+    device: &str,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>> {
+    let mut line = Line::new(stream, Deadline::after(EXCHANGE), cancel)?;
     let mut theirs = [0; KEY];
-    read_all(stream, &mut theirs, until)?;
+    line.read(&mut theirs)?;
     let ours: [u8; KEY] = random()?;
     let salts = [theirs, ours].concat();
-    write_all(stream, &ours, until)?;
-    send(
-        stream,
-        &sealer(key, &salts, HELLO),
-        device.as_bytes(),
-        until,
-    )?;
-    let settings = take(
-        stream,
-        &sealer(key, &salts, SETTINGS),
-        backup::MAX_BYTES,
-        until,
-    )?;
+    line.write(&ours)?;
+    line.send(&sealer(key, &salts, HELLO), device.as_bytes())?;
+    let settings = line.take(&sealer(key, &salts, SETTINGS), backup::MAX_BYTES)?;
     Backup::read(&settings)?;
-    send(stream, &sealer(key, &salts, RECEIVED), &[], until)?;
+    // Not once cancelled: the computer must not say that a phone has them.
+    line.send(&sealer(key, &salts, RECEIVED), &[])?;
     Ok(settings)
 }
 
@@ -704,39 +761,106 @@ mod tests {
         assert_eq!(offer.taken(), Some(1));
     }
 
-    #[test]
-    fn a_phone_that_leaves_before_it_has_them_leaves_the_code_for_a_second_try() {
-        let offer = offer(settings(10));
-        offer.withdraw();
-        let code = Code::read(offer.code()).unwrap();
-        {
-            let mut stream = connect(&code, &AtomicBool::new(false), Duration::ZERO).unwrap();
-            let until = Instant::now() + EXCHANGE;
-            let mut theirs = [0; KEY];
-            read_all(&mut stream, &mut theirs, until).unwrap();
-            let ours = [1; KEY];
-            write_all(&mut stream, &ours, until).unwrap();
-            let salts = [theirs, ours].concat();
-            send(
-                &mut stream,
-                &sealer(&code.key, &salts, HELLO),
-                b"Gone",
-                until,
-            )
-            .unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+    static GOES_ON: AtomicBool = AtomicBool::new(false);
+
+    /// A phone that said hello and reads nothing more by itself, and its salts.
+    fn phone_at_hello(offer: &Offer) -> (Line<'static>, [u8; KEY], Vec<u8>) {
+        let key = Code::read(offer.code()).unwrap().key;
+        let stream = reach(offer.code()).unwrap();
+        let mut line = Line::new(stream, Deadline::after(EXCHANGE), &GOES_ON).unwrap();
+        let mut theirs = [0; KEY];
+        line.read(&mut theirs).unwrap();
+        let ours = [1; KEY];
+        line.write(&ours).unwrap();
+        let salts = [theirs, ours].concat();
+        line.send(&sealer(&key, &salts, HELLO), b"Gone").unwrap();
+        (line, key, salts)
+    }
+
+    fn unconfirmed() -> OfferState {
+        OfferState::Unconfirmed {
+            device: "Gone".into(),
         }
-        offer.put(settings(10));
-        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    /// More than the system keeps for a phone that reads nothing.
+    fn long_settings() -> Vec<u8> {
+        vec![b' '; backup::MAX_BYTES]
+    }
+
+    #[test]
+    fn a_phone_that_leaves_before_they_are_sent_leaves_the_code_for_a_second_try() {
+        let offer = Offer::open_on(settings(10), vec![HERE], LIFETIME).unwrap();
+        // Before its hello: it never asked for them.
+        drop(reach(offer.code()).unwrap());
+        std::thread::sleep(Duration::from_millis(200));
         assert_eq!(offer.state(), OfferState::Waiting);
         assert!(scan(offer.code()).is_ok());
+    }
+
+    #[test]
+    fn a_phone_that_has_them_but_never_says_so_spends_the_code() {
+        let offer = offer(settings(10));
+        let (mut line, key, salts) = phone_at_hello(&offer);
+        let sealed = sealer(&key, &salts, SETTINGS);
+        assert_eq!(line.take(&sealed, backup::MAX_BYTES).unwrap(), settings(10));
+        drop(line);
+        assert_eq!(settled(&offer), unconfirmed());
+        assert_eq!(offer.taken(), Some(0));
+        std::thread::sleep(ACCEPT_EVERY * 4);
+        assert_eq!(reach(offer.code()).err(), Some(SetupError::NotFound));
+    }
+
+    #[test]
+    fn closing_stops_a_phone_that_is_receiving() {
+        let offer = offer(long_settings());
+        let (mut line, key, salts) = phone_at_hello(&offer);
+        let shared = offer.shared.clone();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(shared.connections.load(Ordering::SeqCst), 1);
+        drop(offer);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(shared.connections.load(Ordering::SeqCst), 0);
+        let got = line.take(&sealer(&key, &salts, SETTINGS), backup::MAX_BYTES);
+        assert!(got.is_err());
+        assert_eq!(locked(&shared.inside).state, OfferState::Expired);
+    }
+
+    #[test]
+    fn a_phone_cancelled_while_receiving_stops_and_does_not_say_it_has_them() {
+        let offer = offer(settings(10));
+        offer.withdraw();
+        let code = offer.code().to_string();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = cancel.clone();
+        let phone = std::thread::spawn(move || receive(&code, "Gone", &cancelled));
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(phone.join().unwrap(), Err(SetupError::Cancelled));
+        offer.put(settings(10));
+        assert_eq!(settled(&offer), unconfirmed());
+    }
+
+    #[test]
+    fn a_code_expires_while_the_computer_sleeps() {
+        let mut asleep = Deadline::after(LIFETIME);
+        assert!(!asleep.passed());
+        // The wall clock went on, `Instant` did not.
+        asleep.wall = SystemTime::now() - Duration::from_secs(1);
+        assert!(asleep.passed());
+        assert_eq!(asleep.left(), Duration::ZERO);
+        // Set back, the wall clock does not make it last.
+        let mut set_back = Deadline::after(Duration::ZERO);
+        set_back.wall = SystemTime::now() + LIFETIME;
+        assert!(set_back.passed());
     }
 
     #[test]
     fn what_is_not_settings_is_refused_and_not_counted_as_sent() {
         let offer = offer(b"{\"kind\":\"something else\"}".to_vec());
         assert_eq!(scan(offer.code()), Err(SetupError::Interrupted));
-        assert_eq!(offer.state(), OfferState::Waiting);
+        let device = "Camille's iPhone".to_string();
+        assert_eq!(settled(&offer), OfferState::Unconfirmed { device });
     }
 
     #[test]
@@ -753,13 +877,14 @@ mod tests {
     fn a_length_longer_than_allowed_is_refused() {
         let offer = offer(settings(10));
         let port = Code::read(offer.code()).unwrap().port;
-        let mut stream = TcpStream::connect((HERE, port)).unwrap();
-        let until = Instant::now() + Duration::from_secs(5);
-        let mut greeting = [0; MAGIC.len() + KEY];
-        read_all(&mut stream, &mut greeting, until).unwrap();
-        write_all(&mut stream, &[0; KEY], until).unwrap();
-        write_all(&mut stream, &u32::MAX.to_be_bytes(), until).unwrap();
-        assert!(read_all(&mut stream, &mut [0], until).is_err());
+        let stream = TcpStream::connect((HERE, port)).unwrap();
+        let until = Deadline::after(Duration::from_secs(5));
+        let mut line = Line::new(stream, until, &GOES_ON).unwrap();
+        line.read(&mut [0; MAGIC.len() + KEY]).unwrap();
+        line.write(&[0; KEY]).unwrap();
+        line.write(&u32::MAX.to_be_bytes()).unwrap();
+        assert!(line.read(&mut [0]).is_err());
+        assert!(!until.passed());
     }
 
     #[test]
