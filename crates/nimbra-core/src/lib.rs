@@ -62,6 +62,7 @@ pub mod delegated;
 pub mod discover;
 pub mod dns;
 pub mod fetching;
+pub mod filters;
 pub mod gmail;
 mod gmail_batch;
 pub mod graph;
