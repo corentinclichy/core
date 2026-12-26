@@ -229,6 +229,10 @@ pub enum OfferState {
 
 struct Inside {
     state: OfferState,
+    /// Which settings these are: 0 for `Offer::open`'s, then one more for each `put`.
+    number: u64,
+    /// The number of those a phone has.
+    taken: Option<u64>,
     /// `None` while they are being made again.
     settings: Option<Vec<u8>>,
     /// A phone is being given them: no other is until that fails.
@@ -269,7 +273,11 @@ impl Offer {
     /// Starts offering `settings` (`backup::export_with`'s bytes) on the local network. An
     /// error says there is no network to do it on, or that listening was refused.
     pub fn open(settings: Vec<u8>) -> Result<Offer> {
-        let hosts = local_hosts();
+        let mut hosts = local_hosts();
+        // Tests run on machines without a network too.
+        if hosts.is_empty() && cfg!(any(test, feature = "test-support")) {
+            hosts.push(Ipv4Addr::LOCALHOST);
+        }
         if hosts.is_empty() {
             bail!("not connected to a local network");
         }
@@ -286,6 +294,8 @@ impl Offer {
             until: Instant::now() + lifetime,
             inside: Mutex::new(Inside {
                 state: OfferState::Waiting,
+                number: 0,
+                taken: None,
                 settings: Some(settings),
                 claimed: false,
             }),
@@ -313,13 +323,22 @@ impl Offer {
         locked(&self.shared.inside).settings = None;
     }
 
-    /// The settings to give from now on. The code stays the same.
-    pub fn put(&self, settings: Vec<u8>) {
+    /// The settings to give from now on. The code stays the same. Returns their number, for
+    /// `taken`.
+    pub fn put(&self, settings: Vec<u8>) -> u64 {
         let mut inside = locked(&self.shared.inside);
+        inside.number += 1;
         if inside.state == OfferState::Waiting {
             inside.settings = Some(settings);
         }
         self.shared.changed.notify_all();
+        inside.number
+    }
+
+    /// Once `Sent`, which settings the phone has: the number `put` gave them, 0 for `open`'s.
+    /// Not always the last: a choice made while a phone was receiving came too late.
+    pub fn taken(&self) -> Option<u64> {
+        locked(&self.shared.inside).taken
     }
 
     pub fn state(&self) -> OfferState {
@@ -401,14 +420,16 @@ fn answer(mut stream: TcpStream, shared: &Shared) -> Result<()> {
         inside.claimed = true;
     }
     let given = give(&mut stream, shared, &salts, until);
-    if given.is_ok() {
+    if let Ok(number) = given {
+        locked(&shared.inside).taken = Some(number);
         shared.finish(OfferState::Sent { device });
     }
     locked(&shared.inside).claimed = false;
-    given
+    given.map(drop)
 }
 
-fn give(stream: &mut TcpStream, shared: &Shared, salts: &[u8], until: Instant) -> Result<()> {
+/// The number of the settings the phone now has.
+fn give(stream: &mut TcpStream, shared: &Shared, salts: &[u8], until: Instant) -> Result<u64> {
     let settings = {
         let inside = locked(&shared.inside);
         let (mut inside, _) = shared
@@ -417,9 +438,10 @@ fn give(stream: &mut TcpStream, shared: &Shared, salts: &[u8], until: Instant) -
                 inside.settings.is_none() && inside.state == OfferState::Waiting
             })
             .unwrap_or_else(PoisonError::into_inner);
-        inside.settings.as_mut().map(|settings| settings.clone())
+        let number = inside.number;
+        inside.settings.as_mut().map(|s| (number, s.clone()))
     };
-    let settings = settings.ok_or_else(|| anyhow!("closed"))?;
+    let (number, settings) = settings.ok_or_else(|| anyhow!("closed"))?;
     send(
         stream,
         &sealer(&shared.key, salts, SETTINGS),
@@ -427,7 +449,7 @@ fn give(stream: &mut TcpStream, shared: &Shared, salts: &[u8], until: Instant) -
         until,
     )?;
     take(stream, &sealer(&shared.key, salts, RECEIVED), 0, until)?;
-    Ok(())
+    Ok(number)
 }
 
 /// A phone's name as shown: one line, not too long.
@@ -675,6 +697,11 @@ mod tests {
         assert!(!phone.is_finished());
         offer.put(settings(30));
         assert_eq!(phone.join().unwrap().unwrap(), settings(30));
+        settled(&offer);
+        assert_eq!(offer.taken(), Some(1));
+        // Too late: the phone has the ones before.
+        assert_eq!(offer.put(settings(5)), 2);
+        assert_eq!(offer.taken(), Some(1));
     }
 
     #[test]

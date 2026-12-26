@@ -742,6 +742,14 @@ pub fn only_accounts(settings: &Settings, ids: &[&str]) -> Settings {
         .map(|a| settings.space_of(&a.id).to_string())
         .collect();
     only.spaces.retain(|space| used.contains(&space.id));
+    if !left_out.is_empty() {
+        // The names of labels folded or put in order in the sidebar: All inboxes keeps every
+        // account's by name alone, so which are whose is not known.
+        let own: Vec<String> = ids.iter().map(|id| format!("fold:labels:{id}:")).collect();
+        only.collapsed
+            .retain(|key| !key.starts_with("fold:") || own.iter().any(|own| key.starts_with(own)));
+        only.sidebar_order.remove("labels:every");
+    }
     only
 }
 
@@ -1360,7 +1368,14 @@ mod tests {
         }
         from.accounts[0].space = Some("s2".into());
         from.accounts[1].space = Some("s1".into());
+        from.collapsed = ["mailbox", "fold:labels::Ana1", "fold:labels:every:Ana2"]
+            .map(str::to_string)
+            .to_vec();
+        from.collapsed.push("fold:labels:b1:Work".into());
+        from.sidebar_order
+            .insert("labels:every".into(), vec!["Ana3".into()]);
         let only = only_accounts(&from, &["b1"]);
+        assert_eq!(only.collapsed, ["mailbox", "fold:labels:b1:Work"]);
         let text = String::from_utf8(export(&only, BTreeMap::new()).unwrap()).unwrap();
         for gone in ["ana@", "Ana", "Office", "Empty"] {
             assert!(!text.contains(gone), "{gone} in {text}");
@@ -1379,7 +1394,10 @@ mod tests {
         assert!(backup.accounts.is_empty() && backup.spaces.is_empty());
         assert_eq!(backup.preferences.check_every, Some(300));
         // Every account: nothing is lost.
-        assert_eq!(only_accounts(&from, &["", "b1"]).signatures.len(), 2);
+        let all = only_accounts(&from, &["", "b1"]);
+        assert_eq!(all.signatures.len(), 2);
+        assert_eq!(all.collapsed, from.collapsed);
+        assert_eq!(all.sidebar_order, from.sidebar_order);
     }
 
     #[test]
