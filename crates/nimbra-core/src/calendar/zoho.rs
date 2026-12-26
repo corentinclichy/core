@@ -1270,7 +1270,8 @@ impl Provider for Zoho {
             .filter_map(|item| {
                 let privilege = text(&item["privilege"]).to_ascii_lowercase();
                 let id = item["uid"].as_str()?.to_string();
-                self.remember(&id, item["include_infreebusy"] != false);
+                let counts = item["include_infreebusy"] != false;
+                self.remember(&id, counts);
                 Some(Calendar {
                     id,
                     account: self.0.account.clone(),
@@ -1282,6 +1283,7 @@ impl Provider for Zoho {
                     ),
                     // The others who may write there do not see what is private.
                     keeps_private: matches!(privilege.as_str(), "owner" | "delegate"),
+                    keeps_free: counts,
                     primary: item["isdefault"] == true,
                     shown: item["visibility"] != false,
                     video: false,
@@ -2447,6 +2449,9 @@ mod tests {
         }
         // Asked for once, for all of them and by all that ask.
         assert_eq!(asked_calendars(), 1);
+        let calendars = zoho().calendars().unwrap();
+        let keeps: Vec<bool> = calendars.iter().map(|one| one.keeps_free).collect();
+        assert_eq!(keeps, [false, true, true]);
         let busy = in_december("uncounted");
         // As it was read before this was known, and as copied from elsewhere.
         let stale = Event {
@@ -2489,7 +2494,7 @@ mod tests {
                 zoho().update(&back, &draft, Times::This).unwrap();
             }
         }
-        assert_eq!(asked_calendars(), 1);
+        assert_eq!(asked_calendars(), 2);
     }
 
     #[test]

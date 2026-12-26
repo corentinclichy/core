@@ -135,6 +135,14 @@ pub struct Calendar {
     /// it once it is.
     #[serde(default)]
     pub keeps_private: bool,
+    /// An event there can leave the user available (`Event::free`). Offered until its provider
+    /// says otherwise.
+    #[serde(default = "yes")]
+    pub keeps_free: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// The reminder a calendar gives its events, as its provider says it.

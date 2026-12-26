@@ -1268,6 +1268,7 @@ impl Provider for Microsoft {
                     .or_else(|| item["color"].as_str().and_then(named)),
                 writable: item["canEdit"] == true,
                 keeps_private: own || item["canViewPrivateItems"] == true,
+                keeps_free: true,
                 primary,
                 shown: true,
                 video,

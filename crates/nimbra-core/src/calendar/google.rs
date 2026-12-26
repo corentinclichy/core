@@ -893,6 +893,7 @@ impl Provider for Google {
                     writable: role == "owner" || role.starts_with("writer"),
                     // `writerWithoutPrivateAccess` would not see it anymore.
                     keeps_private: role == "owner" || role == "writer",
+                    keeps_free: true,
                     primary,
                     shown: item["selected"] == true,
                     video: item["conferenceProperties"]["allowedConferenceSolutionTypes"]

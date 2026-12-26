@@ -392,6 +392,7 @@ fn each_provider_moves_what_it_documents_and_the_rest_is_copied() {
         own_reminders: false,
         deletable: false,
         keeps_private: true,
+        keeps_free: true,
     };
     let (mine, shared, other) = (
         calendar("a", true),
@@ -437,6 +438,7 @@ fn a_private_event_only_goes_where_it_stays_private() {
         own_reminders: false,
         deletable: false,
         keeps_private,
+        keeps_free: true,
     };
     let mut event = event();
     assert_eq!(left_out(&event, &to(false)), None);

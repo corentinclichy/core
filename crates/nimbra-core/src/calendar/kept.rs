@@ -266,6 +266,7 @@ mod tests {
             own_reminders: false,
             deletable: true,
             keeps_private: true,
+            keeps_free: true,
         }
     }
 
@@ -432,6 +433,20 @@ mod tests {
             let kept = serde_json::to_vec(&said).unwrap();
             assert_eq!(serde_json::from_slice::<Calendar>(&kept).unwrap(), said);
         }
+    }
+
+    #[test]
+    fn a_copy_kept_before_calendars_said_they_keep_available_events_offers_it() {
+        let mut kept = serde_json::to_value(calendar("a")).unwrap();
+        assert!(kept.as_object_mut().unwrap().remove("keeps_free").is_some());
+        let opened: Calendar = serde_json::from_value(kept).unwrap();
+        assert_eq!(opened, calendar("a"));
+        let not = Calendar {
+            keeps_free: false,
+            ..calendar("a")
+        };
+        let kept = serde_json::to_vec(&not).unwrap();
+        assert_eq!(serde_json::from_slice::<Calendar>(&kept).unwrap(), not);
     }
 
     #[test]
