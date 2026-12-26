@@ -482,6 +482,16 @@ impl Contacts {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
+    /// Whether the user has written to `address` (lowercase), as far as the book knows.
+    pub fn wrote_to(&self, address: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state
+            .book
+            .people
+            .get(address)
+            .is_some_and(|known| !known.sent.is_empty())
+    }
+
     fn add_me(&self, address: &str) {
         let address = address.trim().to_lowercase();
         let mut state = self.state.lock().unwrap();
@@ -1308,6 +1318,7 @@ mod tests {
             snippet: String::new(),
             timestamp_ms: 0,
             received_ms: None,
+            arrived_ms: None,
             message_count: 2,
             unread: false,
             starred: false,

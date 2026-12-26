@@ -350,6 +350,10 @@ struct Entry {
     cc: Vec<Person>,
     subject: String,
     timestamp_ms: i64,
+    /// When the server took it in (its INTERNALDATE). `None` for one indexed before it was
+    /// kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    arrived_ms: Option<i64>,
     snippet: String,
     seen: bool,
     flagged: bool,
@@ -4226,10 +4230,9 @@ impl Client {
                     let own = thread_id(&String::from_utf8_lossy(header));
                     format!("<{own}@{MADE_UP_DOMAIN}>")
                 };
-                let timestamp_ms = crate::mail::shown_time(
-                    Some(headers.timestamp_ms),
-                    fetch.internal_date().map_or(0, |d| d.timestamp_millis()),
-                );
+                let arrived_ms = fetch.internal_date().map(|d| d.timestamp_millis());
+                let timestamp_ms =
+                    crate::mail::shown_time(Some(headers.timestamp_ms), arrived_ms.unwrap_or(0));
                 if timestamp_ms != headers.timestamp_ms {
                     undated.insert(uid);
                 }
@@ -4266,6 +4269,7 @@ impl Client {
                         cc: headers.cc,
                         subject: headers.subject,
                         timestamp_ms,
+                        arrived_ms,
                         snippet,
                         seen,
                         flagged,
@@ -4504,7 +4508,11 @@ impl Client {
                     .collect::<Vec<_>>(),
             ),
             // Gmail's own, and the ones kept on this Mac: nothing here.
-            View::Important | View::Snoozed | View::Reminders | View::Scheduled => Vec::new(),
+            View::Important
+            | View::Snoozed
+            | View::Reminders
+            | View::Scheduled
+            | View::Screener => Vec::new(),
         })
     }
 
@@ -10929,6 +10937,7 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
         snippet: latest.map(|m| m.snippet.clone()).unwrap_or_default(),
         timestamp_ms: latest.map_or(0, |m| m.timestamp_ms),
         received_ms: (!recipient).then(|| received_at(copies)).flatten(),
+        arrived_ms: messages.iter().filter_map(|m| m.arrived_ms).max(),
         message_count: messages.len(),
         unread: labels.iter().any(|l| l == "UNREAD"),
         starred: labels.iter().any(|l| l == "STARRED"),
@@ -14393,6 +14402,7 @@ mod tests {
             cc: Vec::new(),
             subject: String::new(),
             timestamp_ms: 0,
+            arrived_ms: None,
             snippet: String::new(),
             seen: false,
             flagged: false,
@@ -14502,6 +14512,7 @@ mod tests {
             cc: Vec::new(),
             subject: String::new(),
             timestamp_ms: 0,
+            arrived_ms: None,
             snippet: String::new(),
             seen: true,
             flagged: false,
@@ -16946,6 +16957,7 @@ mod tests {
             cc: vec![],
             subject: "Trip".into(),
             timestamp_ms: at,
+            arrived_ms: None,
             snippet: format!("snippet {id}"),
             seen,
             flagged: false,
@@ -17827,6 +17839,26 @@ mod tests {
         assert_eq!(Unmade::new("t", None, copies.to_vec(), true).at, 2);
         // Only the account's own: by the newest.
         assert_eq!(summary("t", &[(&sent, &reply)], false).received_ms, None);
+    }
+
+    /// By the server's clock, not the date a message gives itself; not known for messages
+    /// indexed before it was kept.
+    #[test]
+    fn a_row_says_when_its_newest_message_came_in() {
+        let inbox = folder("INBOX", Role::Inbox);
+        let at = |arrived_ms, id: &str, dated| Entry {
+            arrived_ms,
+            ..entry(id, "t", dated, true)
+        };
+        let first = at(Some(5_000), "<a@x>", 4_000);
+        let dated_back = at(Some(9_000), "<b@x>", 1_000);
+        let before = at(None, "<c@x>", 3_000);
+        let arrived = |copies: &[&Entry]| {
+            let copies: Vec<_> = copies.iter().map(|entry| (&inbox, *entry)).collect();
+            summary("t", &copies, false).arrived_ms
+        };
+        assert_eq!(arrived(&[&first, &dated_back, &before]), Some(9_000));
+        assert_eq!(arrived(&[&before]), None);
     }
 
     #[test]

@@ -159,8 +159,8 @@ pub struct Kept {
     /// The messages filtered (or judged and left), newest last, at most `HANDLED`.
     #[serde(default)]
     handled: VecDeque<String>,
-    /// When the last whole sweep began (ms): the next looks at mail from then on, and a
-    /// little before (`LOOK_BACK_MS`).
+    /// When the last whole sweep began, or the oldest mail that waited in the Screener came
+    /// (ms): the next looks at mail from then on, and a little before (`LOOK_BACK_MS`).
     #[serde(default)]
     swept_ms: i64,
 }
@@ -177,7 +177,34 @@ fn load(store: &Store) -> Kept {
 /// Saves a filter: replaces the one with its id, or adds it at the end (made now, with a
 /// new id, when it has none). Refused when it matches nothing sure or does nothing.
 /// Gives back the filter as saved. Blocking (disk).
-pub fn save(store: &Store, mut filter: Filter) -> Result<Filter> {
+pub fn save(store: &Store, filter: Filter) -> Result<Filter> {
+    let filter = checked(filter)?;
+    let mut saved = filter.clone();
+    let mut full = false;
+    store.update(KEY, |kept: &mut Kept| {
+        if let Some(old) = kept
+            .filters
+            .iter_mut()
+            .find(|f| !saved.id.is_empty() && f.id == saved.id)
+        {
+            saved.made_ms = old.made_ms;
+            *old = saved.clone();
+            return;
+        }
+        if kept.filters.len() >= MAX {
+            full = true;
+            return;
+        }
+        saved = kept.add(filter);
+    })?;
+    if full {
+        bail!("An account keeps at most {MAX} filters.");
+    }
+    Ok(saved)
+}
+
+/// A filter as `save` keeps it, or why it cannot be: to show one, or ask about it, before.
+pub fn checked(mut filter: Filter) -> Result<Filter> {
     filter.query = filter
         .query
         .split_whitespace()
@@ -195,31 +222,82 @@ pub fn save(store: &Store, mut filter: Filter) -> Result<Filter> {
     if filter.move_to.is_some() {
         filter.archive = false;
     }
-    let mut saved = filter.clone();
-    let mut full = false;
-    store.update(KEY, |kept: &mut Kept| {
-        if let Some(old) = kept
-            .filters
-            .iter_mut()
-            .find(|f| !saved.id.is_empty() && f.id == saved.id)
-        {
-            saved.made_ms = old.made_ms;
-            *old = saved.clone();
-            return;
+    Ok(filter)
+}
+
+/// What adding filters from elsewhere (a backup) comes to (`missing_from`).
+#[derive(Debug, Default)]
+pub(crate) struct Brought {
+    /// Those to add, in order, as they are saved.
+    pub add: Vec<Filter>,
+    /// How many cannot be: not valid, or over `MAX`.
+    pub skipped: usize,
+}
+
+/// Which of `brought` an account that keeps `kept` does not have: one with the same search
+/// that does the same is there already.
+pub(crate) fn missing_from(kept: &[Filter], brought: &[Filter]) -> Brought {
+    let same = |filter: &Filter| {
+        let mut same = filter.clone();
+        same.id = String::new();
+        same.made_ms = 0;
+        same.labels.sort();
+        same.labels.dedup();
+        // As it is read, however it was typed.
+        let query = filter.search().ok();
+        if query.is_some() {
+            same.query = String::new();
         }
-        if kept.filters.len() >= MAX {
-            full = true;
-            return;
+        (query, same)
+    };
+    let mut there: Vec<_> = kept.iter().map(same).collect();
+    let mut found = Brought::default();
+    for filter in brought {
+        let Ok(filter) = checked(filter.clone()) else {
+            found.skipped += 1;
+            continue;
+        };
+        let this = same(&filter);
+        if there.contains(&this) {
+            continue;
         }
-        let now = chrono::Utc::now().timestamp_millis();
-        saved.made_ms = now;
-        saved.id = new_id(now, &kept.filters);
-        kept.filters.push(saved.clone());
-    })?;
-    if full {
-        bail!("An account keeps at most {MAX} filters.");
+        if kept.len() + found.add.len() >= MAX {
+            found.skipped += 1;
+            continue;
+        }
+        there.push(this);
+        found.add.push(filter);
     }
-    Ok(saved)
+    found
+}
+
+/// Adds the filters of `brought` the account does not have (`missing_from`) after its own,
+/// made now: mail already there is left as it is. Gives back those added. Blocking (disk).
+pub(crate) fn add_missing(store: &Store, brought: &[Filter]) -> Result<Brought> {
+    // Most often nothing to write.
+    let found = missing_from(&list(store), brought);
+    if found.add.is_empty() {
+        return Ok(found);
+    }
+    let mut found = Brought::default();
+    store.update(KEY, |kept: &mut Kept| {
+        found = missing_from(&kept.filters, brought);
+        for filter in &mut found.add {
+            *filter = kept.add(filter.clone());
+        }
+    })?;
+    Ok(found)
+}
+
+impl Kept {
+    /// Puts a filter at the end, made now, with an id of its own.
+    fn add(&mut self, mut filter: Filter) -> Filter {
+        let now = chrono::Utc::now().timestamp_millis();
+        filter.made_ms = now;
+        filter.id = new_id(now, &self.filters);
+        self.filters.push(filter.clone());
+        filter
+    }
 }
 
 fn new_id(now: i64, filters: &[Filter]) -> String {
@@ -914,7 +992,8 @@ pub fn screen(client: &mail::Client, store: &Store, rows: Vec<(String, Summary)>
 
 /// Once a session for each account: filters the inbox's mail that arrived since the last
 /// whole sweep (while Nimbra was closed). Mail the inbox leaves out (`blocking::Screen`) is
-/// left alone. Gives back how many conversations a filter changed. Blocking (network, in
+/// left alone; what waits in the Screener is filtered by the first sweep after its sender
+/// is let in, so an app calls this then too. Gives back how many conversations a filter changed. Blocking (network, in
 /// the background: the inbox's pages back to then, then as `screen`).
 pub fn sweep(client: &mail::Client, store: &Store) -> usize {
     crate::quota::background(|| sweep_inbox(client, store))
@@ -952,7 +1031,11 @@ fn sweep_inbox(client: &mail::Client, store: &Store) -> usize {
             break;
         }
     }
-    threads.retain(|t| received(t) >= since && !screen.hides(t));
+    threads.retain(|t| received(t) >= since);
+    // The next looks as far back as the oldest that waits: it may be let in by then.
+    let held = threads.iter().filter(|t| screen.gate.holds(t));
+    let covered = held.map(received).fold(now, i64::min);
+    threads.retain(|t| !screen.hides(t));
     let new = new_messages(client, &kept, threads.iter());
     let mut reads = READ_AT_MOST;
     let mut handled = Vec::new();
@@ -975,7 +1058,7 @@ fn sweep_inbox(client: &mail::Client, store: &Store) -> usize {
         changed += usize::from(acted);
     }
     // Only when all of it was settled: else the next looks as far back as this one.
-    remember(store, handled, whole.then_some(now));
+    remember(store, handled, whole.then_some(covered));
     changed
 }
 
@@ -993,7 +1076,7 @@ fn remember(store: &Store, handled: Vec<String>, swept_ms: Option<i64>) {
             kept.handled.pop_front();
         }
         if let Some(ms) = swept_ms {
-            kept.swept_ms = kept.swept_ms.max(ms);
+            kept.swept_ms = ms;
         }
     });
     if saved.is_err() {
@@ -1001,17 +1084,14 @@ fn remember(store: &Store, handled: Vec<String>, swept_ms: Option<i64>) {
     }
 }
 
-/// Does a filter to conversations already there ("also to the ones that match now"):
-/// what it does, to each whole conversation, as the app's own actions do, with its label
-/// or folder skipped when gone. Gives back how many it changed. Blocking (network, in the
-/// background: the labels, then a change or two for every few hundred where the server
-/// takes them together, else for each).
-pub fn apply_to(
-    client: &mail::Client,
-    _store: &Store,
-    filter: &Filter,
-    threads: &[String],
-) -> usize {
+/// Does a filter to mail already there ("also to the ones that match now"): what it
+/// does, to each row given, as the app's own actions do, with its label or folder skipped
+/// when gone. A message's row (`mail::message_row`, as `messages_page` lists them) is that
+/// message alone; a thread's is its whole conversation, the user's own mail in it too.
+/// Gives back how many it changed. Blocking (network, in the background: the labels, then
+/// a change or two for every few hundred where the server takes them together, else for
+/// each).
+pub fn apply_to(client: &mail::Client, _store: &Store, filter: &Filter, rows: &[String]) -> usize {
     crate::quota::background(|| {
         let places = if filter.places().next().is_some() {
             let Ok(places) = places_now(client) else {
@@ -1025,8 +1105,7 @@ pub fn apply_to(
         if plan.is_empty() {
             return 0;
         }
-        threads
-            .chunks(APPLY_CHUNK)
+        rows.chunks(APPLY_CHUNK)
             .map(|ids| plan.apply_many(client, ids))
             .sum()
     })
@@ -1337,6 +1416,26 @@ mod tests {
         fake.add(Fake::thread("bad", &["INBOX", "UNREAD"], 5));
         assert_eq!(sweep(&*client, &store), 0);
         assert!(fake.asked().is_empty());
+    }
+
+    #[test]
+    fn mail_waiting_in_the_screener_is_filtered_once_its_sender_is_let_in() {
+        let (fake, client, store) = account();
+        add(&store, "from:example.com", |f| f.archive = true);
+        let day = DAY_MS;
+        let now = chrono::Utc::now().timestamp_millis();
+        crate::screener::set_on(&store, true, now - 10 * day).unwrap();
+        // Held for days, longer than a sweep looks back by itself.
+        fake.add(Fake::thread("new", &["INBOX", "UNREAD"], now - 5 * day));
+        assert!(crate::blocking::screen(&*client, &store, fresh(&["new"])).is_empty());
+        for _ in 0..3 {
+            assert_eq!(sweep(&*client, &store), 0);
+        }
+        assert!(fake.asked().is_empty(), "{:?}", fake.asked());
+        crate::screener::allow(&store, "new@example.com").unwrap();
+        assert_eq!(sweep(&*client, &store), 1);
+        assert_eq!(fake.labels_of("new"), ["UNREAD"]);
+        assert!(load(&store).swept_ms >= now);
     }
 
     #[test]
