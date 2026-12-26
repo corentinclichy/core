@@ -500,7 +500,8 @@ impl Mailboxes {
             | View::Important
             | View::Snoozed
             | View::Reminders
-            | View::Scheduled => None,
+            | View::Scheduled
+            | View::Screener => None,
         })
     }
 }

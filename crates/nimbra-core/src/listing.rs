@@ -340,6 +340,9 @@ pub struct Row {
     /// (`Summary::received_ms`), which `place` picks from. `None`: a row kept before.
     pub newest_ms: Option<i64>,
     pub received_ms: Option<i64>,
+    /// When the server took in its newest message (`Summary::arrived_ms`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrived_ms: Option<i64>,
     /// Headers of the latest message (sender, recipients, date, attachments).
     pub header: Header,
     /// The provider's labels on the thread.
@@ -418,6 +421,7 @@ impl Row {
             timestamp_ms: summary.timestamp_ms,
             newest_ms: Some(summary.timestamp_ms),
             received_ms: summary.received_ms,
+            arrived_ms: summary.arrived_ms,
             thread: (summary.message_count > 1).then(|| summary.message_count.to_string()),
             unread: summary.unread,
             starred: summary.starred,
@@ -1422,6 +1426,8 @@ pub fn refresh(
         ) {
             Ok(synced) => {
                 let mut rows = cached.clone();
+                screened_updates(client, store, view, &synced.updates);
+                let screen = crate::blocking::Screen::load(store);
                 apply_updates(&mut rows, synced.updates, view, label_id);
                 screen.drop_rows(view, &mut rows);
                 let rows = kept(&rows);
@@ -1480,6 +1486,10 @@ pub fn refresh(
             .map(|l| l.id.clone());
     }
     let mut threads = page.threads;
+    if inbox_like(view) {
+        crate::screener::judge(client, store, &threads);
+        screen.gate = crate::screener::load(store);
+    }
     screen.drop_threads(view, &mut threads);
     let fresh: Vec<Row> = threads
         .into_iter()
@@ -1511,6 +1521,29 @@ pub fn refresh(
     })
 }
 
+/// What the change feed brings into an inbox, told to the account's Screener before the list
+/// is screened. Blocking (network, while the Screener is on).
+pub fn screened_updates(
+    client: &mail::Client,
+    store: &crate::store::Store,
+    view: View,
+    updates: &[(String, Option<Summary>)],
+) {
+    if !inbox_like(view) || !crate::screener::load(store).on {
+        return;
+    }
+    let threads: Vec<Summary> = updates.iter().filter_map(|(_, t)| t.clone()).collect();
+    crate::screener::judge(client, store, &threads);
+    let gone: Vec<&str> = updates
+        .iter()
+        .filter(|(_, thread)| thread.is_none())
+        .map(|(id, _)| id.as_str())
+        .collect();
+    if !gone.is_empty() {
+        crate::screener::gone(store, &gone);
+    }
+}
+
 /// The next page of a kept mailbox from `page`, put after what is kept (without threads
 /// already there) and kept with it. The rows of that page, and where the one after starts.
 /// An inbox's page comes without blocked threads (`blocking::Screen`): it may be short,
@@ -1523,6 +1556,9 @@ pub fn more(
     page: &str,
 ) -> Result<(Vec<Row>, Option<String>)> {
     let (mut threads, next) = client.threads_page(view, label_id, PAGE, Some(page))?;
+    if inbox_like(view) {
+        crate::screener::judge(client, store, &threads);
+    }
     crate::blocking::Screen::load(store).drop_threads(view, &mut threads);
     let mut rows = stored(store, view, label_id);
     let known: std::collections::HashSet<String> =
@@ -2551,6 +2587,7 @@ mod tests {
             snippet: "s".into(),
             timestamp_ms: at,
             received_ms: None,
+            arrived_ms: None,
             message_count: 1,
             unread: false,
             starred: false,

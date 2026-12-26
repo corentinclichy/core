@@ -42,6 +42,7 @@ fn summary_of(row: &Row) -> Option<Summary> {
         snippet: row.snippet.clone(),
         timestamp_ms: row.newest_ms.unwrap_or(row.timestamp_ms),
         received_ms: row.received_ms,
+        arrived_ms: row.arrived_ms,
         message_count: row
             .thread
             .as_deref()

@@ -21,10 +21,13 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **Change the time of a scheduled message, or send it now.** `Engine::reschedule` changes the time alone, without saving the draft again. `Engine::send_scheduled_now` sends that one message and nothing else that is due; one that is refused keeps its time. In the engine: `scheduled::hold`, which keeps a message from being sent while its draft is saved or its entry changed.
 - `Engine::set_account_name` sets the name mail is sent with (`Account::name`), `set_default_from` the address new mail starts from (`Account::default_from`, `new_mail_from`), and `set_signature_shared` lets every account use a signature (`SignatureInfo::shared`).
 - `typed_jmap_server` turns a JMAP server typed by hand into its session URL. In the engine: `jmap::normalize_jmap_url`.
+- **`screener` holds back the first mail from someone the user does not know**, until the user lets them in (`allow`) or blocks them. It is off until `set_on`, for each account. The mail is not moved: it stays in the inbox on the server, and only the inbox lists and the notifications leave it out. The macOS app calls it Gatekeeper. Clearing the kept mail keeps the answers (`screener::clear_mail_soon`). Thanks, [corentinclichy](https://github.com/corentinclichy).
+- `mail::Summary::arrived_ms` and `listing::Row::arrived_ms` say when the server took in a conversation's newest message, whatever the message's own date says.
 
 ### Breaking
 
 - `Settings` and `Backup` have a new field, `templates`. The Swift and Kotlin APIs are unchanged.
+- `mail::View` has `Screener`, `blocking::Screen` has `gate` and no longer implements `Debug` and `PartialEq`, and `mail::Summary` has `arrived_ms`, so code that matches or builds them must take them in. The Swift and Kotlin APIs are unchanged.
 
 ### Fixed
 
