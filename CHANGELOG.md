@@ -4,6 +4,14 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Added
+
+- **Composer templates.** `Settings::save_template` keeps a message's subject and text, with its formatting and pictures, to start others from; `rename_template`, `delete_template` and `restore_template` manage them. Up to 100, of 1 MB each and 2 MB together. They are kept in the settings and go into a settings backup; importing one that has templates replaces the ones on the device. iOS and Android keep templates from a backup but don't show them yet. An older version leaves them out when it saves its settings. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Breaking
+
+- `Settings` and `Backup` have a new field, `templates`. The Swift and Kotlin APIs are unchanged.
+
 ## [0.1.130] - 2026-12-25
 
 ### Added
