@@ -1139,6 +1139,22 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_wake_due(
     ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_apply_filter(
+    ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_count_filter_matches(
+    ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_delete_filter(
+    ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_filter_problem(
+    ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_filters(
+    ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_move_filter(
+    ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_save_filter(
+    ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_sweep_filters(
+    ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_all_inboxes(
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_attachment_facts(
@@ -1652,6 +1668,22 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_nimbra_ffi_fn_method_engine_wake_due(`ptr`: Long,`accountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_nimbra_ffi_fn_method_engine_apply_filter(`ptr`: Long,`accountId`: RustBuffer.ByValue,`filter`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Int
+    external fun uniffi_nimbra_ffi_fn_method_engine_count_filter_matches(`ptr`: Long,`accountId`: RustBuffer.ByValue,`query`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Int
+    external fun uniffi_nimbra_ffi_fn_method_engine_delete_filter(`ptr`: Long,`accountId`: RustBuffer.ByValue,`filterId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_nimbra_ffi_fn_method_engine_filter_problem(`ptr`: Long,`accountId`: RustBuffer.ByValue,`filter`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_nimbra_ffi_fn_method_engine_filters(`ptr`: Long,`accountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_nimbra_ffi_fn_method_engine_move_filter(`ptr`: Long,`accountId`: RustBuffer.ByValue,`filterId`: RustBuffer.ByValue,`to`: Int,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_nimbra_ffi_fn_method_engine_save_filter(`ptr`: Long,`accountId`: RustBuffer.ByValue,`filter`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_nimbra_ffi_fn_method_engine_sweep_filters(`ptr`: Long,`accountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Int
     external fun uniffi_nimbra_ffi_fn_method_engine_all_inboxes(`ptr`: Long,`perAccount`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_engine_attachment_facts(`ptr`: Long,`accountId`: RustBuffer.ByValue,`mailbox`: RustBuffer.ByValue,`threadIds`: RustBuffer.ByValue,`newestMs`: Long,uniffi_out_err: Pointer, 
@@ -2322,13 +2354,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_turn_account_on() and 0xFFFF) != 18276) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_export_settings() and 0xFFFF) != 39124) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_export_settings() and 0xFFFF) != 44545) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_import_settings_backup() and 0xFFFF) != 9429) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_import_settings_backup() and 0xFFFF) != 59809) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_review_settings_backup() and 0xFFFF) != 15843) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_review_settings_backup() and 0xFFFF) != 10866) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_choose_sender_category() and 0xFFFF) != 8538) {
@@ -2635,6 +2667,30 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_wake_due() and 0xFFFF) != 52554) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_apply_filter() and 0xFFFF) != 59640) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_count_filter_matches() and 0xFFFF) != 9653) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_delete_filter() and 0xFFFF) != 25742) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_filter_problem() and 0xFFFF) != 21216) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_filters() and 0xFFFF) != 53772) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_move_filter() and 0xFFFF) != 48903) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_save_filter() and 0xFFFF) != 43449) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_sweep_filters() and 0xFFFF) != 14360) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_all_inboxes() and 0xFFFF) != 45754) {
@@ -4345,8 +4401,8 @@ public interface EngineInterface {
      * its password or token), its name, nickname, colour, typed aliases, signatures and
      * label colours, by its address. The Mac imports it, and keeps its own preferences
      * for what this app does not set. The user's notes on conversations are in it, in plain
-     * text like the rest: the app says so where it offers the export. Disk and Keychain
-     * (the notes, the first time).
+     * text like the rest: the app says so where it offers the export. Each account's filters
+     * are in it too. Disk and Keychain.
      */
     fun `exportSettings`(): kotlin.ByteArray
     
@@ -4357,7 +4413,8 @@ public interface EngineInterface {
      * until then). Accounts here that the file does not have keep theirs. Every value is
      * checked and held to what Settings allows; signatures are cleaned as typed ones are.
      * Its notes on conversations are added to those here: where both have one, the newer
-     * stays. What it did, as `review_settings_backup` said. Read `accounts` and
+     * stays. Its filters are added after each account's own, for mail that comes from now on.
+     * What it did, as `review_settings_backup` said. Read `accounts` and
      * `preferences` again after. Disk and Keychain.
      */
     fun `importSettingsBackup`(`bytes`: kotlin.ByteArray): BackupReview
@@ -4366,7 +4423,7 @@ public interface EngineInterface {
      * Reads a backup file (this app's or a Mac's) and says what importing it would do,
      * changing nothing: for a review step before `import_settings_backup`. A file that is
      * not a backup, too large, damaged or made by a newer version is `invalid`, with
-     * words to show. Memory only.
+     * words to show. Disk (each account's filters).
      */
     fun `reviewSettingsBackup`(`bytes`: kotlin.ByteArray): BackupReview
     
@@ -5250,6 +5307,59 @@ public interface EngineInterface {
      * that could not be checked (offline) stays for next time. Network.
      */
     fun `wakeDue`(`accountId`: kotlin.String): List<SnoozedThread>
+    
+    /**
+     * Does a saved filter to the messages that match it now ("also to mail already
+     * there"), the newest 5,000 at most, each message alone and never the rest of its
+     * conversation. How many it changed. Network, and long for many messages: list the
+     * mailbox shown again after.
+     */
+    fun `applyFilter`(`accountId`: kotlin.String, `filter`: MailFilter): kotlin.UInt
+    
+    /**
+     * How many messages a filter's search matches now, 500 at most (then say "500 or
+     * more"): never the user's own. Network.
+     */
+    fun `countFilterMatches`(`accountId`: kotlin.String, `query`: kotlin.String): kotlin.UInt
+    
+    /**
+     * Deletes a filter. What it did stays. Disk.
+     */
+    fun `deleteFilter`(`accountId`: kotlin.String, `filterId`: kotlin.String)
+    
+    /**
+     * Why a filter cannot be saved as it is; `nil` when it can. For the editor, as it
+     * changes. Disk.
+     */
+    fun `filterProblem`(`accountId`: kotlin.String, `filter`: MailFilter): FilterProblem?
+    
+    /**
+     * The account's filters, in order. Each device has its own: no server keeps them, and
+     * a settings backup carries them. Disk.
+     */
+    fun `filters`(`accountId`: kotlin.String): List<MailFilter>
+    
+    /**
+     * Moves a filter to `to` in the list (from 0). Every filter that matches applies; when
+     * two move a message, the first one's folder is where it goes. Disk.
+     */
+    fun `moveFilter`(`accountId`: kotlin.String, `filterId`: kotlin.String, `to`: kotlin.UInt)
+    
+    /**
+     * Saves a filter: over the one with its id, else as a new one at the end, for mail that
+     * comes from now on (`apply_filter` does it to mail already there). As it was kept: with
+     * its id, and without what does not go together (one that moves to Trash or a folder
+     * needs no Skip the inbox). One with a `filter_problem` is `invalid`. Disk.
+     */
+    fun `saveFilter`(`accountId`: kotlin.String, `filter`: MailFilter): MailFilter
+    
+    /**
+     * Filters what came while the app was closed and `check_for_changes` did not name: call
+     * it once for each account after the app opens, and after `let_sender_in`, whose mail
+     * was not filtered while it waited. How many conversations it changed: over 0, list the
+     * mailbox shown again. Network (nothing for an account without filters).
+     */
+    fun `sweepFilters`(`accountId`: kotlin.String): kotlin.UInt
     
     /**
      * All inboxes: the newest `per_account` inbox threads of every account (in whole
@@ -6484,8 +6594,8 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
      * its password or token), its name, nickname, colour, typed aliases, signatures and
      * label colours, by its address. The Mac imports it, and keeps its own preferences
      * for what this app does not set. The user's notes on conversations are in it, in plain
-     * text like the rest: the app says so where it offers the export. Disk and Keychain
-     * (the notes, the first time).
+     * text like the rest: the app says so where it offers the export. Each account's filters
+     * are in it too. Disk and Keychain.
      */
     @Throws(NimbraException::class)override fun `exportSettings`(): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
@@ -6508,7 +6618,8 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
      * until then). Accounts here that the file does not have keep theirs. Every value is
      * checked and held to what Settings allows; signatures are cleaned as typed ones are.
      * Its notes on conversations are added to those here: where both have one, the newer
-     * stays. What it did, as `review_settings_backup` said. Read `accounts` and
+     * stays. Its filters are added after each account's own, for mail that comes from now on.
+     * What it did, as `review_settings_backup` said. Read `accounts` and
      * `preferences` again after. Disk and Keychain.
      */
     @Throws(NimbraException::class)override fun `importSettingsBackup`(`bytes`: kotlin.ByteArray): BackupReview {
@@ -6530,7 +6641,7 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
      * Reads a backup file (this app's or a Mac's) and says what importing it would do,
      * changing nothing: for a review step before `import_settings_backup`. A file that is
      * not a backup, too large, damaged or made by a newer version is `invalid`, with
-     * words to show. Memory only.
+     * words to show. Disk (each account's filters).
      */
     @Throws(NimbraException::class)override fun `reviewSettingsBackup`(`bytes`: kotlin.ByteArray): BackupReview {
             return FfiConverterTypeBackupReview.lift(
@@ -8790,6 +8901,168 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
     callWithHandle {
     uniffiRustCallWithError(NimbraException) { _status ->
     UniffiLib.uniffi_nimbra_ffi_fn_method_engine_wake_due(
+        it,
+        
+        FfiConverterString.lower(`accountId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Does a saved filter to the messages that match it now ("also to mail already
+     * there"), the newest 5,000 at most, each message alone and never the rest of its
+     * conversation. How many it changed. Network, and long for many messages: list the
+     * mailbox shown again after.
+     */
+    @Throws(NimbraException::class)override fun `applyFilter`(`accountId`: kotlin.String, `filter`: MailFilter): kotlin.UInt {
+            return FfiConverterUInt.lift(
+    callWithHandle {
+    uniffiRustCallWithError(NimbraException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_apply_filter(
+        it,
+        
+        FfiConverterString.lower(`accountId`),
+        FfiConverterTypeMailFilter.lower(`filter`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * How many messages a filter's search matches now, 500 at most (then say "500 or
+     * more"): never the user's own. Network.
+     */
+    @Throws(NimbraException::class)override fun `countFilterMatches`(`accountId`: kotlin.String, `query`: kotlin.String): kotlin.UInt {
+            return FfiConverterUInt.lift(
+    callWithHandle {
+    uniffiRustCallWithError(NimbraException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_count_filter_matches(
+        it,
+        
+        FfiConverterString.lower(`accountId`),
+        FfiConverterString.lower(`query`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Deletes a filter. What it did stays. Disk.
+     */
+    @Throws(NimbraException::class)override fun `deleteFilter`(`accountId`: kotlin.String, `filterId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(NimbraException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_delete_filter(
+        it,
+        
+        FfiConverterString.lower(`accountId`),
+        FfiConverterString.lower(`filterId`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Why a filter cannot be saved as it is; `nil` when it can. For the editor, as it
+     * changes. Disk.
+     */
+    @Throws(NimbraException::class)override fun `filterProblem`(`accountId`: kotlin.String, `filter`: MailFilter): FilterProblem? {
+            return FfiConverterOptionalTypeFilterProblem.lift(
+    callWithHandle {
+    uniffiRustCallWithError(NimbraException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_filter_problem(
+        it,
+        
+        FfiConverterString.lower(`accountId`),
+        FfiConverterTypeMailFilter.lower(`filter`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * The account's filters, in order. Each device has its own: no server keeps them, and
+     * a settings backup carries them. Disk.
+     */
+    @Throws(NimbraException::class)override fun `filters`(`accountId`: kotlin.String): List<MailFilter> {
+            return FfiConverterSequenceTypeMailFilter.lift(
+    callWithHandle {
+    uniffiRustCallWithError(NimbraException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_filters(
+        it,
+        
+        FfiConverterString.lower(`accountId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Moves a filter to `to` in the list (from 0). Every filter that matches applies; when
+     * two move a message, the first one's folder is where it goes. Disk.
+     */
+    @Throws(NimbraException::class)override fun `moveFilter`(`accountId`: kotlin.String, `filterId`: kotlin.String, `to`: kotlin.UInt)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(NimbraException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_move_filter(
+        it,
+        
+        FfiConverterString.lower(`accountId`),
+        FfiConverterString.lower(`filterId`),
+        FfiConverterUInt.lower(`to`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Saves a filter: over the one with its id, else as a new one at the end, for mail that
+     * comes from now on (`apply_filter` does it to mail already there). As it was kept: with
+     * its id, and without what does not go together (one that moves to Trash or a folder
+     * needs no Skip the inbox). One with a `filter_problem` is `invalid`. Disk.
+     */
+    @Throws(NimbraException::class)override fun `saveFilter`(`accountId`: kotlin.String, `filter`: MailFilter): MailFilter {
+            return FfiConverterTypeMailFilter.lift(
+    callWithHandle {
+    uniffiRustCallWithError(NimbraException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_save_filter(
+        it,
+        
+        FfiConverterString.lower(`accountId`),
+        FfiConverterTypeMailFilter.lower(`filter`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Filters what came while the app was closed and `check_for_changes` did not name: call
+     * it once for each account after the app opens, and after `let_sender_in`, whose mail
+     * was not filtered while it waited. How many conversations it changed: over 0, list the
+     * mailbox shown again. Network (nothing for an account without filters).
+     */
+    @Throws(NimbraException::class)override fun `sweepFilters`(`accountId`: kotlin.String): kotlin.UInt {
+            return FfiConverterUInt.lift(
+    callWithHandle {
+    uniffiRustCallWithError(NimbraException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_sweep_filters(
         it,
         
         FfiConverterString.lower(`accountId`),_status)
@@ -13105,6 +13378,23 @@ data class BackupReview (
      * left out, and everything else is imported.
      */
     var `unreadableNotes`: kotlin.UInt = 0u 
+    , 
+    /**
+     * How many filters it adds to the accounts, after their own: the ones an account has
+     * already are not added again.
+     */
+    var `filters`: kotlin.UInt = 0u 
+    , 
+    /**
+     * How many of those move mail to Trash: worth saying before the user goes ahead.
+     */
+    var `trashFilters`: kotlin.UInt = 0u 
+    , 
+    /**
+     * How many of the file's filters are left out: not valid, more than an account keeps
+     * (200), or, after an import, those of an account whose store could not be written.
+     */
+    var `filtersLeftOut`: kotlin.UInt = 0u 
     
 ){
     
@@ -13126,6 +13416,9 @@ public object FfiConverterTypeBackupReview: FfiConverterRustBuffer<BackupReview>
             FfiConverterSequenceString.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
         )
     }
 
@@ -13134,7 +13427,10 @@ public object FfiConverterTypeBackupReview: FfiConverterRustBuffer<BackupReview>
             FfiConverterSequenceString.allocationSize(value.`added`) +
             FfiConverterSequenceString.allocationSize(value.`missing`) +
             FfiConverterUInt.allocationSize(value.`spaces`) +
-            FfiConverterUInt.allocationSize(value.`unreadableNotes`)
+            FfiConverterUInt.allocationSize(value.`unreadableNotes`) +
+            FfiConverterUInt.allocationSize(value.`filters`) +
+            FfiConverterUInt.allocationSize(value.`trashFilters`) +
+            FfiConverterUInt.allocationSize(value.`filtersLeftOut`)
     )
 
     override fun write(value: BackupReview, buf: ByteBuffer) {
@@ -13143,6 +13439,9 @@ public object FfiConverterTypeBackupReview: FfiConverterRustBuffer<BackupReview>
             FfiConverterSequenceString.write(value.`missing`, buf)
             FfiConverterUInt.write(value.`spaces`, buf)
             FfiConverterUInt.write(value.`unreadableNotes`, buf)
+            FfiConverterUInt.write(value.`filters`, buf)
+            FfiConverterUInt.write(value.`trashFilters`, buf)
+            FfiConverterUInt.write(value.`filtersLeftOut`, buf)
     }
 }
 
@@ -14302,6 +14601,102 @@ public object FfiConverterTypeLinkedMessage: FfiConverterRustBuffer<LinkedMessag
     override fun write(value: LinkedMessage, buf: ByteBuffer) {
             FfiConverterString.write(value.`accountId`, buf)
             FfiConverterString.write(value.`threadId`, buf)
+    }
+}
+
+
+
+/**
+ * A filter, with what it does to a new message its search matches.
+ */
+data class MailFilter (
+    /**
+     * Empty for a new one: `save_filter` gives it its id.
+     */
+    var `id`: kotlin.String
+    , 
+    /**
+     * The search, as typed in the search field.
+     */
+    var `query`: kotlin.String
+    , 
+    /**
+     * Skip the inbox.
+     */
+    var `archive`: kotlin.Boolean = false 
+    , 
+    var `markRead`: kotlin.Boolean = false 
+    , 
+    var `star`: kotlin.Boolean = false 
+    , 
+    /**
+     * The labels to add, by id, where a message can have several (Gmail, JMAP).
+     */
+    var `labelIds`: List<kotlin.String> = listOf() 
+    , 
+    /**
+     * The folder to move to, by id, on an account whose mail is in one folder at a time
+     * (IMAP). It leaves the inbox.
+     */
+    var `moveTo`: kotlin.String? = null 
+    , 
+    var `trash`: kotlin.Boolean = false 
+    , 
+    /**
+     * When it was made (ms since the epoch): mail from before is left as it is. Kept by
+     * the engine, whatever is given here.
+     */
+    var `madeMs`: kotlin.Long = 0L 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMailFilter: FfiConverterRustBuffer<MailFilter> {
+    override fun read(buf: ByteBuffer): MailFilter {
+        return MailFilter(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MailFilter) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`query`) +
+            FfiConverterBoolean.allocationSize(value.`archive`) +
+            FfiConverterBoolean.allocationSize(value.`markRead`) +
+            FfiConverterBoolean.allocationSize(value.`star`) +
+            FfiConverterSequenceString.allocationSize(value.`labelIds`) +
+            FfiConverterOptionalString.allocationSize(value.`moveTo`) +
+            FfiConverterBoolean.allocationSize(value.`trash`) +
+            FfiConverterLong.allocationSize(value.`madeMs`)
+    )
+
+    override fun write(value: MailFilter, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`query`, buf)
+            FfiConverterBoolean.write(value.`archive`, buf)
+            FfiConverterBoolean.write(value.`markRead`, buf)
+            FfiConverterBoolean.write(value.`star`, buf)
+            FfiConverterSequenceString.write(value.`labelIds`, buf)
+            FfiConverterOptionalString.write(value.`moveTo`, buf)
+            FfiConverterBoolean.write(value.`trash`, buf)
+            FfiConverterLong.write(value.`madeMs`, buf)
     }
 }
 
@@ -18769,6 +19164,62 @@ public object FfiConverterTypeEncryptionState: FfiConverterRustBuffer<Encryption
     override fun allocationSize(value: EncryptionState) = 4UL
 
     override fun write(value: EncryptionState, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+/**
+ * Why a filter cannot be saved (`Engine::filter_problem`), for the app to say in its
+ * language.
+ */
+
+enum class FilterProblem {
+    
+    /**
+     * Its words are no search (none, too long, or not understood).
+     */
+    NOT_A_SEARCH,
+    /**
+     * It has a word only Gmail's own search knows, which cannot be judged on this device.
+     */
+    ONLY_GMAIL_KNOWS,
+    /**
+     * Nothing in it tells some new mail from the rest: every message would match.
+     */
+    MATCHES_EVERYTHING,
+    /**
+     * It does nothing.
+     */
+    NO_ACTION,
+    /**
+     * The account has as many filters as it keeps (200).
+     */
+    TOO_MANY;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFilterProblem: FfiConverterRustBuffer<FilterProblem> {
+    override fun read(buf: ByteBuffer) = try {
+        FilterProblem.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FilterProblem) = 4UL
+
+    override fun write(value: FilterProblem, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -23458,6 +23909,38 @@ public object FfiConverterOptionalTypeDiscovery: FfiConverterRustBuffer<Discover
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFilterProblem: FfiConverterRustBuffer<FilterProblem?> {
+    override fun read(buf: ByteBuffer): FilterProblem? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFilterProblem.read(buf)
+    }
+
+    override fun allocationSize(value: FilterProblem?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFilterProblem.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FilterProblem?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFilterProblem.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeInboxCategory: FfiConverterRustBuffer<InboxCategory?> {
     override fun read(buf: ByteBuffer): InboxCategory? {
         if (buf.get().toInt() == 0) {
@@ -24156,6 +24639,34 @@ public object FfiConverterSequenceTypeLabelCount: FfiConverterRustBuffer<List<La
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeLabelCount.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeMailFilter: FfiConverterRustBuffer<List<MailFilter>> {
+    override fun read(buf: ByteBuffer): List<MailFilter> {
+        val len = buf.getInt()
+        return List<MailFilter>(len) {
+            FfiConverterTypeMailFilter.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<MailFilter>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeMailFilter.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<MailFilter>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeMailFilter.write(it, buf)
         }
     }
 }
