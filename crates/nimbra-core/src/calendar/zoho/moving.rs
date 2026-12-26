@@ -130,7 +130,8 @@ impl Zoho {
         let data = made(draft);
         let path = format!("/calendars/{}/events", segment(calendar));
         let answer = self.change("POST", &path, &data)?;
-        self.changed(calendar, &answer).map_err(|_| Unsure.into())
+        let copy = self.changed(calendar, &answer).map_err(|_| Unsure)?;
+        Ok(self.with_kept(copy, draft, &answer))
     }
 }
 

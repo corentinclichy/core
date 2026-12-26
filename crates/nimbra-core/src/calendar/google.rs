@@ -268,6 +268,14 @@ impl Google {
         Ok(known)
     }
 
+    fn with_kept(&self, made: Event, draft: &Draft, answer: &Value) -> Event {
+        let listed = answer["attendees"].as_array();
+        let listed = listed.filter(|_| answer["attendeesOmitted"] != true);
+        let listed: Option<Vec<String>> =
+            listed.map(|all| all.iter().map(|guest| text(&guest["email"])).collect());
+        super::with_kept(made, draft, &self.0.email, listed.as_deref())
+    }
+
     /// The first time of the repeating event `id`, just made.
     fn first_of(&self, calendar: &str, id: &str, start: When) -> Option<Event> {
         let (from, to) = around_first(start);
@@ -610,6 +618,10 @@ impl Google {
             self.change_whole(&whole, "all", &body, is_done)?;
         }
         let first = self.first_of(&event.calendar, &event.id, draft.start);
+        let first = first.map(|first| Event {
+            guests: draft.guests.clone(),
+            ..first
+        });
         Ok(first.unwrap_or_else(|| Event {
             title: draft.title.clone(),
             start: draft.start,
@@ -1007,12 +1019,19 @@ impl Provider for Google {
             answer => answer?,
         };
         let event = self.readable(calendar, &answer)?;
+        let event = self.with_kept(event, draft, &answer);
         if draft.repeat.is_none() {
             return Ok(event);
         }
         // What was made is the whole series: a change to it would be one to every time.
         let first = self.first_of(calendar, &event.id, draft.start);
-        Ok(first.unwrap_or(event))
+        Ok(match first {
+            Some(first) => Event {
+                guests: event.guests,
+                ..first
+            },
+            None => event,
+        })
     }
 
     fn repeats(&self, event: &Event) -> Result<Repeats> {
@@ -1057,7 +1076,11 @@ impl Provider for Google {
                 &version(&now),
                 Some(&self.changed(&event.calendar, &changes, &now)?),
             )?;
-            self.again(event, &answer)
+            let made = self.again(event, &answer)?;
+            Ok(match changes.change_guests() {
+                true => self.with_kept(made, draft, &answer),
+                false => made,
+            })
         })
     }
 
@@ -1605,6 +1628,24 @@ mod tests {
         assert_eq!(log[1].json()["id"], "0a1b2c3d");
         assert!(log[2].path.ends_with("/0a1b2c3d"));
         assert!(log[3].path.contains("/instances?"));
+    }
+
+    #[test]
+    fn a_room_invited_by_its_address_is_not_taken_for_left_out() {
+        let mut draft = draft();
+        draft.guests[0].email = "room@resource.example.com".into();
+        let server = Server::start(&["www.googleapis.com"]);
+        server.handle(|asked| {
+            let mut made = invited();
+            made["attendees"] = asked.json()["attendees"].clone();
+            made["attendees"][0]["resource"] = json!(true);
+            made["attendees"][1]["self"] = json!(true);
+            Some(Reply::json(200, &made))
+        });
+        draft.repeat = None;
+        let made = google().create("ana@example.com", &draft).unwrap();
+        assert_eq!(made.guests.len(), 1);
+        assert_eq!(made.guests[0].email, draft.guests[0].email);
     }
 
     #[test]

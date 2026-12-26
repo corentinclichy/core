@@ -138,6 +138,13 @@ impl Microsoft {
         }
     }
 
+    fn with_kept(&self, made: Event, draft: &Draft, answer: &Value) -> Event {
+        let address = |guest: &Value| text(&guest["emailAddress"]["address"]);
+        let listed = answer["attendees"].as_array();
+        let listed: Option<Vec<String>> = listed.map(|all| all.iter().map(address).collect());
+        super::with_kept(made, draft, &self.0.email, listed.as_deref())
+    }
+
     /// The first time of the repeating event `id`, just made.
     fn first_of(&self, calendar: &str, id: &str, start: When) -> Option<Event> {
         let (from, to) = around_first(start);
@@ -590,7 +597,11 @@ impl Microsoft {
             self.can_write(&changes, &now, &known)?;
             let body = changed(&changes, &now);
             let answer = self.ask_as_read("PATCH", id, &now, Some(&body))?;
-            self.readable(&event.calendar, &answer)
+            let made = self.readable(&event.calendar, &answer)?;
+            Ok(match changes.change_guests() {
+                true => self.with_kept(made, draft, &answer),
+                false => made,
+            })
         })
     }
 
@@ -932,6 +943,10 @@ impl Microsoft {
             self.change_as_read(&id, &now, &body, is_done)?;
         }
         let first = self.first_of(&event.calendar, &id, draft.start);
+        let first = first.map(|first| Event {
+            guests: draft.guests.clone(),
+            ..first
+        });
         Ok(first.unwrap_or_else(|| Event {
             title: draft.title.clone(),
             start: draft.start,
@@ -1367,18 +1382,28 @@ impl Provider for Microsoft {
             // Asked for again, or not answered twice: whether it was made is looked at. Told
             // that it was not, the user would make it once more, and invite everyone again.
             Err(error) if error.is::<Unsure>() || error.is::<Changed>() => {
-                let found = self.made_from(calendar, draft);
-                return found.ok_or_else(|| Unsure.into());
+                let found = self.made_from(calendar, draft).ok_or(Unsure)?;
+                return Ok(Event {
+                    guests: draft.guests.clone(),
+                    ..found
+                });
             }
             answer => answer?,
         };
         let event = self.readable(calendar, &answer)?;
+        let event = self.with_kept(event, draft, &answer);
         if draft.repeat.is_none() {
             return Ok(event);
         }
         // What was made is the whole series: a change to it would be one to every time.
         let first = self.first_of(calendar, &event.id, draft.start);
-        Ok(first.unwrap_or(event))
+        Ok(match first {
+            Some(first) => Event {
+                guests: event.guests,
+                ..first
+            },
+            None => event,
+        })
     }
 
     fn repeats(&self, event: &Event) -> Result<Repeats> {

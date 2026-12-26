@@ -76,7 +76,8 @@ impl Microsoft {
             },
             answer => answer?,
         };
-        self.readable(calendar, &answer).map_err(|_| Unsure.into())
+        let copy = self.readable(calendar, &answer).map_err(|_| Unsure)?;
+        Ok(self.with_kept(copy, draft, &answer))
     }
 
     /// The event `draft` was made into, by the name it was asked for by.

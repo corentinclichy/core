@@ -475,6 +475,40 @@ fn knows_who_loses(event: &Event, now: &[Guest], times: Times) -> Result<()> {
     }
 }
 
+/// The guests of `draft` once it is saved, without those its provider left out. `listed` has
+/// every address in its answer, or is `None` when that does not say who is invited: all are
+/// taken to be there then. So are they when someone they do not name is listed: it can be one
+/// of them, by another address.
+fn guests_kept(draft: &Draft, own: &str, listed: Option<&[String]>) -> Vec<Guest> {
+    let Some(listed) = listed else {
+        return draft.guests.clone();
+    };
+    let is_named = |email: &String| {
+        let mut guests = draft.guests.iter();
+        same_address(email, own) || guests.any(|guest| same_address(&guest.email, email))
+    };
+    if !listed.iter().all(is_named) {
+        return draft.guests.clone();
+    }
+    let is_there = |guest: &&Guest| {
+        let mut listed = listed.iter();
+        same_address(&guest.email, own) || listed.any(|email| same_address(email, &guest.email))
+    };
+    draft.guests.iter().filter(is_there).cloned().collect()
+}
+
+/// `made`, an event just saved as `draft`, with the guests who are in its provider's answer in
+/// a way that is not read as one, such as a room.
+fn with_kept(made: Event, draft: &Draft, own: &str, listed: Option<&[String]>) -> Event {
+    let mut guests = made.guests;
+    for guest in guests_kept(draft, own, listed) {
+        if !guests.iter().any(|g| same_address(&g.email, &guest.email)) {
+            guests.push(guest);
+        }
+    }
+    Event { guests, ..made }
+}
+
 fn same_address(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
@@ -516,7 +550,8 @@ pub trait Provider: Send + Sync {
     fn search(&self, calendar: &str, asked: &search::Asked) -> Result<search::Found>;
 
     /// Makes an event. Its guests get their invitation from the provider. Of a repeating one,
-    /// its first time is returned: on the first day it repeats on from its start.
+    /// its first time is returned: on the first day it repeats on from its start. A guest that
+    /// the provider left out is not in it: all others are, also when it does not say who is.
     /// `NotAllowed` for a repeat the provider cannot keep (`Repeat::fits`).
     fn create(&self, calendar: &str, draft: &Draft) -> Result<Event>;
 
@@ -527,6 +562,8 @@ pub trait Provider: Send + Sync {
     /// reason of the series' own, and `series::HalfDone` when only half of it could be. With
     /// `draft.was`, how it repeats changes too: an event that is there once becomes a series,
     /// and one of a series that repeats no more is its last time, those before it staying.
+    /// Someone just invited that the provider left out is not in what is returned, where it
+    /// says so: Google and Microsoft are not asked for a series, nor Zoho for a part of one.
     fn update(&self, event: &Event, draft: &Draft, times: Times) -> Result<Event>;
 
     /// How `event` repeats, to show it and to change it (`Draft::was`).

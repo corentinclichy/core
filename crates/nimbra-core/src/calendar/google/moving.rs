@@ -224,7 +224,8 @@ impl Google {
             },
             answer => answer?,
         };
-        self.readable(calendar, &answer).map_err(|_| Unsure.into())
+        let copy = self.readable(calendar, &answer).map_err(|_| Unsure)?;
+        Ok(self.with_kept(copy, draft, &answer))
     }
 }
 

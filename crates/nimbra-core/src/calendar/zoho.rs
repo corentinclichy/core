@@ -444,6 +444,60 @@ impl Zoho {
     }
 }
 
+impl Zoho {
+    /// The guests of `draft`, just saved, without those Zoho left out: it says nothing of an
+    /// address that is the user's own there too, and invites nobody. An answer that lacks
+    /// someone can be one that does not say it all: the event is read `again`, and what cannot
+    /// be read is not taken for a no.
+    fn kept(
+        &self,
+        draft: &Draft,
+        answer: &Value,
+        again: impl FnOnce() -> Result<Value>,
+    ) -> Vec<Guest> {
+        let kept = |listed: Option<&[String]>| super::guests_kept(draft, &self.0.email, listed);
+        let said = listed_in(answer);
+        if said.is_some() && kept(said.as_deref()).len() == draft.guests.len() {
+            return draft.guests.clone();
+        }
+        match again() {
+            Ok(item) if item["uid"].is_string() && !is_deleted(&item) => {
+                kept(Some(&listed_in(&item).or(said).unwrap_or_default()))
+            }
+            _ => draft.guests.clone(),
+        }
+    }
+
+    /// The same for all of the series that was `item`: one still as it was then is not read
+    /// as it is now.
+    fn kept_in_series(&self, event: &Event, draft: &Draft, item: &Value) -> Vec<Guest> {
+        self.kept(draft, &Value::Null, || {
+            let now = self.series(event)?;
+            match number(&now["etag"]) == number(&item["etag"]) {
+                true => Err(Unsure.into()),
+                false => Ok(now),
+            }
+        })
+    }
+
+    /// `made`, a new event as Zoho `answer`ed, with its guests.
+    fn with_kept(&self, made: Event, draft: &Draft, answer: &Value) -> Event {
+        if draft.guests.is_empty() {
+            return made;
+        }
+        let guests = self.kept(draft, &answer["events"][0], || self.alone(&made, None));
+        Event { guests, ..made }
+    }
+}
+
+/// The address of everyone in `item`. `None` when it names nobody at all.
+fn listed_in(item: &Value) -> Option<Vec<String>> {
+    let invited = item["attendees"].as_array().into_iter().flatten();
+    let listed = invited.chain(in_groups(item));
+    let listed: Vec<String> = listed.map(|guest| text(&guest["email"])).collect();
+    (!listed.is_empty()).then_some(listed)
+}
+
 /// The one of `whole`, events listed as wholes, that `item` is a time of.
 fn whole_of<'a>(whole: &'a [Value], item: &Value) -> Option<&'a Value> {
     let is_alone = is_changed_alone(item);
@@ -784,7 +838,10 @@ impl Zoho {
             end: draft.end,
             place: draft.place.clone(),
             notes: draft.notes.clone(),
-            guests: draft.guests.clone(),
+            guests: match times == Times::All && !changes.invited.is_empty() {
+                true => self.kept_in_series(event, draft, &item),
+                false => draft.guests.clone(),
+            },
             reminder: draft.reminder,
             free: draft.free,
             marked_private: draft.marked_private,
@@ -935,9 +992,15 @@ impl Zoho {
                 tell(&mut data, is_heard);
                 data["etag"] = etag;
                 change_whole(method, &data, rule.as_ref(), &wanted)?;
+                let guests = match (changes.invited.is_empty(), &rule) {
+                    (true, _) => draft.guests.clone(),
+                    (_, Some(_)) => self.kept_in_series(event, draft, &item),
+                    (_, None) => self.kept(draft, &Value::Null, || self.alone(event, None)),
+                };
                 if rule.is_none() {
                     return Ok(Event {
                         id: event.uid.clone(),
+                        guests,
                         ..written(None, plan.times)
                     });
                 }
@@ -946,7 +1009,10 @@ impl Zoho {
                 } else {
                     (draft.start, draft.end)
                 };
-                Ok(written(event.series.clone(), shown))
+                Ok(Event {
+                    guests,
+                    ..written(event.series.clone(), shown)
+                })
             }
             Anew::New(repeat) => {
                 let zone = zone_of(&item, whole.start)?;
@@ -986,6 +1052,7 @@ impl Zoho {
             let read = self.read(&event.calendar, now);
             has_rule(now, &rule) && read.is_some_and(|read| series::has_all(event, draft, &read))
         };
+        let mut guests = draft.guests.clone();
         if !is_done(&alone) {
             let (known, now) = self.now(event, None)?;
             let is_single = super::moving::is_blank(&alone["rrule"]) && known.series.is_none();
@@ -1014,6 +1081,9 @@ impl Zoho {
                 is_done,
                 || self.change(method, &Self::path(&event.calendar, &event.uid), &data),
             )?;
+            if !changes.invited.is_empty() {
+                guests = self.kept_in_series(event, draft, &alone);
+            }
         }
         Ok(Event {
             id: format!("{}\n{}", event.uid, stamp(draft.start)),
@@ -1022,7 +1092,7 @@ impl Zoho {
             end: draft.end,
             place: draft.place.clone(),
             notes: draft.notes.clone(),
-            guests: draft.guests.clone(),
+            guests,
             reminder: draft.reminder,
             free: draft.free,
             marked_private: draft.marked_private,
@@ -1305,9 +1375,17 @@ impl Provider for Zoho {
                         && event.title == one_line(&draft.title)
                         && (event.start, event.end) == (draft.start, draft.end)
                 })
+                .map(|made| Event {
+                    guests: draft.guests.clone(),
+                    ..made
+                })
                 .ok_or(error)
             }
-            answer => self.changed(calendar, &answer?),
+            answer => {
+                let answer = answer?;
+                let made = self.changed(calendar, &answer)?;
+                Ok(self.with_kept(made, draft, &answer))
+            }
         }
     }
 
@@ -1387,7 +1465,10 @@ impl Provider for Zoho {
                 can_set_free: known.can_set_free,
                 can_set_private: known.can_set_private,
                 guests: match changes.change_guests() {
-                    true => draft.guests.clone(),
+                    true if changes.invited.is_empty() => draft.guests.clone(),
+                    true => self.kept(draft, &answer["events"][0], || {
+                        self.alone(event, event.original)
+                    }),
                     false => known.guests,
                 },
                 reminder: changes.reminder.unwrap_or(known.reminder),
@@ -2591,6 +2672,133 @@ mod tests {
         );
         assert_eq!(data["notify_attendee"], 1);
         assert_eq!(data["attendees"][0]["email"], "zoe@example.com");
+    }
+
+    const HOME: &str = "ana@home.example";
+
+    /// An event of the user's, or a series, as Zoho keeps it: without `HOME`, an address that
+    /// is theirs there too. It answers a change with whoever is there, or `says` nothing of them.
+    fn leaves_home_out(server: &Server, mut item: Value, says: bool) -> Event {
+        item["role"] = json!("organizer");
+        item["organizer"] = json!("ana@example.com");
+        item.as_object_mut().unwrap().remove("attendees");
+        let event = zoho().read("c", &item).unwrap();
+        let kept = std::sync::Mutex::new(item);
+        server.handle(move |asked| {
+            let mut kept = kept.lock().unwrap();
+            let is_change = asked.method != "GET";
+            if is_change {
+                let mut invited = eventdata(asked)["attendees"].clone();
+                if let Some(all) = invited.as_array_mut() {
+                    all.retain(|guest| guest["email"] != HOME);
+                }
+                kept["etag"] = json!(number(&kept["etag"]).unwrap() + 1);
+                // With nobody left, Zoho does not name the list at all.
+                kept["attendees"] = match super::super::moving::is_blank(&invited) {
+                    true => Value::Null,
+                    false => invited,
+                };
+            }
+            let mut answer = kept.clone();
+            if is_change && !says {
+                answer["attendees"] = Value::Null;
+            }
+            Some(Reply::json(200, &json!({"events": [answer]})))
+        });
+        event
+    }
+
+    fn single() -> Value {
+        let mut item = repeating();
+        for name in ["rrule", "recurrenceid"] {
+            item.as_object_mut().unwrap().remove(name);
+        }
+        item
+    }
+
+    fn inviting(event: &Event, people: &[&str]) -> Draft {
+        let guest = |email: &&str| Guest {
+            email: email.to_string(),
+            ..Guest::default()
+        };
+        Draft {
+            guests: people.iter().map(guest).collect(),
+            ..Draft::of(event)
+        }
+    }
+
+    fn emails(event: &Event) -> Vec<&str> {
+        event.guests.iter().map(|g| g.email.as_str()).collect()
+    }
+
+    #[test]
+    fn a_guest_zoho_leaves_out_is_not_said_to_be_invited() {
+        const ZOE: &str = "zoe@example.com";
+        let server = Server::start(&["calendar.zoho.com"]);
+        for says in [true, false] {
+            for (asked, there) in [(&[HOME][..], &[][..]), (&[HOME, ZOE], &[ZOE])] {
+                let event = leaves_home_out(&server, single(), says);
+                let draft = inviting(&event, asked);
+                let made = zoho().create("c", &draft).unwrap();
+                assert_eq!(emails(&made), there, "made, {says}");
+
+                let event = leaves_home_out(&server, single(), says);
+                let changed = zoho().update(&event, &draft, Times::This).unwrap();
+                assert_eq!(emails(&changed), there, "changed, {says}");
+
+                let mut anew = draft.clone();
+                anew.was = Some(Repeats::Once);
+                anew.repeat = Some(Repeat::new(1, On::Weeks([1].into())));
+                let event = leaves_home_out(&server, single(), says);
+                let repeats = zoho().update(&event, &anew, Times::This).unwrap();
+                assert_eq!(emails(&repeats), there, "repeats, {says}");
+
+                for times in [Times::This, Times::All] {
+                    let event = leaves_home_out(&server, repeating(), says);
+                    let draft = inviting(&event, asked);
+                    let series = zoho().update(&event, &draft, times).unwrap();
+                    assert_eq!(emails(&series), there, "{times:?}, {says}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_guest_is_only_left_out_when_zoho_surely_says_so() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        let is_changed = std::sync::atomic::AtomicBool::new(false);
+        // The answer names nobody, and the event cannot be read after it.
+        server.handle(move |asked| {
+            let order = std::sync::atomic::Ordering::SeqCst;
+            if asked.method != "GET" {
+                is_changed.store(true, order);
+            } else if is_changed.load(order) {
+                return Some(Reply::status(404));
+            }
+            Some(Reply::json(200, &json!({"events": [single_mine()]})))
+        });
+        let event = zoho().read("c", &single_mine()).unwrap();
+        let draft = inviting(&event, &["zoe@example.com"]);
+        let changed = zoho().update(&event, &draft, Times::This).unwrap();
+        assert_eq!(emails(&changed), ["zoe@example.com"]);
+        let made = zoho().create("c", &draft).unwrap();
+        assert_eq!(emails(&made), ["zoe@example.com"]);
+        // A series read as it was before the change says nothing of who was invited.
+        let mut series = repeating();
+        series["role"] = json!("organizer");
+        series.as_object_mut().unwrap().remove("attendees");
+        let event = zoho().read("c", &series).unwrap();
+        server.handle(move |_| Some(Reply::json(200, &json!({"events": [series]}))));
+        let draft = inviting(&event, &["zoe@example.com"]);
+        let changed = zoho().update(&event, &draft, Times::All).unwrap();
+        assert_eq!(emails(&changed), ["zoe@example.com"]);
+    }
+
+    fn single_mine() -> Value {
+        let mut item = single();
+        item["role"] = json!("organizer");
+        item.as_object_mut().unwrap().remove("attendees");
+        item
     }
 
     #[test]
