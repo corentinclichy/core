@@ -308,11 +308,7 @@ fn step(
 ) -> Result<Step> {
     let now = progress(db)?;
     if now.done {
-        // Last, from what is kept: whether each thread has files (`settle_attachments`).
-        return Ok(match db.settle_attachments(SETTLE_A_STEP)? {
-            0 => Step::Done,
-            _ => Step::More,
-        });
+        return settle(db);
     }
     note_done(client, db)?;
     let background = |work: &mut dyn FnMut() -> Result<Step>| match hold {
@@ -340,7 +336,21 @@ fn step(
             )
         });
     }
-    background(&mut || keep_messages(client, db, passed))
+    match background(&mut || keep_messages(client, db, passed))? {
+        // Those left cannot be had: what is kept is settled all the same.
+        Step::Done => settle(db),
+        more => Ok(more),
+    }
+}
+
+/// The fill's last part, from what is kept: whether each thread has files
+/// (`settle_attachments`), and the index of their files (`settle_files`). Blocking (disk).
+fn settle(db: &MailStore) -> Result<Step> {
+    let settled = db.settle_attachments(SETTLE_A_STEP)? + db.settle_files(SETTLE_A_STEP)?;
+    Ok(match settled {
+        0 => Step::Done,
+        _ => Step::More,
+    })
 }
 
 /// Fetches and keeps the messages of the newest threads kept without them, as many as the

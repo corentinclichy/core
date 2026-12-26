@@ -10,12 +10,17 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **iOS and Android can have filters.** `Engine::filters`, `save_filter`, `delete_filter` and `move_filter` keep an account's; `filter_problem` says why one cannot be saved, `count_filter_matches` how many messages it matches now, and `apply_filter` does it to those. `check_for_changes` already sends new mail through them; `sweep_filters` catches up on what came while the app was closed. A settings backup carries them both ways, and `BackupReview` says how many are added (`filters`), move mail to Trash (`trash_filters`) or are left out (`filters_left_out`). Each device has its own. Thanks, [corentinclichy](https://github.com/corentinclichy).
 - **iOS and Android can have composer templates.** `Engine::templates`, `template_named`, `save_template`, `rename_template`, `delete_template` and `restore_template`; `TemplateError` says why one is refused. `BackupReview::templates` says how many a settings backup adds, and `templates_left_out` how many it cannot. Thanks, [corentinclichy](https://github.com/corentinclichy).
 - `listing::show_again` puts conversations let in back in the kept inbox lists, and `screener::changed` tells the Screener what the user did to mail that waits.
+- **An index of every file attached to kept mail.** `MailStore::files` lists them newest first, filtered by kind (`mail::FileKind`), sender and name, in any script; `file_kinds` and `file_senders` count them. Drafts, Trash and Spam are left out, and a file its replies carry again is listed once. Mail kept before is added by the background fill (`settle_files`), or by the app when it opens the list. `View::Files` names the list. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - `blocking::block_and_tell` says which conversations a block took from the inbox, and `blocking::put_back` puts them back.
 
 ### Changed
 
 - **Importing a settings backup on iOS and Android adds its filters**, which act on mail that comes from then on, some of them moving it to Trash (`BackupReview::trash_filters`). They were left out before.
 - Exporting the settings on iOS and Android fails when an account's filters cannot be read, rather than leaving them out without a word.
+
+### Breaking
+
+- `mail::View` has `Files`, so code that matches it must take it in. The Swift and Kotlin APIs are unchanged.
 
 ### Fixed
 
