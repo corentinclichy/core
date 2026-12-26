@@ -102,6 +102,7 @@ impl Microsoft {
             notes,
             page: item["webLink"].as_str().and_then(link),
             organizer,
+            made_by: None,
             guests,
             mine,
             can_change: mine && whole.is_none(),
@@ -1881,6 +1882,24 @@ mod tests {
         let mut log = server.log();
         log.retain(|asked| asked.method != "GET");
         log
+    }
+
+    #[test]
+    fn whole_days_are_sent_with_the_day_after_the_last() {
+        let server = Server::start(&["graph.microsoft.com"]);
+        server.handle(|_| Some(Reply::json(200, &invited())));
+        // The clocks change over the first ones in Europe, and over the others in America.
+        for (first, after) in [("2027-03-27", "2027-03-29"), ("2027-11-06", "2027-11-08")] {
+            let mut days = Draft::of(&microsoft().read("cal", &invited()).unwrap());
+            days.start = When::Day(first.parse().unwrap());
+            days.end = When::Day(after.parse().unwrap());
+            microsoft().create("cal", &days).unwrap();
+            let sent = sent(&server).pop().unwrap().json();
+            assert_eq!(sent["isAllDay"], true);
+            assert_eq!(sent["start"]["dateTime"], format!("{first}T00:00:00"));
+            assert_eq!(sent["end"]["dateTime"], format!("{after}T00:00:00"));
+            assert_eq!(sent["start"]["timeZone"], sent["end"]["timeZone"]);
+        }
     }
 
     #[test]

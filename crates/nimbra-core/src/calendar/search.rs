@@ -239,6 +239,7 @@ mod tests {
             notes: "Bring the BUDGET".into(),
             join: None,
             page: None,
+            made_by: None,
             organizer: Some(Guest {
                 email: "ana@example.com".into(),
                 name: "Ana Petrović".into(),

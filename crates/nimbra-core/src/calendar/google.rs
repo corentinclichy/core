@@ -64,6 +64,17 @@ impl Google {
             .take(MOST_GUESTS)
             .collect();
         let own = own(item);
+        let organizer = item["organizer"]
+            .is_object()
+            .then(|| person(&item["organizer"]));
+        // A program's address is read by nobody, and to the user there is nothing to ask.
+        let made_by = Some(person(&item["creator"])).filter(|who| {
+            organizer.as_ref().is_some_and(Guest::is_calendar)
+                && item["creator"]["self"] != true
+                && who.email.contains('@')
+                && !who.is_calendar()
+                && !who.email.ends_with(".gserviceaccount.com")
+        });
         let mine = item["organizer"]["self"] == true;
         // The whole of a repeating event, and none of its times.
         let whole = item["recurrence"].is_array().then(|| item["id"].as_str());
@@ -100,9 +111,8 @@ impl Google {
             place,
             notes,
             page: item["htmlLink"].as_str().and_then(link),
-            organizer: item["organizer"]
-                .is_object()
-                .then(|| person(&item["organizer"])),
+            organizer,
+            made_by,
             guests,
             mine,
             can_change: whole.is_none() && (mine || item["guestsCanModify"] == true),
@@ -829,7 +839,7 @@ fn as_the_others(item: &Value) -> bool {
 const REMINDERS: Way = Way {
     kind: "method",
     before: |one| u32::try_from(one["minutes"].as_u64()?).ok(),
-    popup: |minutes| json!({"method": "popup", "minutes": minutes}),
+    minutes: |minutes| json!(minutes),
 };
 
 impl Provider for Google {
@@ -1468,6 +1478,39 @@ mod tests {
     }
 
     #[test]
+    fn a_calendar_that_organises_is_not_written_to_but_who_made_the_event_is() {
+        let asked = |creator: Value| {
+            let mut item = invited();
+            item["organizer"] =
+                json!({"email": "c_12@group.calendar.google.com", "displayName": "Team"});
+            item["creator"] = creator;
+            let event = google().read("ana@example.com", &item).unwrap();
+            assert_eq!(event.organizer.as_ref().unwrap().name, "Team");
+            event
+                .to_ask()
+                .map(|who| (who.email.clone(), who.name.clone()))
+        };
+        let zoe = ("zoe@example.com".to_string(), "Zoe Martin".to_string());
+        let named = json!({"email": "zoe@example.com", "displayName": "Zoe Martin"});
+        assert_eq!(asked(named), Some(zoe));
+        for nobody in [
+            Value::Null,
+            json!({"displayName": "Zoe"}),
+            json!({"email": "ana@example.com", "self": true}),
+            json!({"email": "c_12@group.calendar.google.com"}),
+            json!({"email": "bot@rooms.iam.gserviceaccount.com"}),
+        ] {
+            assert_eq!(asked(nobody.clone()), None, "{nobody}");
+        }
+        // A person who organises is who is written to, whoever made it for them.
+        let mut item = invited();
+        item["creator"] = json!({"email": "zoe@example.com"});
+        let event = google().read("ana@example.com", &item).unwrap();
+        assert_eq!(event.to_ask().unwrap().email, "leo@example.com");
+        assert_eq!(event.made_by, None);
+    }
+
+    #[test]
     fn an_invitation_says_who_asked_and_that_it_waits_for_an_answer() {
         let event = google().read("ana@example.com", &invited()).unwrap();
         assert_eq!(event.title, "Roadmap");
@@ -1585,6 +1628,25 @@ mod tests {
         let mut log = server.log();
         log.retain(|asked| asked.method != "GET");
         log
+    }
+
+    #[test]
+    fn whole_days_are_sent_with_the_day_after_the_last() {
+        let server = Server::start(&["www.googleapis.com"]);
+        server.handle(|_| Some(Reply::json(200, &invited())));
+        // The clocks change over the first ones in Europe, and over the others in America.
+        for (first, after) in [("2027-03-27", "2027-03-29"), ("2027-11-06", "2027-11-08")] {
+            let days = Draft {
+                start: When::Day(first.parse().unwrap()),
+                end: When::Day(after.parse().unwrap()),
+                repeat: None,
+                ..draft()
+            };
+            google().create("ana@example.com", &days).unwrap();
+            let sent = sent(&server).pop().unwrap().json();
+            assert_eq!(sent["start"]["date"], first);
+            assert_eq!(sent["end"]["date"], after);
+        }
     }
 
     #[test]
@@ -1973,6 +2035,12 @@ mod tests {
         ] {
             assert_eq!(REMINDERS.with(&there, chosen), left);
         }
+        // An email that is the last one stays an email.
+        let last = json!([popup(10), email(5)]);
+        assert_eq!(REMINDERS.shown(&last), Some(5));
+        assert_eq!(REMINDERS.with(&last, Some(15)), [email(15), popup(10)]);
+        assert_eq!(REMINDERS.with(&last, Some(10)), [email(10), popup(10)]);
+        assert_eq!(REMINDERS.with(&json!([]), Some(15)), [popup(15)]);
         // Chosen twice, it is there once.
         let two = json!([popup(10), popup(60)]);
         assert_eq!(REMINDERS.with(&two, Some(60)), [popup(60)]);

@@ -188,6 +188,7 @@ mod tests {
             join: None,
             page: None,
             organizer: None,
+            made_by: None,
             guests: Vec::new(),
             mine: true,
             can_change: true,

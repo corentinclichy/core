@@ -191,6 +191,7 @@ impl Reader<'_> {
             notes,
             page: None,
             organizer,
+            made_by: None,
             guests: guests.take(MOST_GUESTS).collect(),
             mine,
             can_change: mine,

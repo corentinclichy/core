@@ -273,3 +273,18 @@ fn an_event_lasts_as_it_says_or_a_day() {
         None
     );
 }
+
+#[test]
+fn whole_days_are_written_with_the_day_after_the_last() {
+    // The clocks change over the first ones in Europe, and over the others in America.
+    for (first, after) in [("20270327", "20270329"), ("20271106", "20271108")] {
+        let day = |text| When::Day(NaiveDate::parse_from_str(text, "%Y%m%d").unwrap());
+        for zone in [chrono_tz::Europe::Paris, chrono_tz::America::New_York] {
+            for (name, text) in [("DTSTART", first), ("DTEND", after)] {
+                let line = line(name, day(text), zone);
+                assert!(line.is("VALUE", "DATE") && line.param("TZID").is_none());
+                assert_eq!(line.value, text);
+            }
+        }
+    }
+}

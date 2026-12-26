@@ -840,6 +840,44 @@ fn a_reminder_is_the_last_one_before_the_event() {
 }
 
 #[test]
+fn an_email_that_reminds_stays_one_at_another_time() {
+    let alarms = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\n\
+        BEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT5M\r\nATTENDEE:mailto:me@example.org\r\n\
+        ACKNOWLEDGED:20270101T000000Z\r\nEND:VALARM\r\n";
+    let (_server, kept) = server(false);
+    let provider = provider();
+    // Of the user's own: nobody else's meeting.
+    let mine = INVITED.replace("ORGANIZER;CN=Leo:mailto:leo@example.org\r\n", "");
+    keep(
+        &kept,
+        &mine.replace("END:VEVENT", &format!("{alarms}END:VEVENT")),
+    );
+    let event = on(&provider, WORK, 8);
+    assert_eq!(event.reminder, Some(5));
+    let draft = Draft {
+        reminder: Some(15),
+        ..Draft::of(&event)
+    };
+    let changed = provider.update(&event, &draft, Times::This).unwrap();
+    assert_eq!(changed.reminder, Some(10), "the other is the last one now");
+    let kept = kept.lock().unwrap();
+    let file = format!("{:?}", kept.files);
+    for there in [
+        "ACTION:EMAIL",
+        "TRIGGER:-PT15M",
+        "ACTION:DISPLAY",
+        "TRIGGER:-PT10M",
+        "ATTENDEE:mailto:me@",
+    ] {
+        assert!(file.contains(there), "{there} in {file}");
+    }
+    assert!(
+        !file.contains("ACKNOWLEDGED") && !file.contains("TRIGGER:-PT5M"),
+        "{file}"
+    );
+}
+
+#[test]
 fn busy_people_are_known_where_the_server_can_say() {
     let answer = "<c:schedule-response xmlns:c=\"urn:ietf:params:xml:ns:caldav\" xmlns:d=\"DAV:\">\
         <c:response><c:recipient><d:href>mailto:leo@example.org</d:href></c:recipient>\

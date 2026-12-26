@@ -310,8 +310,8 @@ pub(super) fn reminder(event: &Component, start: When) -> Option<u32> {
         .min()
 }
 
-/// Puts `chosen` in place of the reminder shown. With none chosen, none is left: another
-/// would still go off.
+/// Puts the reminder shown at `chosen`, told the way it was: an email stays an email. With
+/// none chosen, none is left: another would still go off.
 fn remind(event: &mut Component, start: When, chosen: Option<u32>) {
     let Some(minutes) = chosen else {
         return event.inside.retain(|inside| inside.name != "VALARM");
@@ -322,15 +322,24 @@ fn remind(event: &mut Component, start: When, chosen: Option<u32>) {
         .filter(|(_, inside)| inside.name == "VALARM")
         .filter_map(|(i, alarm)| Some((before(alarm, start)?, !is_shown(alarm), i)))
         .min();
+    let trigger = Line::new("TRIGGER", format!("-PT{minutes}M"));
     if let Some((_, _, at)) = last {
-        event.inside.remove(at);
+        let mut was = event.inside.remove(at);
+        if !was.is("ACTION", "DISPLAY") {
+            was.set(trigger);
+            // It has not gone off yet at its new time, and is no longer its calendar's own.
+            was.unset(&[
+                "ACKNOWLEDGED",
+                "X-APPLE-DEFAULT-ALARM",
+                "X-APPLE-LOCAL-DEFAULT-ALARM",
+            ]);
+            return event.inside.push(was);
+        }
     }
     let title = event.said("SUMMARY");
     let mut alarm = Component::new("VALARM");
     alarm.lines.push(Line::new("ACTION", "DISPLAY"));
-    alarm
-        .lines
-        .push(Line::new("TRIGGER", format!("-PT{minutes}M")));
+    alarm.lines.push(trigger);
     let title = if title.trim().is_empty() {
         "Reminder"
     } else {

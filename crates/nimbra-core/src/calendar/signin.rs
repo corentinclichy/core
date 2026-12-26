@@ -824,7 +824,7 @@ impl SignIn {
                 false => error,
             })?;
         if self.config.service == Service::Google && !allows(reply.scope.as_deref()) {
-            bail!("Google did not give access to the calendar. Sign in again and tick every box.");
+            return Err(super::Unticked.into());
         }
         let refresh = reply
             .refresh_token
@@ -1035,6 +1035,17 @@ mod tests {
         assert!(allows(Some(&all)));
         assert!(!allows(Some(GOOGLE_SCOPES[0])));
         assert!(!allows(None));
+        let server = Server::start(&["oauth2.googleapis.com"]);
+        server.handle(|_| {
+            Some(Reply::json(
+                200,
+                &serde_json::json!({"access_token": "a", "refresh_token": "r",
+                    "expires_in": 3600, "scope": GOOGLE_SCOPES[0]}),
+            ))
+        });
+        let (signing_in, _) = SignIn::start(config(Service::Google), None).unwrap();
+        let refused = signing_in.exchange("http://127.0.0.1:1/?code=c", "c");
+        assert!(refused.err().unwrap().is::<super::super::Unticked>());
         // Making calendars and seeing when guests are busy are asked for, and can be left out.
         let url = config(Service::Google).page_url("http://localhost:1", "v", "s1", None);
         let asked = param(&url.unwrap(), "scope").unwrap();

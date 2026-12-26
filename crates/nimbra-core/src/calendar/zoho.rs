@@ -300,6 +300,7 @@ impl Zoho {
             place,
             notes,
             page: item["viewEventURL"].as_str().and_then(link),
+            made_by: None,
             organizer: (!organizer.is_empty()).then(|| Guest {
                 answer: Answer::Yes,
                 email: organizer.clone(),
@@ -1255,7 +1256,7 @@ const REMINDERS: Way = Way {
         let minutes = number(&one["minutes"]).filter(|minutes| *minutes <= 0)?;
         u32::try_from(minutes.unsigned_abs()).ok()
     },
-    popup: |minutes| json!({"action": "popup", "minutes": -i64::from(minutes)}),
+    minutes: |minutes| json!(-i64::from(minutes)),
 };
 
 fn attendance(optional: bool) -> Value {
@@ -1614,8 +1615,8 @@ impl Provider for Zoho {
     }
 }
 
-/// `20170718T205000+0530`, `20170718T152000Z`, or `20170718` for a whole day. The same with
-/// its dashes and colons is read too.
+/// `20170718T205000+0530`, `20170718T152000Z`, or `20170718` for a whole day, `20170718Z` in
+/// the times people are busy. The same with its dashes and colons is read too.
 fn when(value: &Value, day: bool) -> Option<When> {
     let text = value.as_str()?;
     if let Ok(at) = DateTime::parse_from_rfc3339(text) {
@@ -1624,7 +1625,7 @@ fn when(value: &Value, day: bool) -> Option<When> {
             false => When::At(at.with_timezone(&Utc)),
         });
     }
-    if day || text.len() == 8 {
+    if day || text.trim_end_matches('Z').len() == 8 {
         return NaiveDate::parse_from_str(text.get(..8)?, "%Y%m%d")
             .ok()
             .map(When::Day);
@@ -1639,8 +1640,16 @@ fn when(value: &Value, day: bool) -> Option<When> {
         .map(|at| When::At(at.with_timezone(&Utc)))
 }
 
-/// What Zoho says of one person. Anything it does not call free is busy.
+/// What Zoho says of one person. Anything it does not call free is busy. It answers with
+/// nothing at all for someone who has nothing then, and says when it knows no calendar of
+/// theirs.
 fn busy_in(answer: &Value, asked: Span) -> Seen {
+    if answer.as_object().is_some_and(|said| said.is_empty()) {
+        return Seen::Busy(Vec::new());
+    }
+    if answer["NODATA"] == "nocal" {
+        return Seen::Hidden;
+    }
     let Some(times) = answer["freebusy"].as_array() else {
         return Seen::Unread;
     };
@@ -3136,6 +3145,29 @@ mod tests {
     }
 
     #[test]
+    fn an_email_that_reminds_stays_one_at_another_time() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        let mut item = repeating();
+        item["role"] = json!("organizer");
+        item["reminders"] = json!([
+            {"minutes": "-10", "action": "popup"}, {"minutes": "-5", "action": "email"}]);
+        let now = item.clone();
+        server.handle(move |_| Some(Reply::json(200, &json!({"events": [now]}))));
+        let event = zoho().read("c", &item).unwrap();
+        assert_eq!(event.reminder, Some(5));
+        let draft = Draft {
+            reminder: Some(15),
+            ..Draft::of(&event)
+        };
+        zoho().update(&event, &draft, Times::This).unwrap();
+        let (_, data) = sent(&server).pop().unwrap();
+        assert_eq!(
+            data["reminders"],
+            json!([{"minutes": -15, "action": "email"}, {"minutes": -10, "action": "popup"}])
+        );
+    }
+
+    #[test]
     fn an_answer_that_would_write_to_every_guest_is_not_given() {
         let server = Server::start(&["calendar.zoho.com"]);
         let event = zoho().read("c", &repeating()).unwrap();
@@ -3382,6 +3414,39 @@ mod tests {
     }
 
     #[test]
+    fn whole_days_are_taken_beside_hours_from_midnight_to_midnight_here() {
+        let answer = json!({"freebusy": [
+            {"startTime": "20270112T090000Z", "endTime": "20270112T100000Z", "fbtype": "busy"},
+            {"startTime": "20270106Z", "endTime": "20270108Z", "fbtype": "busy"}]});
+        let at = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
+        let asked = (at("2027-01-01T00:00:00Z"), at("2027-02-01T00:00:00Z"));
+        let midnight = |day: &str| super::super::midnight(day.parse().unwrap()).to_utc();
+        assert_eq!(
+            busy_in(&answer, asked),
+            Seen::Busy(vec![
+                (midnight("2027-01-06"), midnight("2027-01-08")),
+                (at("2027-01-12T09:00:00Z"), at("2027-01-12T10:00:00Z")),
+            ])
+        );
+    }
+
+    #[test]
+    fn nobody_known_is_hidden_nothing_taken_is_free_and_the_rest_is_unread() {
+        for (answer, seen) in [
+            (json!({"NODATA": "nocal"}), Seen::Hidden),
+            (json!({}), Seen::Busy(vec![])),
+            (json!({"freebusy": []}), Seen::Busy(vec![])),
+            (json!({"NODATA": "later"}), Seen::Unread),
+            (json!({"freebusy": {}}), Seen::Unread),
+            (json!({"error": "x"}), Seen::Unread),
+            (json!([]), Seen::Unread),
+            (Value::Null, Seen::Unread),
+        ] {
+            assert_eq!(busy_in(&answer, asked_span()), seen, "{answer}");
+        }
+    }
+
+    #[test]
     fn guests_are_asked_about_one_by_one_and_only_what_is_known_is_said() {
         let server = Server::start(&["calendar.zoho.com"]);
         server.handle(|asked| {
@@ -3396,7 +3461,7 @@ mod tests {
                         time("14", "15", "tentative")]}),
                 ),
                 path if path.contains("out") => Reply::status(400),
-                path if path.contains("odd") => Reply::json(200, &json!({})),
+                path if path.contains("odd") => Reply::json(200, &json!({"odd": true})),
                 _ => Reply::status(500),
             })
         });

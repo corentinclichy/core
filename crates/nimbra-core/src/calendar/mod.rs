@@ -100,6 +100,15 @@ pub struct Guest {
     pub optional: bool,
 }
 
+impl Guest {
+    /// Google's address of a calendar, which is the organizer of what is made in it, and
+    /// nobody: no one reads it. A room's (`@resource.`) is one to invite.
+    pub fn is_calendar(&self) -> bool {
+        let email = self.email.trim().to_ascii_lowercase();
+        email.ends_with("calendar.google.com") && !email.ends_with("@resource.calendar.google.com")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Calendar {
     /// The provider's id for it.
@@ -191,6 +200,9 @@ pub struct Event {
     /// Its page at the provider.
     pub page: Option<String>,
     pub organizer: Option<Guest>,
+    /// Who made it, when its organizer is a calendar: someone else, who can be written to.
+    #[serde(default)]
+    pub made_by: Option<Guest>,
     pub guests: Vec<Guest>,
     /// The user made it, or their calendar did: deleting it cancels it for everyone.
     pub mine: bool,
@@ -223,6 +235,15 @@ pub struct Event {
 }
 
 impl Event {
+    /// Who to write to about it: its organizer, or who made it when that is a calendar.
+    pub fn to_ask(&self) -> Option<&Guest> {
+        let organizer = self.organizer.as_ref()?;
+        match organizer.is_calendar() {
+            true => self.made_by.as_ref(),
+            false => Some(organizer),
+        }
+    }
+
     /// The user can move or edit it themselves.
     pub fn editable(&self, calendar: &Calendar) -> bool {
         calendar.writable && self.can_change && !self.private
@@ -754,6 +775,19 @@ impl std::fmt::Display for SignInAgain {
 }
 
 impl std::error::Error for SignInAgain {}
+
+/// The sign-in went through, without what the calendar needs: a box was left unticked on the
+/// provider's page.
+#[derive(Debug)]
+pub struct Unticked;
+
+impl std::fmt::Display for Unticked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The calendar was not allowed. Sign in again and tick every box.")
+    }
+}
+
+impl std::error::Error for Unticked {}
 
 /// The longest title or place, and notes, read of an event. They come from anyone who sends
 /// an invitation.

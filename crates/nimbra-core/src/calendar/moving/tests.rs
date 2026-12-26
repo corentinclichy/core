@@ -24,6 +24,7 @@ fn event() -> Event {
         notes: "Bring\nthe card".into(),
         join: None,
         page: None,
+        made_by: None,
         organizer: None,
         guests: Vec::new(),
         mine: true,
