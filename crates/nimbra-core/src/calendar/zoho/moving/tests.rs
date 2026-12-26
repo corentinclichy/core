@@ -147,7 +147,7 @@ fn moving(item: Value, loses: fn(&mut Value), patches: u16) -> Server {
             "PATCH" => {
                 assert!(asked.path.contains("/calendars/new/"));
                 let data = eventdata(asked);
-                assert_eq!(data["notify_attendee"], 0);
+                assert!(data.get("notify_attendee").is_none(), "nobody hears");
                 // Zoho takes away the reminders that are not said again.
                 item["reminders"] = json!([]);
                 for (name, value) in data.as_object().unwrap() {
@@ -200,7 +200,7 @@ fn every_reminder_the_move_took_is_written_again() {
         {"minutes": 5, "action": "email"}]);
     assert_eq!(
         patches(&server),
-        [json!({"uid": "05bc@zoho.com", "notify_attendee": 0, "reminders": all})]
+        [json!({"uid": "05bc@zoho.com", "reminders": all})]
     );
 }
 

@@ -87,7 +87,6 @@ impl Zoho {
                 return Ok(now);
             };
             data["uid"] = json!(moved.uid);
-            data["notify_attendee"] = json!(0);
             self.change("PATCH", &Self::path(&moved.calendar, &moved.uid), &data)?;
             let now = there()?;
             match taken(was, &now) {

@@ -468,7 +468,7 @@ fn a_whole_series_is_made_available_and_private_without_telling_anyone() {
     let draft = free_and_private(&event);
     let made = zoho().update(&event, &draft, Times::All).unwrap();
     assert!(made.free && made.marked_private);
-    let body = json!({"uid": "s1@zoho.com", "etag": 7, "notify_attendee": 0,
+    let body = json!({"uid": "s1@zoho.com", "etag": 7,
         "transparency": 1, "isprivate": true});
     assert_eq!(eventdata(&asked_to_change(&server)[0]), body);
 }
