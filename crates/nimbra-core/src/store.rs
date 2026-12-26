@@ -62,12 +62,14 @@ const EVERY_RECORD: &str = "";
 /// filed in Sent, those to send later, changes waiting for the connection, snoozes, and
 /// filters.
 /// Clearing the kept mail leaves them (by the start of their file's name).
-const ONLY_HERE: [&str; 9] = [
+const ONLY_HERE: [&str; 11] = [
     "sending-",
     "sent-copy-",
     "ok-sent-copy-",
     "scheduled.",
     "due-",
+    "apart-",
+    "goes-",
     "outbox.",
     "on-the-way.",
     "snoozed.",
@@ -240,6 +242,9 @@ pub struct Store {
     writer: Arc<Writer>,
     /// The key of the account's mail database (`mailstore`), made from this store's key.
     db_key: DbKey,
+    /// Every write fails, as on a full disk; reading and removing work.
+    #[cfg(any(test, feature = "test-support"))]
+    pub full: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The store's ChaCha20-Poly1305 key, shared by every handle on the store.
@@ -358,6 +363,8 @@ impl Store {
             cipher: cipher(&key),
             writer: Writer::global(),
             db_key: DbKey::from_store_key(&key),
+            #[cfg(any(test, feature = "test-support"))]
+            full: Default::default(),
         })
     }
 
@@ -391,6 +398,8 @@ impl Store {
             cipher: cipher(key),
             writer,
             db_key: DbKey::from_store_key(key),
+            #[cfg(any(test, feature = "test-support"))]
+            full: Default::default(),
         })
     }
 
@@ -402,6 +411,8 @@ impl Store {
             cipher: self.cipher.clone(),
             writer: self.writer.clone(),
             db_key: self.db_key.clone(),
+            #[cfg(any(test, feature = "test-support"))]
+            full: self.full.clone(),
         }
     }
 
@@ -419,6 +430,8 @@ impl Store {
             cipher: self.cipher.clone(),
             writer: self.writer.clone(),
             db_key: self.db_key.clone(),
+            #[cfg(any(test, feature = "test-support"))]
+            full: self.full.clone(),
         })
     }
 
@@ -481,6 +494,12 @@ impl Store {
             held.recv().ok();
         }));
         (store, release)
+    }
+
+    /// Its folder, for a test to make it one that cannot be written.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn temp_folder(&self) -> &Path {
+        &self.dir
     }
 
     /// Another store over the same folder and key, with nothing handed to its writer: what
@@ -547,6 +566,10 @@ impl Store {
     /// the header, then the plain record. `durable`: on disk, and its folder entry too where
     /// the system can say so, before this returns.
     fn write_sealed(&self, name: &str, mut file: Vec<u8>, durable: bool) -> Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.full.load(std::sync::atomic::Ordering::SeqCst) {
+            bail!("no space left");
+        }
         let path = self.path(name)?;
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|e| anyhow!("no secure random source: {e}"))?;
@@ -958,6 +981,19 @@ impl Store {
             Ok(()) => Ok(Some(file)),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    /// Whether someone has the claim of `name` now. Takes and leaves nothing.
+    pub(crate) fn is_claimed(&self, name: &str) -> Result<bool> {
+        match std::fs::File::open(self.path(name)?.with_extension("lock")) {
+            Ok(file) => match file.try_lock_shared() {
+                Ok(()) => Ok(false),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+                Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -1494,6 +1530,7 @@ mod tests {
             "snoozed",
             "sending-1",
             "sent-copy-1",
+            "apart-1",
             "filters",
         ];
         for name in kept.into_iter().chain(["view-inbox", "meta"]) {
