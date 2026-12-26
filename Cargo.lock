@@ -2378,6 +2378,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "chrono-tz",
+ "ego-tree",
  "flate2",
  "futures",
  "getrandom 0.4.4",

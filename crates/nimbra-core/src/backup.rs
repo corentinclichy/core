@@ -31,7 +31,7 @@ use crate::servers::Servers;
 use crate::settings::{
     AccountRef, AliasSource, AvatarSourceSetting, BadgeCount, CustomColors, MarkRead, NotifyAbout,
     PicturePlacement, PictureSize, SIGNATURES_PER_ACCOUNT, Settings, Signature, SignaturePicture,
-    Space, TextSize, ThemeChoice, ThemeColors, ZOOM_STEPS,
+    Space, Template, TextSize, ThemeChoice, ThemeColors, ZOOM_STEPS,
 };
 
 /// What the file says it is, so another JSON file is never taken for one.
@@ -101,6 +101,10 @@ pub struct Backup {
     /// file made before Spaces; importing it leaves this device's Spaces as they are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spaces: Vec<SpaceBackup>,
+    /// The composer's templates, in order (`Settings::templates`). Empty: none, or a file
+    /// made before templates; importing it leaves this device's as they are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub templates: Vec<Template>,
     /// What only one app keeps, by name, as that app wrote it: the app reads and checks it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub app: BTreeMap<String, serde_json::Value>,
@@ -165,13 +169,19 @@ impl Connection {
                     servers.imap.port,
                     servers.imap.security,
                 );
+                // With its own user name, when it has one.
+                let smtp_username = servers.smtp.username.take().unwrap_or_default();
                 servers.smtp = crate::servers::Server::new(
                     &servers.smtp.host,
                     servers.smtp.port,
                     servers.smtp.security,
-                );
+                )
+                .signing_in_as(&smtp_username);
                 servers.username = servers.username.trim().to_string();
-                if servers.check().is_err() || !login_ok(&servers.username) {
+                if servers.check().is_err()
+                    || !login_ok(&servers.username)
+                    || !login_ok(servers.smtp_username())
+                {
                     return None;
                 }
                 if oauth.as_deref().is_some_and(|o| !OAUTH.contains(&o)) {
@@ -683,6 +693,7 @@ pub fn export(settings: &Settings, app: BTreeMap<String, serde_json::Value>) -> 
         preferences: Preferences::of(settings),
         accounts,
         spaces,
+        templates: settings.templates.clone(),
         app,
     };
     Ok(serde_json::to_vec_pretty(&backup)?)
@@ -919,7 +930,26 @@ impl Backup {
             }
         }
         settings.migrate_spaces();
+        self.put_templates(settings);
         plan
+    }
+
+    /// Replaces this device's templates with the file's, when it has some: each cleaned and
+    /// held to what Settings allows, as one saved here is (`Settings::save_template`). A file
+    /// with none that can be kept leaves this device's as they are.
+    fn put_templates(&self, settings: &mut Settings) {
+        let mut read = Settings::default();
+        for template in &self.templates {
+            let _ = read.save_template(
+                &template.name,
+                "Untitled",
+                &template.subject,
+                &template.html,
+            );
+        }
+        if !read.templates.is_empty() {
+            settings.templates = read.templates;
+        }
     }
 
     /// Replaces this device's Spaces with the file's, when it has two or more: their names,
@@ -1168,6 +1198,58 @@ mod tests {
         into.switch_space(&work);
         round_trip(&from, &mut into);
         assert_eq!(into.active_space_id(), work);
+    }
+
+    #[test]
+    fn templates_come_back_and_a_file_without_them_leaves_the_ones_here() {
+        let mut from = set_up();
+        from.save_template("Hi", "Untitled", "Hello", "<p>Hi <b>you</b></p>")
+            .unwrap();
+        let mut into = set_up();
+        into.save_template("Mine", "Untitled", "", "<p>m</p>")
+            .unwrap();
+        round_trip(&from, &mut into);
+        assert_eq!(into.templates.len(), 1);
+        assert_eq!(into.templates[0].name, "Hi");
+        assert_eq!(into.templates[0].subject, "Hello");
+        assert_eq!(into.templates[0].html, from.templates[0].html);
+        let none = set_up();
+        round_trip(&none, &mut into);
+        assert_eq!(into.templates[0].name, "Hi");
+        // Edited by hand: cleaned as one saved here is.
+        let mut backup = Backup::read(&export(&from, BTreeMap::new()).unwrap()).unwrap();
+        backup.templates[0].html = "<p>ok</p><script>x()</script>".into();
+        backup.templates.push(Template::default());
+        backup.apply(&mut into);
+        assert_eq!(into.templates.len(), 1);
+        assert!(!into.templates[0].html.contains("script"));
+        // None that can be kept: the ones here stay.
+        backup.templates = vec![Template::default()];
+        backup.apply(&mut into);
+        assert_eq!(into.templates.len(), 1);
+        assert_eq!(into.templates[0].name, "Hi");
+    }
+
+    #[test]
+    fn the_largest_templates_and_pictures_come_back() {
+        let mut from = set_up();
+        let big = format!(
+            "<p>{}</p>",
+            "\"".repeat(crate::settings::MAX_TEMPLATE_BYTES / 8)
+        );
+        let picture = "<img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==\">";
+        from.save_template("A", "Untitled", "", &big).unwrap();
+        from.save_template("P", "Untitled", "", picture).unwrap();
+        from.save_template("B", "Untitled", "", &big).unwrap();
+        let mut into = set_up();
+        round_trip(&from, &mut into);
+        let kept = |s: &Settings| {
+            s.templates
+                .iter()
+                .map(|t| (t.name.clone(), t.html.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(&into), kept(&from));
     }
 
     #[test]
@@ -1511,7 +1593,8 @@ mod tests {
             username: "cy".into(),
             imap: crate::servers::Server::new("127.0.0.1", 1143, Security::StartTls)
                 .trusting("ab12cd34"),
-            smtp: crate::servers::Server::new("smtp.example.org", 465, Security::Tls),
+            smtp: crate::servers::Server::new("smtp.example.org", 465, Security::Tls)
+                .signing_in_as("relay-user"),
         });
         imap.set_nickname("Bridge");
         let mut microsoft = account("d1", "di@outlook.example");
@@ -1568,6 +1651,9 @@ mod tests {
         assert_eq!(servers.imap.security, Security::StartTls);
         // A certificate is trusted on the device that trusted it, never from a file.
         assert_eq!(servers.imap.certificate, None);
+        // Its outgoing server signs in apart still, with a password of its own.
+        assert!(servers.smtp_has_own_login());
+        assert_eq!(servers.smtp_username(), "relay-user");
         assert_eq!(cy.nickname, "Bridge");
         let di = find("di@outlook.example");
         assert_eq!(di.oauth.as_deref(), Some("microsoft"));
@@ -1582,6 +1668,26 @@ mod tests {
         assert_eq!(plan.accounts.len(), 5);
         assert!(plan.added.is_empty());
         assert_eq!(into.accounts.len(), 5);
+    }
+
+    #[test]
+    fn an_outgoing_servers_own_name_from_a_file_is_checked() {
+        let read = |name: serde_json::Value| {
+            let connection =
+                Connection::of(every_kind().accounts.iter().find(|a| a.id == "c1").unwrap());
+            let mut file = serde_json::to_value(connection).unwrap();
+            file["servers"]["smtp"]["username"] = name;
+            let read: Connection = serde_json::from_value(file).unwrap();
+            read.checked().map(|connection| match connection {
+                Connection::Servers { servers, .. } => servers.smtp.username,
+                _ => panic!("not its servers"),
+            })
+        };
+        assert_eq!(read(" relay ".into()), Some(Some("relay".into())));
+        // Blank is none, as when typed.
+        assert_eq!(read("  ".into()), Some(None));
+        assert_eq!(read("relay\r\nRCPT".into()), None);
+        assert_eq!(read("r".repeat(MAX_LOGIN + 1).into()), None);
     }
 
     #[test]
