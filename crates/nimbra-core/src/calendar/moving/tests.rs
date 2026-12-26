@@ -235,6 +235,18 @@ fn a_copy_that_lacks_something_leaves_the_event_where_it_was() {
         assert!(matches!(error.downcast_ref(), Some(Halfway::Both(_))));
         assert!(from.changes().is_empty());
     }
+    // Whether the user is available cannot be said there: nothing is lost.
+    let to = Told {
+        copies: Some(|copy| {
+            copy.free = !copy.free;
+            copy.can_set_free = false;
+            Ok(())
+        }),
+        ..Told::default()
+    };
+    let from = Told::default();
+    assert!(copied(&from, &to).is_ok());
+    assert_eq!(from.changes(), ["delete"]);
     // Spaces kept otherwise are nothing lost.
     let to = Told {
         copies: Some(|copy| {

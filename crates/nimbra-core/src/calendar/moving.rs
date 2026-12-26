@@ -136,12 +136,21 @@ pub fn relocate(
     }
     if way == Way::Moved {
         let moved = from.move_to(event, calendar)?;
-        let draft = Draft {
+        let mut draft = Draft {
             key: String::new(),
             ..draft.clone()
         };
         if draft == Draft::of(event) {
             return Ok(moved);
+        }
+        // Reminded as its calendar's others are, it is by the other calendar's now: that is
+        // no change of the user's.
+        if draft.reminder == event.reminder {
+            draft.reminder = moved.reminder;
+        }
+        // Nor is what only one of the calendars says of the user being available.
+        if draft.free == event.free {
+            draft.free = moved.free;
         }
         // Guests invited with the same save hear of it once it is where it stays.
         return from
@@ -185,7 +194,8 @@ fn has_all(copy: &Event, draft: &Draft) -> bool {
         && copy.place == one_line(&draft.place)
         && words(&copy.notes) == words(&draft.notes)
         && copy.reminder == draft.reminder
-        && copy.free == draft.free
+        // Where that cannot be said, it is nothing the copy lost.
+        && (copy.free == draft.free || !copy.can_set_free)
         && copy.marked_private == draft.marked_private
 }
 

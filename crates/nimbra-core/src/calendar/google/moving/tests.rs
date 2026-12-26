@@ -176,7 +176,10 @@ fn a_repeating_event_moves_whole_unless_one_of_its_times_has_guests() {
     let mut met = one_time();
     met["attendees"] = json!([{"email": "leo@example.com"}]);
     assert_eq!(ways(met).moved, Some(Stays::Guests));
-    let server = serve(|_| Reply::json(200, &alone()));
+    let server = serve(|asked| match asked.path.contains("iCalUID=") {
+        true => Reply::json(200, &json!({"items": [alone()]})),
+        false => Reply::json(200, &alone()),
+    });
     let moved = google().moved(&event, "team").unwrap();
     assert!(sent(&server)[0].path.contains("/events/e1/move?"));
     // This time of it is what is changed after.
@@ -190,6 +193,7 @@ fn a_move_whose_answer_got_lost_is_looked_for_and_not_asked_again() {
     for (there, is_moved) in [(200, true), (404, false), (500, false)] {
         let server = serve(move |asked| match (asked.method.as_str(), there) {
             ("POST", _) => Reply::status(502),
+            _ if !asked.path.contains("/team/") => Reply::json(200, &alone()),
             (_, 200) => Reply::json(200, &alone()),
             _ => Reply::status(there),
         });
@@ -198,7 +202,7 @@ fn a_move_whose_answer_got_lost_is_looked_for_and_not_asked_again() {
             Err(error) => assert!(!is_moved && error.is::<Unsure>(), "{there}"),
         }
         assert_eq!(sent(&server).len(), 1);
-        assert!(server.log()[1].path.contains("/calendars/team/events/e1"));
+        assert!(server.log()[2].path.contains("/calendars/team/events/e1"));
     }
 }
 
@@ -233,4 +237,196 @@ fn a_copy_whose_answer_got_lost_is_found_by_its_own_id_or_not_at_all() {
     let server = serve(|_| Reply::status(403));
     let refused = google().copied("team", &draft(&event)).unwrap_err();
     assert!(refused.is::<NotAllowed>() && sent(&server).len() == 1);
+}
+
+/// Google with `items` on the first calendar, the whole of a series first. Moved, they are on
+/// the other as `loses` leaves them. A change there is answered with `patches`, and made when
+/// that is 200. The other calendar gives its events a reminder an hour before.
+fn moving(items: Vec<Value>, loses: fn(&mut Value), patches: u16) -> Server {
+    let there = std::sync::Mutex::new(items);
+    let is_moved = std::sync::atomic::AtomicBool::new(false);
+    serve(move |asked| {
+        let mut there = there.lock().unwrap();
+        let path = asked.path.split('?').next().unwrap();
+        if path.contains("/calendarList/") {
+            let usual = json!([{"method": "popup", "minutes": 60}]);
+            return Reply::json(200, &json!({"defaultReminders": usual}));
+        }
+        if asked.method == "POST" {
+            assert!(path.ends_with("/events/e1/move"));
+            there.iter_mut().for_each(loses);
+            is_moved.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Reply::json(200, &there[0]);
+        }
+        let is_there = is_moved.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(path.contains("/calendars/team/"), is_there, "{path}");
+        if path.ends_with("/events") {
+            return Reply::json(200, &json!({"items": *there}));
+        }
+        let id = path.rsplit('/').next().unwrap();
+        let Some(item) = there.iter_mut().find(|item| item["id"] == id) else {
+            return Reply::status(404);
+        };
+        if asked.method == "PATCH" {
+            // The title is no part of what the move takes.
+            let is_put_back = asked.json()["summary"].is_null();
+            assert!(!is_put_back || asked.path.ends_with("?sendUpdates=none"));
+            if patches != 200 {
+                return Reply::status(patches);
+            }
+            for (name, value) in asked.json().as_object().unwrap() {
+                item[name] = value.clone();
+            }
+        }
+        Reply::json(200, item)
+    })
+}
+
+fn without_reminders(item: &mut Value) {
+    item["reminders"] = json!({"useDefault": false});
+}
+
+fn patches(server: &Server) -> Vec<Value> {
+    let sent = sent(server);
+    let patches = sent.iter().filter(|asked| asked.method == "PATCH");
+    patches.map(Asked::json).collect()
+}
+
+fn relocated(event: &Event, draft: &Draft) -> Result<Event> {
+    let google = google();
+    let way = crate::calendar::moving::Way::Moved;
+    crate::calendar::moving::relocate(&google, &google, way, event, "team", draft)
+}
+
+#[test]
+fn every_reminder_the_move_took_is_written_again() {
+    let mut item = alone();
+    let all = json!([{"method": "popup", "minutes": 20}, {"method": "email", "minutes": 60}]);
+    item["reminders"] = json!({"useDefault": false, "overrides": all});
+    let event = seen(&item);
+    let server = moving(vec![item.clone()], without_reminders, 200);
+    let moved = relocated(&event, &draft(&event)).unwrap();
+    assert_eq!(
+        (moved.calendar.as_str(), moved.reminder),
+        ("team", Some(20))
+    );
+    assert_eq!(
+        patches(&server),
+        [json!({"reminders": item["reminders"].clone()})]
+    );
+}
+
+#[test]
+fn nothing_is_written_when_the_move_took_nothing() {
+    let mut without = alone();
+    without_reminders(&mut without);
+    for item in [alone(), without] {
+        let event = seen(&item);
+        let server = moving(vec![item], |_| {}, 200);
+        let moved = relocated(&event, &draft(&event)).unwrap();
+        assert_eq!(moved.reminder, event.reminder);
+        assert!(patches(&server).is_empty());
+    }
+}
+
+#[test]
+fn the_usual_reminders_stay_the_usual_ones_of_where_it_is() {
+    let mut item = alone();
+    item["reminders"] = json!({"useDefault": true});
+    let mut event = seen(&item);
+    // As the list of events says it: what the first calendar gives.
+    event.reminder = Some(30);
+    let usual = json!({"reminders": {"useDefault": true}});
+    let server = moving(vec![item.clone()], without_reminders, 200);
+    let moved = relocated(&event, &draft(&event)).unwrap();
+    assert_eq!(moved.reminder, Some(60));
+    assert_eq!(patches(&server), std::slice::from_ref(&usual));
+    // Another change saved with it does not make the old one the event's own.
+    let server = moving(vec![item], without_reminders, 200);
+    let renamed = Draft {
+        title: "Later".into(),
+        ..draft(&event)
+    };
+    let moved = relocated(&event, &renamed).unwrap();
+    assert_eq!((moved.title.as_str(), moved.reminder), ("Later", Some(60)));
+    assert_eq!(patches(&server), [usual, json!({"summary": "Later"})]);
+}
+
+#[test]
+fn an_event_without_a_reminder_is_not_given_the_calendars() {
+    let mut item = alone();
+    without_reminders(&mut item);
+    let event = seen(&item);
+    let gives = |item: &mut Value| item["reminders"] = json!({"useDefault": true});
+    let server = moving(vec![item], gives, 200);
+    assert_eq!(relocated(&event, &draft(&event)).unwrap().reminder, None);
+    assert_eq!(patches(&server), [json!({"reminders": reminders(vec![])})]);
+}
+
+#[test]
+fn a_reminder_changed_with_the_move_is_the_one_it_has() {
+    let event = seen(&alone());
+    for reminder in [Some(5), None] {
+        let server = moving(vec![alone()], without_reminders, 200);
+        let chosen = Draft {
+            reminder,
+            ..draft(&event)
+        };
+        assert_eq!(relocated(&event, &chosen).unwrap().reminder, reminder);
+        let last = patches(&server).pop().unwrap();
+        let popup = |minutes| json!({"method": "popup", "minutes": minutes});
+        let expected = reminders(reminder.map(popup).into_iter().collect());
+        assert_eq!(last, json!({"reminders": expected}));
+    }
+}
+
+#[test]
+fn a_reminder_that_cannot_be_written_again_is_said() {
+    let event = seen(&alone());
+    let _server = moving(vec![alone()], without_reminders, 403);
+    let error = relocated(&event, &draft(&event)).unwrap_err();
+    let Some(Halfway::NotWritten(now)) = error.downcast_ref() else {
+        panic!("{error}")
+    };
+    assert_eq!((now.calendar.as_str(), now.reminder), ("team", None));
+}
+
+#[test]
+fn a_series_and_its_times_changed_alone_have_their_reminders_again() {
+    let mut other = one_time();
+    let all = json!([{"method": "popup", "minutes": 45}]);
+    other["reminders"] = json!({"useDefault": false, "overrides": all});
+    let event = seen(&other);
+    let server = moving(vec![alone(), other.clone()], without_reminders, 200);
+    let moved = relocated(&event, &draft(&event)).unwrap();
+    assert_eq!(
+        (moved.id.as_str(), moved.reminder),
+        ("e1_20261222T090000Z", Some(45))
+    );
+    assert_eq!(
+        patches(&server),
+        [
+            json!({"reminders": alone()["reminders"]}),
+            json!({"reminders": other["reminders"]})
+        ]
+    );
+}
+
+#[test]
+fn available_and_private_are_written_again_too() {
+    let mut item = alone();
+    item["transparency"] = json!("transparent");
+    item["visibility"] = json!("private");
+    let event = seen(&item);
+    let loses = |item: &mut Value| {
+        item.as_object_mut().unwrap().remove("transparency");
+        item.as_object_mut().unwrap().remove("visibility");
+    };
+    let server = moving(vec![item], loses, 200);
+    let moved = relocated(&event, &draft(&event)).unwrap();
+    assert!(moved.free && moved.marked_private);
+    assert_eq!(
+        patches(&server),
+        [json!({"transparency": "transparent", "visibility": "private"})]
+    );
 }
