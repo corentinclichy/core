@@ -1274,6 +1274,7 @@ impl Provider for Microsoft {
                 video,
                 own,
                 answers: own,
+                invites: true,
                 // Graph does not say what Outlook gives new events.
                 reminds: Reminds::Unsaid,
                 // An invitation is the user's own copy, and so is its reminder.

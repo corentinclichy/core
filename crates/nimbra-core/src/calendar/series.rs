@@ -129,7 +129,7 @@ pub fn choices(service: Service, event: &Event, draft: Option<&Draft>) -> &'stat
     let can_follow = event.original.is_some()
         && !is_own_change
         && match service {
-            Service::Google => true,
+            Service::Google | Service::CalDav => true,
             Service::Microsoft => !is_teams,
             // It does the split itself, and does not say what becomes of the rule's day.
             Service::Zoho => !is_other_day,

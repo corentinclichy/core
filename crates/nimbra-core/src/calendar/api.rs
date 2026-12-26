@@ -45,6 +45,8 @@ impl Api {
                 "https://{}/api/v1",
                 account.region.unwrap_or_default().calendar()
             ),
+            // It has requests of its own (`caldav::dav`).
+            Service::CalDav => String::new(),
         };
         Api {
             account: account.id.clone(),
@@ -347,6 +349,7 @@ mod tests {
             email: "ana@example.com".into(),
             identity: None,
             region: None,
+            server: None,
         };
         Api::new(&account, Tokens::holding(service, "t0k"))
     }

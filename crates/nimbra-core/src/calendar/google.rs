@@ -901,6 +901,7 @@ impl Provider for Google {
                         .is_some_and(|kinds| kinds.iter().any(|kind| kind == "hangoutsMeet")),
                     own: primary || (role == "owner" && id.ends_with(MADE)),
                     answers: primary,
+                    invites: true,
                     reminds: match REMINDERS.shown(&item["defaultReminders"]) {
                         Some(minutes) => Reminds::Before(minutes),
                         None if item["defaultReminders"].is_array() => Reminds::Never,

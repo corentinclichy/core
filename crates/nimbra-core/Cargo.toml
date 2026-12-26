@@ -56,6 +56,8 @@ scraper = "0.29.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.2"
+# The digest some CalDAV servers ask a password with (RFC 7616, `calendar::caldav`).
+md-5 = "0.11"
 # HTTPS, without ureq's own TLS: `http::Https` wraps its connections in rustls with
 # `tls::https_config`. Pinned to a minor version: that connector and the name lookup use
 # ureq's `unversioned` API, which may change in any minor release.

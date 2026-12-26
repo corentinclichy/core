@@ -12,7 +12,7 @@ impl Service {
     pub fn longest_calendar_name(self) -> usize {
         match self {
             Service::Zoho => 50,
-            Service::Google | Service::Microsoft => 250,
+            Service::Google | Service::Microsoft | Service::CalDav => 250,
         }
     }
 }
@@ -58,7 +58,7 @@ pub(super) fn delete(
         .iter()
         .find(|known| known.id == calendar)
         .ok_or(Gone)?;
-    if !now.deletable || now.primary {
+    if !now.deletable {
         return Err(NotAllowed.into());
     }
     deleted(twice(ask))
@@ -82,8 +82,11 @@ mod tests {
             Service::Google => Box::new(Google(api)),
             Service::Microsoft => Box::new(Microsoft(api)),
             Service::Zoho => Box::new(Zoho(api, Default::default())),
+            Service::CalDav => unreachable!("it has tests of its own"),
         }
     }
+
+    const SERVICES: [Service; 3] = [Service::Google, Service::Microsoft, Service::Zoho];
 
     const HOSTS: [&str; 3] = [
         "www.googleapis.com",
@@ -107,6 +110,7 @@ mod tests {
                 "uid": id, "name": name, "privilege": "owner", "isdefault": primary,
                 "category": "own", "caltype": "own",
             }),
+            Service::CalDav => Value::Null,
         }
     }
 
@@ -114,7 +118,7 @@ mod tests {
         let name = match service {
             Service::Google => "items",
             Service::Microsoft => "value",
-            Service::Zoho => "calendars",
+            Service::Zoho | Service::CalDav => "calendars",
         };
         Reply::json(200, &json!({name: calendars}))
     }
@@ -124,6 +128,7 @@ mod tests {
             Service::Google => json!({"id": "new", "summary": "Studio"}),
             Service::Microsoft => json!({"id": "new", "name": "Studio"}),
             Service::Zoho => json!({"calendars": [{"uid": "new", "name": "Studio"}]}),
+            Service::CalDav => Value::Null,
         }
     }
 
@@ -166,7 +171,7 @@ mod tests {
 
     #[test]
     fn a_calendar_is_made_as_each_provider_asks() {
-        for service in Service::ALL {
+        for service in SERVICES {
             let server = server(service, true, move || Reply::json(200, &made(service)));
             let calendar = provider(service).create_calendar("Studio").unwrap();
             assert_eq!(
@@ -187,6 +192,7 @@ mod tests {
                     assert_eq!(asked.path, "/v1.0/me/calendars");
                     assert_eq!(asked.json(), json!({"name": "Studio"}));
                 }
+                Service::CalDav => unreachable!(),
                 Service::Zoho => {
                     let url = url::Url::parse(&format!("https://x{}", asked.path)).unwrap();
                     assert_eq!(url.path(), "/api/v1/calendars");
@@ -202,7 +208,7 @@ mod tests {
 
     #[test]
     fn a_calendar_whose_answer_got_lost_is_never_made_twice() {
-        for service in Service::ALL {
+        for service in SERVICES {
             // Made: it is found, and not taken for the older one of that name.
             let there = server(service, true, || Reply::status(502));
             let calendar = provider(service).create_calendar("Studio").unwrap();
@@ -225,7 +231,7 @@ mod tests {
 
     #[test]
     fn a_calendar_of_the_users_is_deleted_and_never_their_main_one() {
-        for service in Service::ALL {
+        for service in SERVICES {
             let there = server(service, true, || Reply::ok(""));
             let provider = provider(service);
             for main in ["main", "primary"] {
@@ -243,7 +249,7 @@ mod tests {
 
     #[test]
     fn a_calendar_deleted_whose_answer_got_lost_is_deleted() {
-        for service in Service::ALL {
+        for service in SERVICES {
             let there = server(service, true, || Reply::status(502));
             provider(service).delete_calendar("old").unwrap();
             assert_eq!(changes(&there).len(), 2);
@@ -264,7 +270,7 @@ mod tests {
             deletable
         };
         use Service::{Google, Microsoft, Zoho};
-        for service in Service::ALL {
+        for service in SERVICES {
             assert!(of(service, Box::new(|_| {})));
         }
         // An owner's rights are not enough at Google: one person alone can delete it.

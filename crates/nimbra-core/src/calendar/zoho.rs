@@ -1381,6 +1381,7 @@ impl Provider for Zoho {
                     video: false,
                     own: matches!(privilege.as_str(), "" | "owner"),
                     answers: false,
+                    invites: true,
                     // What Zoho lists there is not documented as given to new events, nor a
                     // guest's reminder as theirs alone.
                     reminds: Reminds::Unsaid,

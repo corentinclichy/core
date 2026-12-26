@@ -117,7 +117,7 @@ pub fn search(
     // Outlook takes four requests at once for a mailbox, and the calendar is read and
     // changed meanwhile.
     let at_once = match service {
-        Service::Google => 4,
+        Service::Google | Service::CalDav => 4,
         Service::Microsoft | Service::Zoho => 1,
     };
     let next = AtomicUsize::new(0);

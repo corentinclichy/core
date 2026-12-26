@@ -181,16 +181,25 @@ pub enum Service {
     Google,
     Microsoft,
     Zoho,
+    /// Any server that speaks CalDAV: iCloud, Fastmail, Nextcloud, one's own. Signed in to
+    /// with a password (`caldav::connect`) and not in the browser.
+    CalDav,
 }
 
 impl Service {
-    pub const ALL: [Service; 3] = [Service::Google, Service::Microsoft, Service::Zoho];
+    pub const ALL: [Service; 4] = [
+        Service::Google,
+        Service::Microsoft,
+        Service::Zoho,
+        Service::CalDav,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Service::Google => "Google",
             Service::Microsoft => "Microsoft",
             Service::Zoho => "Zoho",
+            Service::CalDav => "CalDAV",
         }
     }
 }
@@ -209,12 +218,19 @@ pub struct Account {
     /// Only Zoho has them.
     #[serde(default)]
     pub region: Option<ZohoRegion>,
+    /// Only CalDAV has one: the address of the user's own page there (their principal).
+    #[serde(default)]
+    pub server: Option<String>,
 }
 
 impl Account {
     /// The same person's account at the same provider: by the provider's own name for them,
-    /// or by address where it gives none. At Microsoft an address is no one's alone.
+    /// or by address where it gives none. At Microsoft an address is no one's alone. A CalDAV
+    /// server has a page for each of its users.
     pub fn is_same_as(&self, other: &Account) -> bool {
+        if self.service == Service::CalDav {
+            return other.service == Service::CalDav && self.server == other.server;
+        }
         self.service == other.service
             && match (&self.identity, &other.identity) {
                 (None, None) => {
@@ -256,13 +272,15 @@ impl Config {
                 oauth_setting("NIMBRA_ZOHO_CLIENT_ID")?,
                 Some(oauth_setting("NIMBRA_ZOHO_CLIENT_SECRET")?),
             ),
+            Service::CalDav => return None,
         };
         Self::new(service, &id, secret.as_deref())
     }
 
     pub fn new(service: Service, client_id: &str, client_secret: Option<&str>) -> Option<Self> {
         let client_id = client_id.trim();
-        if client_id.is_empty() {
+        // It has no sign-in in the browser.
+        if client_id.is_empty() || service == Service::CalDav {
             return None;
         }
         Some(Self {
@@ -285,6 +303,7 @@ impl Config {
                 "https://{}/oauth/v2/token",
                 region.unwrap_or_default().accounts()
             ),
+            Service::CalDav => String::new(),
         }
     }
 
@@ -313,6 +332,7 @@ impl Config {
                 ZOHO_SCOPE,
                 &[("access_type", "offline"), ("prompt", "consent")],
             ),
+            Service::CalDav => bail!("CalDAV has no sign-in in the browser"),
         };
         let mut url = url::Url::parse(page)?;
         url.query_pairs_mut()
@@ -427,7 +447,9 @@ pub fn forget(account: &str) -> Result<()> {
     if let Some(tokens) = signed_in.remove(account) {
         tokens.held.lock().unwrap().ended = true;
     }
-    delete_refresh_token(account)
+    // It has one of them.
+    let password = super::caldav::signin::forget(account);
+    delete_refresh_token(account).and(password)
 }
 
 /// A calendar's sign-in: hands out access tokens, renewed a minute before they run out.
@@ -593,6 +615,7 @@ impl Tokens {
             email: "ana@example.com".into(),
             identity: None,
             region: None,
+            server: None,
         };
         let config = Config::new(service, "client", Some("known")).unwrap();
         let tokens = Tokens::new(config, &account, "refresh".into());
@@ -623,6 +646,7 @@ impl SignedIn {
             email: self.email,
             identity: self.identity,
             region: self.region,
+            server: None,
         };
         account.id = match known.iter().find(|known| known.is_same_as(&account)) {
             Some(known) => known.id.clone(),
@@ -735,7 +759,7 @@ impl SignIn {
         let port = listeners[0].local_addr()?.port();
         let redirect_uri = match config.service {
             Service::Google => format!("http://127.0.0.1:{port}"),
-            Service::Microsoft | Service::Zoho => format!("http://localhost:{port}"),
+            _ => format!("http://localhost:{port}"),
         };
         let (verifier, state) = (random_token()?, random_token()?);
         let url = config.page_url(&redirect_uri, &verifier, &state, hint)?;
@@ -870,6 +894,7 @@ impl SignIn {
                 };
                 (user["Email"].as_str().map(String::from), id)
             }
+            Service::CalDav => bail!("CalDAV has no sign-in in the browser"),
         };
         let email = email.filter(|email| is_address(email)).ok_or_else(|| {
             anyhow!(
@@ -962,6 +987,7 @@ mod tests {
             email: "ana@example.com".into(),
             identity: None,
             region: None,
+            server: None,
         }
     }
 
@@ -985,7 +1011,7 @@ mod tests {
 
     #[test]
     fn each_page_asks_for_the_calendar_alone_and_carries_no_secret() {
-        for service in Service::ALL {
+        for service in [Service::Google, Service::Microsoft, Service::Zoho] {
             let url = config(service)
                 .page_url(
                     "http://localhost:1",

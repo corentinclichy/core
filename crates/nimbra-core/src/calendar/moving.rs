@@ -20,11 +20,11 @@ pub enum Way {
 }
 
 /// The way from `from`, a calendar at `service`, to `to`. Google moves an event between the
-/// calendars of one account, and so does Zoho between the user's own. Microsoft Graph has
+/// calendars of one account, as a CalDAV server does, and so does Zoho between the user's own. Microsoft Graph has
 /// nothing for it.
 pub fn way(service: Service, from: &Calendar, to: &Calendar) -> Way {
     let is_moved = match service {
-        Service::Google => true,
+        Service::Google | Service::CalDav => true,
         Service::Zoho => from.own && to.own,
         Service::Microsoft => false,
     };
@@ -81,7 +81,7 @@ impl Ways {
 pub fn stays(service: Service, event: &Event) -> Option<Stays> {
     if !event.guests.is_empty() || !event.mine {
         Some(Stays::Guests)
-    } else if event.series.is_some() && service != Service::Google {
+    } else if event.series.is_some() && !matches!(service, Service::Google | Service::CalDav) {
         Some(Stays::Repeats)
     } else {
         None

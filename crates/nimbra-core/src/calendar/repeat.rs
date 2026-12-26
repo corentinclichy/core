@@ -121,7 +121,7 @@ impl Repeat {
                 On::Days | On::YearDate | On::YearDay => true,
             };
         let is_known = match (service, &self.on) {
-            (Service::Google, _) => true,
+            (Service::Google | Service::CalDav, _) => true,
             (Service::Microsoft, On::MonthDates(dates)) => dates.len() == 1,
             (Service::Zoho, On::MonthDates(dates)) => {
                 dates.len() == 1 && !dates.contains(&LAST_DATE)

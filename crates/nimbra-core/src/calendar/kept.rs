@@ -23,6 +23,8 @@ fn at_once(service: Service) -> usize {
     match service {
         Service::Google => 6,
         Service::Microsoft => 3,
+        // Often a small computer at home.
+        Service::CalDav => 4,
         Service::Zoho => 2,
     }
 }
@@ -262,6 +264,7 @@ mod tests {
             video: false,
             own: true,
             answers: true,
+            invites: true,
             reminds: Default::default(),
             own_reminders: false,
             deletable: true,
@@ -389,6 +392,7 @@ mod tests {
             email: "ana@example.com".into(),
             identity: None,
             region: None,
+            server: None,
         };
         let months = Month::between(day("2026-12-01"), day("2027-01-31"));
         let provider = Two {
@@ -458,6 +462,7 @@ mod tests {
             email: "ana@example.com".into(),
             identity: None,
             region: None,
+            server: None,
         };
         let months = Month::between(day("2026-12-01"), day("2026-12-31"));
         let refusing = Two {

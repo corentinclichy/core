@@ -1,9 +1,10 @@
 //! Calendars, read and changed at the provider that keeps them: Google Calendar, Microsoft
-//! 365 and Outlook.com (Microsoft Graph), and Zoho Calendar. There is no server of ours in
-//! between, and nothing is asked of a provider the user did not connect.
+//! 365 and Outlook.com (Microsoft Graph), Zoho Calendar, and any server that speaks CalDAV
+//! (iCloud, Fastmail, Nextcloud...). There is no server of ours in between, and nothing is asked of a provider the user did not connect.
 //!
 //! - `signin`: the sign-in in the browser, apart from the mail's own, and its tokens.
 //! - `google`, `microsoft`, `zoho`: each provider's calls, as a `Provider`.
+//! - `caldav`: a CalDAV server's, and signing in to one with a password.
 //! - `kept`: the copy in the encrypted store that opens at once and works offline.
 //! - `search`: finding an event by its words, in what is kept and at the providers.
 //! - `series`: changing a repeating event as a whole, or from one of its times on.
@@ -21,6 +22,7 @@
 pub mod anew;
 mod api;
 pub mod busy;
+pub mod caldav;
 pub mod clocks;
 pub mod colors;
 mod google;
@@ -120,6 +122,10 @@ pub struct Calendar {
     pub own: bool,
     /// An answer can be given from here. Where it cannot, it is given on the event's page.
     pub answers: bool,
+    /// Its provider writes to the guests of an event there. Where it does not, nobody can be
+    /// invited: `create` and `update` refuse it (`NotAllowed`).
+    #[serde(default = "yes")]
+    pub invites: bool,
     /// What its new events are reminded by.
     #[serde(default)]
     pub reminds: Reminds,
@@ -676,13 +682,15 @@ fn deleted(answer: Result<serde_json::Value>) -> Result<()> {
     }
 }
 
-/// The provider that keeps `account`'s calendars, signed in with `tokens`.
+/// The provider that keeps `account`'s calendars, signed in with `tokens` in the browser. One
+/// signed in to with a password is `caldav::open`.
 pub fn provider(account: &Account, tokens: Arc<Tokens>) -> Box<dyn Provider> {
     let api = api::Api::new(account, tokens);
     match account.service {
         Service::Google => Box::new(google::Google(api)),
         Service::Microsoft => Box::new(microsoft::Microsoft(api)),
         Service::Zoho => Box::new(zoho::Zoho(api, search::Scanned::default())),
+        Service::CalDav => unreachable!("signed in to with a password (`caldav::open`)"),
     }
 }
 
