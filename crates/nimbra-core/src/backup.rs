@@ -722,6 +722,29 @@ impl FilterPlan {
     }
 }
 
+/// `settings` with only the accounts of these ids, to export for another device that is to
+/// have no other (`phone_setup`): nothing set up for the ones left out stays, their shared
+/// signatures and the Spaces only they were in included.
+pub fn only_accounts(settings: &Settings, ids: &[&str]) -> Settings {
+    let mut only = settings.clone();
+    let left_out: Vec<&str> = settings
+        .accounts
+        .iter()
+        .map(|a| a.id.as_str())
+        .filter(|id| !ids.contains(id))
+        .collect();
+    only.accounts.retain(|a| ids.contains(&a.id.as_str()));
+    only.signatures
+        .retain(|s| !left_out.contains(&s.account.as_str()));
+    let used: Vec<String> = only
+        .accounts
+        .iter()
+        .map(|a| settings.space_of(&a.id).to_string())
+        .collect();
+    only.spaces.retain(|space| used.contains(&space.id));
+    only
+}
+
 /// `export_with` for an app without filters.
 pub fn export(settings: &Settings, app: BTreeMap<String, serde_json::Value>) -> Result<Vec<u8>> {
     export_with(settings, app, |_| Vec::new())
@@ -1321,6 +1344,42 @@ mod tests {
     fn round_trip(from: &Settings, into: &mut Settings) -> Plan {
         let bytes = export(from, BTreeMap::new()).unwrap();
         Backup::read(&bytes).unwrap().apply(into)
+    }
+
+    #[test]
+    fn an_account_left_out_leaves_nothing_in_the_file() {
+        let mut from = set_up();
+        from.signatures.last_mut().unwrap().html = "<p>Shared by Ana</p>".into();
+        for (id, name) in [("s1", "Family"), ("s2", "Office"), ("s3", "Empty")] {
+            from.spaces.push(Space {
+                id: id.into(),
+                name: name.into(),
+                icon: None,
+                color: None,
+            });
+        }
+        from.accounts[0].space = Some("s2".into());
+        from.accounts[1].space = Some("s1".into());
+        let only = only_accounts(&from, &["b1"]);
+        let text = String::from_utf8(export(&only, BTreeMap::new()).unwrap()).unwrap();
+        for gone in ["ana@", "Ana", "Office", "Empty"] {
+            assert!(!text.contains(gone), "{gone} in {text}");
+        }
+        assert!(text.contains("bo@example.com"));
+
+        let mut into = Settings::default();
+        let plan = Backup::read(text.as_bytes()).unwrap().apply(&mut into);
+        assert_eq!(plan.added, ["bo@example.com"]);
+        assert_eq!(into.accounts.len(), 1);
+        assert_eq!(into.default_account(), Some(into.accounts[0].id.as_str()));
+
+        // No account at all: the preferences alone.
+        let none = export(&only_accounts(&from, &[]), BTreeMap::new()).unwrap();
+        let backup = Backup::read(&none).unwrap();
+        assert!(backup.accounts.is_empty() && backup.spaces.is_empty());
+        assert_eq!(backup.preferences.check_every, Some(300));
+        // Every account: nothing is lost.
+        assert_eq!(only_accounts(&from, &["", "b1"]).signatures.len(), 2);
     }
 
     #[test]
