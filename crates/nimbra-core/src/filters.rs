@@ -159,8 +159,8 @@ pub struct Kept {
     /// The messages filtered (or judged and left), newest last, at most `HANDLED`.
     #[serde(default)]
     handled: VecDeque<String>,
-    /// When the last whole sweep began (ms): the next looks at mail from then on, and a
-    /// little before (`LOOK_BACK_MS`).
+    /// When the last whole sweep began, or the oldest mail that waited in the Screener came
+    /// (ms): the next looks at mail from then on, and a little before (`LOOK_BACK_MS`).
     #[serde(default)]
     swept_ms: i64,
 }
@@ -914,7 +914,8 @@ pub fn screen(client: &mail::Client, store: &Store, rows: Vec<(String, Summary)>
 
 /// Once a session for each account: filters the inbox's mail that arrived since the last
 /// whole sweep (while Nimbra was closed). Mail the inbox leaves out (`blocking::Screen`) is
-/// left alone. Gives back how many conversations a filter changed. Blocking (network, in
+/// left alone; what waits in the Screener is filtered by the first sweep after its sender
+/// is let in, so an app calls this then too. Gives back how many conversations a filter changed. Blocking (network, in
 /// the background: the inbox's pages back to then, then as `screen`).
 pub fn sweep(client: &mail::Client, store: &Store) -> usize {
     crate::quota::background(|| sweep_inbox(client, store))
@@ -952,7 +953,11 @@ fn sweep_inbox(client: &mail::Client, store: &Store) -> usize {
             break;
         }
     }
-    threads.retain(|t| received(t) >= since && !screen.hides(t));
+    threads.retain(|t| received(t) >= since);
+    // The next looks as far back as the oldest that waits: it may be let in by then.
+    let held = threads.iter().filter(|t| screen.gate.holds(t));
+    let covered = held.map(received).fold(now, i64::min);
+    threads.retain(|t| !screen.hides(t));
     let new = new_messages(client, &kept, threads.iter());
     let mut reads = READ_AT_MOST;
     let mut handled = Vec::new();
@@ -975,7 +980,7 @@ fn sweep_inbox(client: &mail::Client, store: &Store) -> usize {
         changed += usize::from(acted);
     }
     // Only when all of it was settled: else the next looks as far back as this one.
-    remember(store, handled, whole.then_some(now));
+    remember(store, handled, whole.then_some(covered));
     changed
 }
 
@@ -993,7 +998,7 @@ fn remember(store: &Store, handled: Vec<String>, swept_ms: Option<i64>) {
             kept.handled.pop_front();
         }
         if let Some(ms) = swept_ms {
-            kept.swept_ms = kept.swept_ms.max(ms);
+            kept.swept_ms = ms;
         }
     });
     if saved.is_err() {
@@ -1337,6 +1342,26 @@ mod tests {
         fake.add(Fake::thread("bad", &["INBOX", "UNREAD"], 5));
         assert_eq!(sweep(&*client, &store), 0);
         assert!(fake.asked().is_empty());
+    }
+
+    #[test]
+    fn mail_waiting_in_the_screener_is_filtered_once_its_sender_is_let_in() {
+        let (fake, client, store) = account();
+        add(&store, "from:example.com", |f| f.archive = true);
+        let day = DAY_MS;
+        let now = chrono::Utc::now().timestamp_millis();
+        crate::screener::set_on(&store, true, now - 10 * day).unwrap();
+        // Held for days, longer than a sweep looks back by itself.
+        fake.add(Fake::thread("new", &["INBOX", "UNREAD"], now - 5 * day));
+        assert!(crate::blocking::screen(&*client, &store, fresh(&["new"])).is_empty());
+        for _ in 0..3 {
+            assert_eq!(sweep(&*client, &store), 0);
+        }
+        assert!(fake.asked().is_empty(), "{:?}", fake.asked());
+        crate::screener::allow(&store, "new@example.com").unwrap();
+        assert_eq!(sweep(&*client, &store), 1);
+        assert_eq!(fake.labels_of("new"), ["UNREAD"]);
+        assert!(load(&store).swept_ms >= now);
     }
 
     #[test]
