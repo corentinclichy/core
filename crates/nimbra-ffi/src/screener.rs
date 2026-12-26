@@ -23,6 +23,8 @@ pub(crate) struct SenderAnswer {
     let_in: bool,
     /// Their threads that waited.
     rows: Vec<Row>,
+    /// Every thread of theirs that blocking took from the inbox, and whether it was unread.
+    taken: Vec<(String, bool)>,
 }
 
 /// How many answers can be undone at most: the apps offer the last one or two.
@@ -247,6 +249,7 @@ impl Engine {
             address,
             let_in: true,
             rows,
+            taken: Vec::new(),
         });
         Ok(())
     }
@@ -258,10 +261,23 @@ impl Engine {
         let address = bare(&address)?;
         let open = self.connect(&account_id)?;
         let rows = waiting_from(&open, &address);
-        if let Err(error) = blocking::block(&*open.client, &open.store, &address) {
-            blocking::set(&open.store, &address, false)?;
-            screener::ask_again(&open.store, &address, &rows)?;
-            return Err(error.into());
+        let moved = match blocking::block_and_tell(&*open.client, &open.store, &address) {
+            Ok((_, moved)) => moved,
+            Err(error) => {
+                blocking::set(&open.store, &address, false)?;
+                screener::ask_again(&open.store, &address, &rows)?;
+                return Err(error.into());
+            }
+        };
+        // Those that waited, and any that came since or was let through for someone else in it.
+        let mut taken: Vec<(String, bool)> = rows
+            .iter()
+            .filter_map(|row| Some((row.id.clone()?, row.unread)))
+            .collect();
+        for thread in moved.iter().filter(|t| blocking::is_from(t, &address)) {
+            if !taken.iter().any(|(id, _)| *id == thread.id) {
+                taken.push((thread.id.clone(), thread.unread));
+            }
         }
         Self::recount_inbox(&open);
         self.remember_answer(SenderAnswer {
@@ -269,6 +285,7 @@ impl Engine {
             address,
             let_in: false,
             rows,
+            taken,
         });
         Ok(())
     }
@@ -286,20 +303,8 @@ impl Engine {
             .cloned()
             .ok_or_else(|| NimbraError::invalid("There is no such answer to undo."))?;
         if !answer.let_in {
-            let label = blocking::known_label(&open.store);
-            let leave: Vec<&str> = label.iter().map(String::as_str).collect();
-            for row in &answer.rows {
-                let Some(id) = row.id.as_deref() else {
-                    continue;
-                };
-                // Blocking marked it read.
-                let back: &[&str] = if row.unread {
-                    &["INBOX", "UNREAD"]
-                } else {
-                    &["INBOX"]
-                };
-                open.client.relabel(id, back, &leave)?;
-            }
+            let taken = answer.taken.iter().map(|(id, unread)| (&**id, *unread));
+            blocking::put_back(&*open.client, &open.store, taken)?;
             blocking::set(&open.store, &address, false)?;
         }
         screener::ask_again(&open.store, &address, &answer.rows)?;
@@ -471,10 +476,17 @@ mod tests {
         let engine = engine();
         let (id, fake) = screened(&engine, "blocks@example.org");
         listed(&engine, &id);
+        // Another of theirs, come since the list was looked at: blocked with it.
+        let mut since = new_mail("since");
+        since.sender_address = "new@example.com".into();
+        since.senders = vec!["new@example.com".into()];
+        fake.add(since);
         engine
             .block_waiting_sender(id.clone(), "new@example.com".into())
             .unwrap();
-        assert!(!fake.labels_of("new").contains(&"INBOX".to_string()));
+        for theirs in ["new", "since"] {
+            assert!(!fake.labels_of(theirs).contains(&"INBOX".to_string()));
+        }
         assert!(waiting(&engine, &id).is_empty());
         assert_eq!(listed(&engine, &id), ["old"]);
         assert_eq!(inbox_counts(&engine, &id), [(1, 1); 2]);
@@ -486,10 +498,14 @@ mod tests {
         engine
             .undo_sender_answer(id.clone(), "new@example.com".into())
             .unwrap();
-        let labels = fake.labels_of("new");
-        assert!(labels.contains(&"INBOX".to_string()) && labels.contains(&"UNREAD".to_string()));
+        for theirs in ["new", "since"] {
+            let labels = fake.labels_of(theirs);
+            assert!(labels.iter().any(|l| l == "INBOX") && labels.iter().any(|l| l == "UNREAD"));
+        }
         assert!(engine.blocked_senders(id.clone()).unwrap().is_empty());
-        assert_eq!(waiting(&engine, &id), ["new"]);
+        let mut again = waiting(&engine, &id);
+        again.sort();
+        assert_eq!(again, ["new", "since"]);
         assert_eq!(listed(&engine, &id), ["old"]);
     }
 

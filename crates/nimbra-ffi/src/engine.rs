@@ -1349,6 +1349,14 @@ impl Engine {
             })
             .collect();
         if Self::moves_inbox(&add, &remove) && outcomes.contains(&ThreadOutcome::Done) {
+            if remove.contains(&"INBOX") {
+                let made = thread_ids.iter().zip(&outcomes);
+                let made: Vec<&str> = made
+                    .filter(|(_, outcome)| **outcome == ThreadOutcome::Done)
+                    .map(|(id, _)| id.as_str())
+                    .collect();
+                nimbra_core::screener::gone(&open.store, &made);
+            }
             Self::recount_inbox(&open);
         }
         Ok(outcomes)

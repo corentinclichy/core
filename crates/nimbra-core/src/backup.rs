@@ -946,6 +946,7 @@ impl Backup {
                 None => FilterPlan {
                     email: email.to_string(),
                     failed: true,
+                    skipped: account.filters.len(),
                     ..FilterPlan::default()
                 },
             };

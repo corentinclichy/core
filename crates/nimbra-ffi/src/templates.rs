@@ -91,22 +91,32 @@ impl Engine {
         change: impl FnOnce(&mut settings::Settings) -> std::result::Result<T, settings::TemplateError>,
     ) -> Result<T> {
         let mut done = None;
-        let saved = self.change_settings(|settings| match change(settings) {
-            Ok(made) => {
-                done = Some(Ok(made));
-                Ok(())
-            }
-            Err(refused) => {
-                done = Some(Err(refused.into()));
-                Err(NimbraError::invalid("refused"))
+        let mut before = None;
+        let saved = self.change_settings(|settings| {
+            before = Some(settings.templates.clone());
+            match change(settings) {
+                Ok(made) => {
+                    done = Some(Ok(made));
+                    Ok(())
+                }
+                Err(refused) => {
+                    done = Some(Err(refused.into()));
+                    Err(NimbraError::invalid("refused"))
+                }
             }
         });
         match (done, saved) {
             (Some(Err(refused)), _) => Err(refused),
             (Some(Ok(made)), Ok(())) => Ok(made),
-            (_, saved) => Err(TemplateError::Failed {
-                message: saved.err().map(|e| e.to_string()).unwrap_or_default(),
-            }),
+            (_, saved) => {
+                // Not written: as they were, or the next change to the settings would keep it.
+                if let Some(before) = before {
+                    locked(&self.settings).templates = before;
+                }
+                Err(TemplateError::Failed {
+                    message: saved.err().map(|e| e.to_string()).unwrap_or_default(),
+                })
+            }
         }
     }
 }
