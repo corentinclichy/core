@@ -24,6 +24,7 @@ mod copies;
 mod dns;
 mod engine;
 mod error;
+mod filters;
 mod links;
 mod mailboxes;
 mod messages;
