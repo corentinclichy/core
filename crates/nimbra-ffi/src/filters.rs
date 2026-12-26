@@ -188,7 +188,8 @@ impl Engine {
 
     /// Does a saved filter to the messages that match it now ("also to mail already
     /// there"), the newest 5,000 at most, each message alone and never the rest of its
-    /// conversation. How many it changed. Network, and long for many messages: list the
+    /// conversation. How many it changed; an error when it matches some and none could be
+    /// (offline, or its folder is gone). Network, and long for many messages: list the
     /// mailbox shown again after.
     pub fn apply_filter(&self, account_id: String, filter: MailFilter) -> Result<u32> {
         let open = self.connect(&account_id)?;
@@ -196,6 +197,11 @@ impl Engine {
             .map_err(|why| crate::error::NimbraError::invalid(why.to_string()))?;
         let ids = matching(&*open.client, &filter.query, APPLY_AT_MOST)?;
         let done = filters::apply_to(&*open.client, &open.store, &filter, &ids);
+        if done == 0 && !ids.is_empty() {
+            return Err(crate::error::NimbraError::Failed {
+                message: "The filter could not be applied.".into(),
+            });
+        }
         if done > 0 {
             Self::recount_inbox(&open);
         }

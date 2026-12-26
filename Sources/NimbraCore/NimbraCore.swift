@@ -1266,7 +1266,7 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * Reads a backup file (this app's or a Mac's) and says what importing it would do,
      * changing nothing: for a review step before `import_settings_backup`. A file that is
      * not a backup, too large, damaged or made by a newer version is `invalid`, with
-     * words to show. Disk (each account's filters).
+     * words to show. Disk and Keychain (each account's filters).
      */
     func reviewSettingsBackup(bytes: Data) throws  -> BackupReview
     
@@ -2154,7 +2154,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
     /**
      * Does a saved filter to the messages that match it now ("also to mail already
      * there"), the newest 5,000 at most, each message alone and never the rest of its
-     * conversation. How many it changed. Network, and long for many messages: list the
+     * conversation. How many it changed; an error when it matches some and none could be
+     * (offline, or its folder is gone). Network, and long for many messages: list the
      * mailbox shown again after.
      */
     func applyFilter(accountId: String, filter: MailFilter) throws  -> UInt32
@@ -3340,7 +3341,7 @@ open func importSettingsBackup(bytes: Data)throws  -> BackupReview  {
      * Reads a backup file (this app's or a Mac's) and says what importing it would do,
      * changing nothing: for a review step before `import_settings_backup`. A file that is
      * not a backup, too large, damaged or made by a newer version is `invalid`, with
-     * words to show. Disk (each account's filters).
+     * words to show. Disk and Keychain (each account's filters).
      */
 open func reviewSettingsBackup(bytes: Data)throws  -> BackupReview  {
     return try  FfiConverterTypeBackupReview_lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
@@ -5116,7 +5117,8 @@ open func wakeDue(accountId: String)throws  -> [SnoozedThread]  {
     /**
      * Does a saved filter to the messages that match it now ("also to mail already
      * there"), the newest 5,000 at most, each message alone and never the rest of its
-     * conversation. How many it changed. Network, and long for many messages: list the
+     * conversation. How many it changed; an error when it matches some and none could be
+     * (offline, or its folder is gone). Network, and long for many messages: list the
      * mailbox shown again after.
      */
 open func applyFilter(accountId: String, filter: MailFilter)throws  -> UInt32  {
@@ -23877,7 +23879,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_import_settings_backup() != 59809) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_review_settings_backup() != 10866) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_review_settings_backup() != 53960) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_choose_sender_category() != 8538) {
@@ -24186,7 +24188,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_wake_due() != 52554) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_apply_filter() != 59640) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_apply_filter() != 55113) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_count_filter_matches() != 9653) {

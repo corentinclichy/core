@@ -204,7 +204,19 @@ impl Engine {
             })?;
             app.insert(NOTES.to_string(), kept);
         }
-        let bytes = backup::export_with(&settings, app, |id| self.kept_filters(id))?;
+        // Nor without an account's filters.
+        let mut filters_of = std::collections::HashMap::new();
+        for account in &settings.accounts {
+            let store = self
+                .store_of(&account.id)
+                .ok_or_else(|| NimbraError::Failed {
+                    message: "An account's filters could not be read.".into(),
+                })?;
+            filters_of.insert(account.id.clone(), filters::list(&store));
+        }
+        let bytes = backup::export_with(&settings, app, |id| {
+            filters_of.get(id).cloned().unwrap_or_default()
+        })?;
         let mut file: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| NimbraError::Failed {
                 message: e.to_string(),
@@ -225,7 +237,7 @@ impl Engine {
     /// Reads a backup file (this app's or a Mac's) and says what importing it would do,
     /// changing nothing: for a review step before `import_settings_backup`. A file that is
     /// not a backup, too large, damaged or made by a newer version is `invalid`, with
-    /// words to show. Disk (each account's filters).
+    /// words to show. Disk and Keychain (each account's filters).
     pub fn review_settings_backup(&self, bytes: Vec<u8>) -> Result<BackupReview> {
         let backup = read(&bytes)?;
         let settings = locked(&self.settings).clone();

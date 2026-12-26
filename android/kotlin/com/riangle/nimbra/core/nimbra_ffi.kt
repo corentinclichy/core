@@ -2360,7 +2360,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_import_settings_backup() and 0xFFFF) != 59809) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_review_settings_backup() and 0xFFFF) != 10866) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_review_settings_backup() and 0xFFFF) != 53960) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_choose_sender_category() and 0xFFFF) != 8538) {
@@ -2669,7 +2669,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_wake_due() and 0xFFFF) != 52554) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_apply_filter() and 0xFFFF) != 59640) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_apply_filter() and 0xFFFF) != 55113) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_count_filter_matches() and 0xFFFF) != 9653) {
@@ -4423,7 +4423,7 @@ public interface EngineInterface {
      * Reads a backup file (this app's or a Mac's) and says what importing it would do,
      * changing nothing: for a review step before `import_settings_backup`. A file that is
      * not a backup, too large, damaged or made by a newer version is `invalid`, with
-     * words to show. Disk (each account's filters).
+     * words to show. Disk and Keychain (each account's filters).
      */
     fun `reviewSettingsBackup`(`bytes`: kotlin.ByteArray): BackupReview
     
@@ -5311,7 +5311,8 @@ public interface EngineInterface {
     /**
      * Does a saved filter to the messages that match it now ("also to mail already
      * there"), the newest 5,000 at most, each message alone and never the rest of its
-     * conversation. How many it changed. Network, and long for many messages: list the
+     * conversation. How many it changed; an error when it matches some and none could be
+     * (offline, or its folder is gone). Network, and long for many messages: list the
      * mailbox shown again after.
      */
     fun `applyFilter`(`accountId`: kotlin.String, `filter`: MailFilter): kotlin.UInt
@@ -6641,7 +6642,7 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
      * Reads a backup file (this app's or a Mac's) and says what importing it would do,
      * changing nothing: for a review step before `import_settings_backup`. A file that is
      * not a backup, too large, damaged or made by a newer version is `invalid`, with
-     * words to show. Disk (each account's filters).
+     * words to show. Disk and Keychain (each account's filters).
      */
     @Throws(NimbraException::class)override fun `reviewSettingsBackup`(`bytes`: kotlin.ByteArray): BackupReview {
             return FfiConverterTypeBackupReview.lift(
@@ -8914,7 +8915,8 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
     /**
      * Does a saved filter to the messages that match it now ("also to mail already
      * there"), the newest 5,000 at most, each message alone and never the rest of its
-     * conversation. How many it changed. Network, and long for many messages: list the
+     * conversation. How many it changed; an error when it matches some and none could be
+     * (offline, or its folder is gone). Network, and long for many messages: list the
      * mailbox shown again after.
      */
     @Throws(NimbraException::class)override fun `applyFilter`(`accountId`: kotlin.String, `filter`: MailFilter): kotlin.UInt {
