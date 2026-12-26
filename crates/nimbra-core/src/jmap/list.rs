@@ -868,6 +868,11 @@ pub(crate) fn row(
         snippet: latest.map(|m| m.preview.clone()).unwrap_or_default(),
         timestamp_ms: latest.map_or(0, |m| m.timestamp_ms()),
         received_ms: None,
+        arrived_ms: messages
+            .iter()
+            .map(|m| m.received_ms)
+            .filter(|at| *at > 0)
+            .max(),
         message_count: messages.len(),
         unread: labels.iter().any(|l| l == "UNREAD"),
         starred: labels.iter().any(|l| l == "STARRED"),

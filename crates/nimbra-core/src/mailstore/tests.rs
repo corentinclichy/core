@@ -535,6 +535,36 @@ fn a_reply_sent_moves_its_conversation_in_sent_only() {
     remove_db(&db);
 }
 
+/// Kept with the row, until a newer message comes in.
+#[test]
+fn when_a_conversation_came_in_is_kept() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX"], 1_000)]);
+    let mut a = fake.threads.lock().unwrap()[0].clone();
+    let put = |db: &MailStore, a: &Summary| {
+        let a = a.clone();
+        db.write(move |tx| {
+            put_thread(tx, &a, None)?;
+            Ok(())
+        })
+        .unwrap();
+    };
+    let arrived = |db: &MailStore| db.page(View::Inbox, None, None, 10).unwrap().rows[0].arrived_ms;
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    assert_eq!(arrived(&db), None);
+    a.arrived_ms = Some(a.timestamp_ms + 5);
+    put(&db, &a);
+    assert_eq!(arrived(&db), a.arrived_ms);
+    // Listed again by who does not say, it stays; a newer message's is not the old one's.
+    let known = a.arrived_ms.take();
+    put(&db, &a);
+    assert_eq!(arrived(&db), known);
+    a.timestamp_ms += 10;
+    put(&db, &a);
+    assert_eq!(arrived(&db), None);
+    remove_db(&db);
+}
+
 /// An old conversation replied to today is at the top of All Mail, as the server lists it:
 /// placed by when its last message came in, the store would take All Mail (and the
 /// mailboxes that go as far down as it) for listed that far back, and page past the rest.
@@ -2722,7 +2752,8 @@ fn attachment_flags_are_kept_until_the_thread_changes_and_an_older_database_gain
         let old = connect(&path, &key, true).unwrap();
         old.execute_batch(
             "ALTER TABLE threads DROP COLUMN attachments;
-             ALTER TABLE threads DROP COLUMN invite;",
+             ALTER TABLE threads DROP COLUMN invite;
+             ALTER TABLE threads DROP COLUMN arrived_ms;",
         )
         .unwrap();
         let version: i32 = old

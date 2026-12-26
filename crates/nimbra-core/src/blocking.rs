@@ -96,6 +96,10 @@ pub fn set(store: &Store, address: &str, on: bool) -> Result<bool> {
     if !on && crate::screener::load(store).on {
         crate::screener::allow(store, &address)?;
     }
+    // Blocked, it does not wait for an answer.
+    if on {
+        crate::screener::blocked(store, &address)?;
+    }
     Ok(true)
 }
 
@@ -561,6 +565,7 @@ mod tests {
             snippet: String::new(),
             timestamp_ms: 0,
             received_ms: None,
+            arrived_ms: None,
             message_count: messages.len(),
             unread: true,
             starred: false,

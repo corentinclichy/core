@@ -416,12 +416,12 @@ pub fn own_account<'a>(
 /// has stays too: the snoozes and reminders kept on the device, changes and messages
 /// waiting for the connection, and messages to send later. The blocked senders, the
 /// addresses learnt for suggestions and the photos from the provider and Gravatar go; the
-/// picture the user chose stays.
+/// picture the user chose and the Screener's answers stay (`screener::clear_mail_soon`).
 pub fn clear_kept_mail(store: &Arc<store::Store>, client: &mail::Client) {
     // The picture the user chose is theirs, not kept mail: written back after the clear
     // (the store's writer keeps the order).
     let chosen = store.load::<Kept>(CHOSEN_PHOTO);
-    store.clear_mail_soon();
+    crate::screener::clear_mail_soon(store);
     if let Some(chosen) = chosen {
         store.save_soon(CHOSEN_PHOTO, chosen);
     }

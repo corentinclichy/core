@@ -2478,6 +2478,11 @@ pub struct Summary {
     /// Sent or Drafts: `timestamp_ms` then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub received_ms: Option<i64>,
+    /// When the server took in its newest message, whatever the message's own date says
+    /// (the sender writes that one), for the Screener. `None` when the provider does not
+    /// say, or for a row kept before it was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrived_ms: Option<i64>,
     pub message_count: usize,
     pub unread: bool,
     pub starred: bool,

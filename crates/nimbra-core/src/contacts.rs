@@ -1315,6 +1315,7 @@ mod tests {
             snippet: String::new(),
             timestamp_ms: 0,
             received_ms: None,
+            arrived_ms: None,
             message_count: 2,
             unread: false,
             starred: false,

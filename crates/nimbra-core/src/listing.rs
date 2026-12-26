@@ -340,6 +340,9 @@ pub struct Row {
     /// (`Summary::received_ms`), which `place` picks from. `None`: a row kept before.
     pub newest_ms: Option<i64>,
     pub received_ms: Option<i64>,
+    /// When the server took in its newest message (`Summary::arrived_ms`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrived_ms: Option<i64>,
     /// Headers of the latest message (sender, recipients, date, attachments).
     pub header: Header,
     /// The provider's labels on the thread.
@@ -418,6 +421,7 @@ impl Row {
             timestamp_ms: summary.timestamp_ms,
             newest_ms: Some(summary.timestamp_ms),
             received_ms: summary.received_ms,
+            arrived_ms: summary.arrived_ms,
             thread: (summary.message_count > 1).then(|| summary.message_count.to_string()),
             unread: summary.unread,
             starred: summary.starred,
@@ -1454,7 +1458,7 @@ pub fn screened_updates(
     view: View,
     updates: &[(String, Option<Summary>)],
 ) {
-    if !inbox_like(view) {
+    if !inbox_like(view) || !crate::screener::load(store).on {
         return;
     }
     let threads: Vec<Summary> = updates.iter().filter_map(|(_, t)| t.clone()).collect();
@@ -2512,6 +2516,7 @@ mod tests {
             snippet: "s".into(),
             timestamp_ms: at,
             received_ms: None,
+            arrived_ms: None,
             message_count: 1,
             unread: false,
             starred: false,

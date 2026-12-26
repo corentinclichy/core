@@ -700,6 +700,7 @@ fn searches_find_conversations_and_count_them_exactly() {
         .threads_page(View::Search, Some("from:ana"), 10, None)
         .unwrap();
     assert_eq!(rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>(), [ana]);
+    assert!(rows[0].arrived_ms.is_some());
     assert_eq!(
         client.search_count("from:ana").unwrap(),
         Some(SearchCount {

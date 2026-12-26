@@ -4579,6 +4579,11 @@ fn summary_of(thread: Thread, recipient: bool) -> Summary {
             .unwrap_or_default(),
         timestamp_ms: last.map(|m| m.timestamp_ms()).unwrap_or(0),
         received_ms: None,
+        arrived_ms: thread
+            .messages
+            .iter()
+            .filter_map(RawMessage::arrived_ms)
+            .max(),
         message_count: thread.messages.len(),
         unread: thread
             .messages
@@ -5028,6 +5033,11 @@ impl RawMessage {
             crate::mime::date_ms(self.header("Date")),
             self.internal_date.parse().unwrap_or(0),
         )
+    }
+
+    /// When Gmail took it in.
+    fn arrived_ms(&self) -> Option<i64> {
+        self.internal_date.parse().ok().filter(|at| *at > 0)
     }
 }
 
@@ -5937,6 +5947,7 @@ mod tests {
         assert_eq!(row.snippet, "See you & them");
         assert!(row.unread && !row.starred && row.message_count == 1);
         assert_eq!(row.senders, ["ana@example.com"]);
+        assert_eq!(row.arrived_ms, Some(1_764_000_000_000));
         // The path a batch asks for: the same query as `summary`, fields included.
         let path = metadata_path("a1");
         assert!(path.starts_with("/gmail/v1/users/me/threads/a1?format=metadata&"));
@@ -6464,6 +6475,7 @@ mod tests {
             snippet: String::new(),
             timestamp_ms: 0,
             received_ms: None,
+            arrived_ms: None,
             message_count: messages.len(),
             unread: false,
             starred: false,
@@ -6652,6 +6664,7 @@ mod tests {
             snippet: String::new(),
             timestamp_ms: 0,
             received_ms: None,
+            arrived_ms: None,
             message_count: messages.len(),
             unread: false,
             starred: false,

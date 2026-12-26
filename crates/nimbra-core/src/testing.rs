@@ -49,6 +49,12 @@ pub struct Fake {
     pub draft_threads: Mutex<HashMap<String, String>>,
     /// Everything fails as offline.
     pub offline: AtomicBool,
+    /// How many requests it was sent, those that failed too.
+    pub requests: AtomicU64,
+    /// Searches fail (`Busy`) while the rest is answered.
+    pub searches_fail: AtomicBool,
+    /// Reading a thread's row fails (`Busy`) while the rest is answered.
+    pub summaries_fail: AtomicBool,
     /// Everything fails as the server saying to slow down (`RateLimited`).
     pub rate_limited: AtomicBool,
     /// Bytes "downloaded" (`Provider::downloaded`): a thousand for each thread read.
@@ -125,6 +131,9 @@ impl Fake {
             drafts: Mutex::new(HashMap::new()),
             draft_threads: Mutex::new(HashMap::new()),
             offline: AtomicBool::new(false),
+            requests: AtomicU64::new(0),
+            searches_fail: AtomicBool::new(false),
+            summaries_fail: AtomicBool::new(false),
             rate_limited: AtomicBool::new(false),
             downloaded: AtomicU64::new(0),
             unreachable_threads: Mutex::new(Vec::new()),
@@ -163,6 +172,7 @@ impl Fake {
             snippet: format!("Snippet {id}"),
             timestamp_ms: at,
             received_ms: None,
+            arrived_ms: None,
             message_count: 1,
             unread: labels.contains(&"UNREAD"),
             starred: labels.contains(&"STARRED"),
@@ -236,6 +246,8 @@ impl Fake {
             .filter(|m| crate::mail::came_in(&m.labels))
             .map(|m| m.timestamp_ms)
             .max();
+        row.arrived_ms = messages.iter().filter_map(|m| m.arrived_ms).max();
+        row.people = messages.iter().flat_map(|m| m.people.clone()).collect();
         threads.push(row);
     }
 
@@ -275,6 +287,7 @@ impl Fake {
     }
 
     fn online(&self) -> Result<()> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
         if self.offline.load(Ordering::SeqCst) {
             return Err(Offline.into());
         }
@@ -315,6 +328,54 @@ impl Fake {
         Ok(())
     }
 
+    /// Whether a search finds a row: its subject has the words as typed, or it is one of
+    /// people (`from:` or `to:`, with `before:` and `in:sent`) that one of its messages
+    /// matches whole. As on an IMAP server, part of an address is enough, and `before:`
+    /// goes by when the message came in.
+    fn finds(&self, thread: &Summary, words: &str) -> bool {
+        use crate::query::{Place, Query, What, midnight};
+        if thread.subject.contains(words) {
+            return true;
+        }
+        let Ok(query) = Query::parse(words) else {
+            return false;
+        };
+        let terms: Vec<&What> = query
+            .groups
+            .iter()
+            .flat_map(|group| &group.0)
+            .map(|term| &term.what)
+            .collect();
+        if !terms
+            .iter()
+            .any(|what| matches!(what, What::From(_) | What::To(_)))
+        {
+            return false;
+        }
+        let messages = self.messages_of(&thread.id);
+        let messages = if messages.is_empty() {
+            std::slice::from_ref(thread)
+        } else {
+            &messages[..]
+        };
+        let today = chrono::Local::now().date_naive();
+        messages.iter().any(|message| {
+            terms.iter().all(|what| match what {
+                What::From(who) => message.senders.iter().any(|s| s.contains(who.as_str())),
+                What::To(who) => message
+                    .people
+                    .iter()
+                    .flat_map(|met| &met.to)
+                    .any(|to| to.address.to_lowercase().contains(who.as_str())),
+                What::Before(when) => when.day(today).is_some_and(|day| {
+                    message.arrived_ms.unwrap_or(message.timestamp_ms) < midnight(day) * 1000
+                }),
+                What::In(Place::Sent) => message.labels.iter().any(|l| l == "SENT"),
+                _ => false,
+            })
+        })
+    }
+
     /// `threads_page`'s choice and paging, of these rows.
     fn listed(
         &self,
@@ -327,7 +388,7 @@ impl Fake {
         let mut rows: Vec<Summary> = rows
             .iter()
             .filter(|t| match view {
-                View::Search => label_id.is_some_and(|q| t.subject.contains(q)),
+                View::Search => label_id.is_some_and(|q| self.finds(t, q)),
                 View::Snoozed | View::Reminders | View::Scheduled | View::Screener => false,
                 view => view.takes_on(t, label_id, self.done_is_archive()),
             })
@@ -483,6 +544,9 @@ impl Provider for Fake {
         page: Option<&str>,
     ) -> Result<(Vec<Summary>, Option<String>)> {
         self.online()?;
+        if view == View::Search && self.searches_fail.load(Ordering::SeqCst) {
+            return Err(Busy.into());
+        }
         let threads = locked(&self.threads).clone();
         Ok(self.listed(&threads, view, label_id, limit, page))
     }
@@ -548,6 +612,9 @@ impl Provider for Fake {
     }
     fn summary(&self, id: &str, _: bool) -> Result<Summary> {
         self.online()?;
+        if self.summaries_fail.load(Ordering::SeqCst) {
+            return Err(Busy.into());
+        }
         locked(&self.threads)
             .iter()
             .find(|t| t.id == id)
