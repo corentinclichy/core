@@ -93,6 +93,8 @@ const SEARCH_CONNECTIONS: usize = 3;
 const SPARE_IDLE: Duration = Duration::from_secs(10 * 60);
 /// Changes kept in the feed: older positions answer `HistoryExpired`.
 const LOG_KEEP: usize = 5000;
+/// How many joined conversations' old ids are kept (`State::joined`).
+const JOINED_KEEP: usize = 10_000;
 /// Folders other than the inbox, Sent and Drafts are looked at this often by the feed.
 const SLOW_SYNC: Duration = Duration::from_secs(300);
 /// How long the folders just listed answer `Provider::labels` without a LIST of their own.
@@ -614,6 +616,16 @@ impl std::hash::Hasher for ThreadHasher {
     }
 }
 
+/// A folder's messages moved to the conversations theirs were joined to: `to` gives a
+/// conversation's new id, when it has one.
+fn rejoin<'a>(known: &mut Indexed, to: impl Fn(&str) -> Option<&'a String>) {
+    for entry in known.messages.values_mut() {
+        if let Some(to) = to(&entry.thread) {
+            entry.thread = to.clone();
+        }
+    }
+}
+
 /// The threads that messages just `found` join with a message not indexed before: those
 /// with messages among `indexed`, when the one found is not another copy of one of them
 /// (Gmail's All Mail beside the inbox, a message in two folders). Their rows count more.
@@ -770,6 +782,15 @@ struct State {
     /// `tell_apart` goes by. `None` until it is first needed.
     #[serde(skip)]
     sent_at: Option<HashMap<u64, u32>>,
+    /// Conversations joined into another (`join_replies`), by the id each had, with the one
+    /// it is in now and when it was joined (`seq`). What was kept by the old id still finds
+    /// it (`now`): a snooze, a change made offline, a row on the screen. Up to
+    /// `JOINED_KEEP`, the oldest dropped first.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    joined: HashMap<String, (String, u64)>,
+    /// `join_split` was done: conversations are joined as their messages are found.
+    #[serde(default)]
+    split_joined: bool,
 }
 
 /// What an IMAP server said it can do (its CAPABILITY), upper case: `before` signing in
@@ -837,6 +858,8 @@ impl Default for State {
             keywords_ok: None,
             shared_ids: HashMap::new(),
             sent_at: None,
+            joined: HashMap::new(),
+            split_joined: true,
         }
     }
 }
@@ -881,10 +904,20 @@ impl State {
         if self.gmail_inbox_generation != generation {
             return false;
         }
+        // Read before a conversation was joined to another: kept joined too.
+        let mut known = known;
+        if !self.joined.is_empty() {
+            rejoin(&mut known, |thread| {
+                self.joined.get(thread).map(|(to, _)| to)
+            });
+        }
         if gmail && folder.role == Role::Inbox && !removed.is_empty() {
             let mut gone: HashSet<(&str, &str)> = removed
                 .iter()
-                .map(|(thread, message)| (thread.as_str(), message.as_str()))
+                .map(|(thread, message)| {
+                    let now = self.joined.get(thread).map_or(thread, |(to, _)| to);
+                    (now.as_str(), message.as_str())
+                })
                 .collect();
             // Another UID of the same message may still be here (or have just arrived).
             for entry in known.messages.values() {
@@ -946,6 +979,7 @@ impl State {
             one_folder: saved.one_folder,
             namespaces: saved.namespaces,
             shared_ids: saved.shared_ids,
+            joined: saved.joined,
             ..State::default()
         }
     }
@@ -1114,6 +1148,187 @@ impl State {
         self.log.push_back((self.seq, thread.to_string(), arrival));
         while self.log.len() > LOG_KEEP {
             self.log.pop_front();
+        }
+    }
+
+    /// Puts messages just found (`rows`, from a folder of `group`) in the conversation of
+    /// the message their thread is named after (`roots`: a reply's root, by UID), when that
+    /// one is indexed in another; and a conversation named after one of them in its own. A
+    /// reply that names only the message it answers (In-Reply-To alone, or References that
+    /// do not go back to the first message), or that came before it, is then not a
+    /// conversation of its own.
+    fn join_replies(
+        &mut self,
+        group: Option<&str>,
+        rows: &mut [(u32, Entry)],
+        roots: &HashMap<u32, String>,
+    ) {
+        for (_, entry) in rows.iter_mut() {
+            if !self.joined.contains_key(&entry.thread) {
+                continue;
+            }
+            if thread_in(group, &entry.message_id) == entry.thread {
+                // Its own first message, after all.
+                self.joined.remove(&entry.thread);
+            } else {
+                entry.thread = self.now(&entry.thread).to_string();
+            }
+        }
+        if roots.is_empty() {
+            return;
+        }
+        let wanted: HashSet<&str> = roots.values().map(String::as_str).collect();
+        let named: HashMap<String, &str> = rows
+            .iter()
+            .map(|(_, entry)| (thread_in(group, &entry.message_id), entry.thread.as_str()))
+            .filter(|(own, thread)| own != thread)
+            .collect();
+        let mut threads: HashMap<&str, &str> = rows
+            .iter()
+            .filter(|(_, entry)| wanted.contains(entry.message_id.as_str()))
+            .map(|(_, entry)| (entry.message_id.as_str(), entry.thread.as_str()))
+            .collect();
+        let mut renames: HashMap<String, String> = rows
+            .iter()
+            .filter_map(|(_, entry)| {
+                named
+                    .get(&entry.thread)
+                    .map(|to| (entry.thread.clone(), to.to_string()))
+            })
+            .collect();
+        for known in self.folders.values() {
+            if known.group.as_deref() != group {
+                continue;
+            }
+            for entry in known.messages.values() {
+                if wanted.contains(entry.message_id.as_str()) {
+                    threads.insert(entry.message_id.as_str(), entry.thread.as_str());
+                }
+                if let Some(thread) = named.get(&entry.thread) {
+                    renames.insert(entry.thread.clone(), thread.to_string());
+                }
+            }
+        }
+        for (uid, entry) in rows.iter() {
+            if let Some(thread) = roots.get(uid).and_then(|root| threads.get(root.as_str()))
+                && *thread != entry.thread
+            {
+                renames.insert(entry.thread.clone(), thread.to_string());
+            }
+        }
+        self.rename_threads(group, renames, rows);
+    }
+
+    /// `join_replies` for the whole index, once: for conversations split in an index kept
+    /// before it joined them.
+    fn join_split(&mut self) {
+        if std::mem::replace(&mut self.split_joined, true) {
+            return;
+        }
+        let groups: HashSet<Option<String>> = self
+            .folders
+            .values()
+            .map(|known| known.group.clone())
+            .collect();
+        for group in groups {
+            let mut named = HashMap::new();
+            let mut threads = HashSet::new();
+            for known in self.folders.values().filter(|known| known.group == group) {
+                for entry in known.messages.values() {
+                    let own = thread_in(group.as_deref(), &entry.message_id);
+                    if own != entry.thread {
+                        named.insert(own, entry.thread.clone());
+                    }
+                    threads.insert(entry.thread.as_str());
+                }
+            }
+            named.retain(|own, _| threads.contains(own.as_str()));
+            self.rename_threads(group.as_deref(), named, &mut []);
+        }
+    }
+
+    /// The id a conversation has now: another when it was joined to one (`joined`).
+    fn now<'a>(&'a self, thread: &'a str) -> &'a str {
+        self.joined.get(thread).map_or(thread, |(to, _)| to)
+    }
+
+    /// Moves every message of a conversation in `renames` (by its id) to the one it is
+    /// joined to, in `group`'s folders and `rows`, each told as changed. One whose first
+    /// message is here is a conversation of its own and stays: a message that came with the
+    /// Message-ID of that one and names another (made up to) never merges the two.
+    fn rename_threads(
+        &mut self,
+        group: Option<&str>,
+        mut renames: HashMap<String, String>,
+        rows: &mut [(u32, Entry)],
+    ) {
+        if renames.is_empty() {
+            return;
+        }
+        let known = self.folders.values();
+        let indexed = known
+            .filter(|known| known.group.as_deref() == group)
+            .flat_map(|known| known.messages.values().map(|entry| &**entry));
+        let firsts: HashSet<String> = indexed
+            .chain(rows.iter().map(|(_, entry)| entry))
+            .filter(|entry| renames.contains_key(&entry.thread))
+            .filter(|entry| thread_in(group, &entry.message_id) == entry.thread)
+            .map(|entry| entry.thread.clone())
+            .collect();
+        renames.retain(|from, _| !firsts.contains(from));
+        // Joined to one that is joined in turn: to where that one went. None in a loop.
+        let ends: HashMap<String, String> = renames
+            .keys()
+            .filter_map(|from| {
+                let mut to = &renames[from];
+                for _ in 0..renames.len() {
+                    match renames.get(to) {
+                        Some(next) => to = next,
+                        None => return Some((from.clone(), to.clone())),
+                    }
+                }
+                None
+            })
+            .collect();
+        renames = ends;
+        if renames.is_empty() {
+            return;
+        }
+        for (_, entry) in rows.iter_mut() {
+            if let Some(to) = renames.get(&entry.thread) {
+                entry.thread = to.clone();
+            }
+        }
+        for known in self.folders.values_mut() {
+            if known.group.as_deref() == group {
+                rejoin(known, |thread| renames.get(thread));
+            }
+        }
+        // Joined before to one that is joined now: to where it went.
+        for (to, _) in self.joined.values_mut() {
+            if let Some(end) = renames.get(to) {
+                *to = end.clone();
+            }
+        }
+        for (from, to) in renames {
+            self.note(&from, Arrival::No);
+            self.note(&to, Arrival::No);
+            // Where its messages were before Trash or Spam goes with them.
+            if let Some(kept) = self.kept_from.remove(&from) {
+                self.kept_from.entry(to.clone()).or_default().extend(kept);
+            }
+            if let Some(before) = self.origins.remove(&from) {
+                self.origins.entry(to.clone()).or_insert(before);
+            }
+            self.joined.remove(&to);
+            self.joined.insert(from, (to, self.seq));
+        }
+        if self.joined.len() > JOINED_KEEP {
+            let mut at: Vec<u64> = self.joined.values().map(|(_, at)| *at).collect();
+            at.sort_unstable();
+            // Some more than need to, so as not to do this at each join after.
+            let from = at[at.len() - JOINED_KEEP * 3 / 4];
+            self.joined.retain(|_, (_, at)| *at >= from);
         }
     }
 
@@ -3899,6 +4114,9 @@ impl Client {
             })?;
         }
         let mut state = self.state.lock().unwrap();
+        for (thread, _) in &mut touched {
+            *thread = state.now(thread).to_string();
+        }
         if first_look {
             let elsewhere: HashSet<&str> = state
                 .folders
@@ -4185,7 +4403,8 @@ impl Client {
             return Ok(None);
         }
         for thread in &noted {
-            state.note(thread, Arrival::No);
+            let thread = state.now(thread).to_string();
+            state.note(&thread, Arrival::No);
         }
         Ok(Some(!uids.is_empty()))
     }
@@ -4211,6 +4430,8 @@ impl Client {
         let receiver = self.receiver();
         let preview = connection.abilities.preview;
         let keywords = self.reads_keywords();
+        // Each reply's root (`thread_root_of`), for `State::join_replies`.
+        let mut roots = HashMap::new();
         let take = &mut |_: u32, fetched: &::imap::types::Fetches| {
             for fetch in fetched.iter() {
                 let Some(uid) = fetch.uid else { continue };
@@ -4241,17 +4462,18 @@ impl Client {
                     crate::mail::dmarc_domain(&results, &headers.from.address, &receiver);
                 let authenticity =
                     crate::mail::authenticity(&results, &headers.from.address, &receiver);
+                let root = thread_root_of(
+                    &headers.references,
+                    headers.in_reply_to.as_deref(),
+                    &message_id,
+                );
+                if root != message_id {
+                    roots.insert(uid, root.to_string());
+                }
                 rows.push((
                     uid,
                     Entry {
-                        thread: thread_in(
-                            group,
-                            thread_root_of(
-                                &headers.references,
-                                headers.in_reply_to.as_deref(),
-                                &message_id,
-                            ),
-                        ),
+                        thread: thread_in(group, root),
                         message_id,
                         dmarc_domain,
                         authenticity,
@@ -4296,6 +4518,7 @@ impl Client {
         let dated = rows.iter_mut().filter(|(uid, _)| !undated.contains(uid));
         let mut state = self.state.lock().unwrap();
         state.tell_apart(folder.role_in_place(), dated.map(|(_, entry)| entry));
+        state.join_replies(group, &mut rows, &roots);
         Ok(rows)
     }
 
@@ -4512,7 +4735,8 @@ impl Client {
             | View::Snoozed
             | View::Reminders
             | View::Scheduled
-            | View::Screener => Vec::new(),
+            | View::Screener
+            | View::Files => Vec::new(),
         })
     }
 
@@ -4769,10 +4993,12 @@ impl Client {
             .collect();
         uids.sort_unstable();
         let uids = uids.split_off(uids.len().saturating_sub(OLDER_REPLIES));
-        let rows: Vec<(u32, Entry)> = self
-            .fetch_rows(connection, folder, &uids)?
+        let rows = self.fetch_rows(connection, folder, &uids)?;
+        // What was just found may have joined it to another conversation.
+        let now = self.thread_now(thread);
+        let rows: Vec<(u32, Entry)> = rows
             .into_iter()
-            .filter(|(_, entry)| entry.thread == thread)
+            .filter(|(_, entry)| entry.thread == now)
             .collect();
         if rows.is_empty() {
             return Ok(false);
@@ -4793,12 +5019,12 @@ impl Client {
             .extend(rows.into_iter().map(|(uid, entry)| (uid, entry.into())));
         // Other threads' replies found before go when there are too many to look at in one
         // command: those threads find them again when opened.
-        let dropped = known.cap_below(UIDS_AT_ONCE, thread);
+        let dropped = known.cap_below(UIDS_AT_ONCE, &now);
         self.replies_searched.lock().unwrap().forget(&dropped);
         for other in &dropped {
             state.note(other, Arrival::No);
         }
-        state.note(thread, Arrival::No);
+        state.note(&now, Arrival::No);
         Ok(true)
     }
 
@@ -4844,9 +5070,15 @@ impl Client {
             .trim()
             .to_string();
         Ok(
-            (thread_in(group, &root) == thread && crate::mail::is_message_id(&root))
-                .then_some(root),
+            (self.thread_now(&thread_in(group, &root)) == self.thread_now(thread)
+                && crate::mail::is_message_id(&root))
+            .then_some(root),
         )
+    }
+
+    /// The id a thread has now (`State::now`).
+    fn thread_now(&self, thread: &str) -> String {
+        self.state.lock().unwrap().now(thread).to_string()
     }
 
     /// The thread a message in the index is in.
@@ -4871,14 +5103,22 @@ impl Client {
     }
 
     /// `copies_in` for many threads, from one look at the index: each thread's copies in
-    /// the same order `copies_in` gives them.
+    /// the same order `copies_in` gives them, by the id asked for.
     fn copies_of<'a>(
         &self,
         folders: &[Folder],
         threads: impl IntoIterator<Item = &'a str>,
     ) -> HashMap<String, Vec<(Folder, u32, Entry)>> {
-        let wanted: ThreadIds = threads.into_iter().collect();
         let state = self.state.lock().unwrap();
+        let mut asked: Vec<(&str, &str)> = Vec::new();
+        let mut wanted = ThreadIds::default();
+        for thread in threads {
+            let now = state.now(thread);
+            if now != thread {
+                asked.push((thread, now));
+            }
+            wanted.insert(now);
+        }
         let mut copies: HashMap<String, Vec<(Folder, u32, Entry)>> = HashMap::new();
         for folder in folders {
             if let Some(known) = state.folders.get(&folder.name) {
@@ -4893,12 +5133,18 @@ impl Client {
                 }
             }
         }
+        for (thread, now) in asked {
+            if let Some(found) = copies.get(now).cloned() {
+                copies.insert(thread.to_string(), found);
+            }
+        }
         copies
     }
 
-    /// `copies`, in these folders.
+    /// `copies`, in these folders. Those of the thread it was joined to, for one that was.
     fn copies_in(&self, folders: &[Folder], thread: &str) -> Vec<(Folder, u32, Entry)> {
         let state = self.state.lock().unwrap();
+        let thread = state.now(thread);
         let mut copies = Vec::new();
         for folder in folders {
             if let Some(known) = state.folders.get(&folder.name) {
@@ -5976,7 +6222,7 @@ impl Client {
             Err(_) => (thread, None),
         };
         let item = Relabel {
-            thread: thread.to_string(),
+            thread: self.thread_now(thread),
             message: message.map(str::to_string),
             add: add.iter().map(|l| l.to_string()).collect(),
             remove: remove.iter().map(|l| l.to_string()).collect(),
@@ -5994,6 +6240,24 @@ impl Client {
     fn relabel_all(&self, items: &[Relabel]) -> Vec<Result<()>> {
         if items.is_empty() {
             return Vec::new();
+        }
+        // A thread asked for by the id it had before it was joined to another too
+        // (`State::joined`): each time in its own go, or it would be copied twice.
+        let mut asked = HashSet::new();
+        let (first, again): (Vec<usize>, Vec<usize>) = (0..items.len())
+            .partition(|at| asked.insert((&items[*at].thread, &items[*at].message)));
+        if !again.is_empty() {
+            let first_items: Vec<Relabel> = first.iter().map(|at| items[*at].clone()).collect();
+            let mut results: Vec<(usize, Result<()>)> = first
+                .into_iter()
+                .zip(self.relabel_all(&first_items))
+                .collect();
+            for at in again {
+                let result = self.relabel_all(std::slice::from_ref(&items[at])).pop();
+                results.push((at, result.expect("one result for one thread")));
+            }
+            results.sort_by_key(|(at, _)| *at);
+            return results.into_iter().map(|(_, result)| result).collect();
         }
         let mut touched = HashSet::new();
         let mut planned: Vec<Result<()>> = Vec::new();
@@ -6233,7 +6497,8 @@ impl Client {
         change: Change,
         copies: &[(Folder, u32, Entry)],
     ) -> Relabel {
-        let mut relabel = self.thread_relabel_for(id, message, change, copies);
+        let id = self.thread_now(id);
+        let mut relabel = self.thread_relabel_for(&id, message, change, copies);
         relabel.message = message.map(str::to_string);
         relabel
     }
@@ -7686,6 +7951,7 @@ impl Provider for Client {
                 let reshaped = state.reshaped;
                 *state = State::taken_up(saved);
                 state.reshaped = reshaped;
+                state.join_split();
             }
         }
         // Another store, or the index taken up from it: saved to it at the next check. The
@@ -8823,7 +9089,7 @@ impl Provider for Client {
             .map(|id| match row_parts(id) {
                 Ok((thread, message)) => Relabel {
                     message: message.map(str::to_string),
-                    ..Relabel::of(thread, add, remove)
+                    ..Relabel::of(&self.thread_now(thread), add, remove)
                 },
                 // Refused as it is (`plan_relabel`).
                 Err(_) => Relabel::of(id, add, remove),
@@ -10476,6 +10742,7 @@ impl PageFrom {
 
 /// One thread's relabel in a batch (`Client::relabel_all`): labels added and taken off,
 /// and where each message goes back to (`relabel_back`).
+#[derive(Clone)]
 struct Relabel {
     thread: String,
     /// Only this message's copies (`message_hash`), for a message row; else every one.
@@ -16972,6 +17239,182 @@ mod tests {
         }
     }
 
+    /// An index with these folders, each with these messages (Message-ID, thread) at
+    /// UIDs 1, 2, …
+    fn index_of(folders: &[(&str, &[(&str, &str)])]) -> State {
+        let mut state = State::default();
+        for (name, messages) in folders {
+            let mut known = Indexed::default();
+            for (n, (id, thread)) in messages.iter().enumerate() {
+                known
+                    .messages
+                    .insert(n as u32 + 1, entry(id, thread, 1_000, true).into());
+            }
+            state.folders.insert(name.to_string(), known);
+        }
+        state
+    }
+
+    fn thread_in_index(state: &State, folder: &str, uid: u32) -> String {
+        state.folders[folder].messages[&uid].thread.clone()
+    }
+
+    #[test]
+    fn a_reply_naming_only_the_message_it_answers_joins_its_conversation() {
+        // Ana's message and your reply, filed; her answer names only your reply.
+        let (a, b) = (thread_id("<a@x>"), thread_id("<b@x>"));
+        let mut state = index_of(&[("Archive", &[("<a@x>", &a)]), ("Sent", &[("<b@x>", &a)])]);
+        let mut rows = vec![(7, entry("<c@x>", &b, 2_000, false))];
+        let roots = HashMap::from([(7, "<b@x>".to_string())]);
+        let at = state.seq;
+        state.kept_from.insert(
+            b.clone(),
+            BTreeMap::from([("<c@x>".to_string(), vec!["Work".to_string()])]),
+        );
+        state.join_replies(None, &mut rows, &roots);
+        assert_eq!(
+            rows[0].1.thread, a,
+            "in the conversation of the message it answers"
+        );
+        let told: Vec<&str> = state
+            .log
+            .iter()
+            .filter(|(seq, ..)| *seq > at)
+            .map(|(_, t, _)| t.as_str())
+            .collect();
+        assert!(told.contains(&a.as_str()), "{told:?}");
+        assert_eq!(state.now(&b), a, "what was kept by its old id finds it");
+        assert!(state.kept_from.contains_key(&a) && !state.kept_from.contains_key(&b));
+
+        // Another naming your reply, which is gone by now: still in the conversation.
+        state.folders.remove("Sent");
+        let mut rows = vec![(9, entry("<e@x>", &b, 3_000, false))];
+        state.join_replies(None, &mut rows, &HashMap::from([(9, "<b@x>".to_string())]));
+        assert_eq!(rows[0].1.thread, a);
+
+        // The conversation joined to another in turn: both old ids follow.
+        let z = thread_id("<z@x>");
+        let archive = state.folders.get_mut("Archive").unwrap();
+        archive.messages = BTreeMap::from([(1, entry("<c@x>", &a, 1_000, true).into())]);
+        let mut rows = vec![(10, entry("<a@x>", &z, 500, false))];
+        state.join_replies(None, &mut rows, &HashMap::from([(10, "<z@x>".to_string())]));
+        assert_eq!(thread_in_index(&state, "Archive", 1), z);
+        assert_eq!((state.now(&a), state.now(&b)), (z.as_str(), z.as_str()));
+
+        // A reply that names a message not indexed stays a conversation of its own.
+        let mut rows = vec![(8, entry("<z@x>", &thread_id("<y@x>"), 2_000, false))];
+        let roots = HashMap::from([(8, "<y@x>".to_string())]);
+        state.join_replies(None, &mut rows, &roots);
+        assert_eq!(rows[0].1.thread, thread_id("<y@x>"));
+    }
+
+    #[test]
+    fn a_message_found_after_its_reply_takes_the_reply_into_its_conversation() {
+        // Her answer (naming only your reply) indexed first; then your reply, in Sent.
+        let (a, b) = (thread_id("<a@x>"), thread_id("<b@x>"));
+        let mut state = index_of(&[("INBOX", &[("<c@x>", &b)]), ("Archive", &[("<a@x>", &a)])]);
+        // A look at the inbox under way, read before the join.
+        let inbox = state.folders["INBOX"].clone();
+        let mut rows = vec![(3, entry("<b@x>", &a, 1_500, true))];
+        let roots = HashMap::from([(3, "<a@x>".to_string())]);
+        state.join_replies(None, &mut rows, &roots);
+        assert_eq!(thread_in_index(&state, "INBOX", 1), a);
+        let folder = Folder {
+            name: "INBOX".into(),
+            role: Role::Inbox,
+            shared: None,
+        };
+        assert!(state.keep_folder(&folder, inbox, false, 0, &[]));
+        assert_eq!(thread_in_index(&state, "INBOX", 1), a, "kept joined");
+    }
+
+    #[test]
+    fn conversations_split_in_an_index_kept_before_are_joined_when_it_is_taken_up() {
+        let (a, b, d) = (thread_id("<a@x>"), thread_id("<b@x>"), thread_id("<d@x>"));
+        // Her answer named only your reply; a later one named only her answer.
+        let mut state = index_of(&[
+            ("Archive", &[("<a@x>", &a)]),
+            ("Sent", &[("<b@x>", &a)]),
+            (
+                "INBOX",
+                &[("<d@x>", &b), ("<e@x>", &d), ("<f@x>", &thread_id("<f@x>"))],
+            ),
+        ]);
+        state.split_joined = false;
+        state.join_split();
+        assert_eq!(state.now(&b), a);
+        assert_eq!(state.now(&d), a);
+        assert_eq!(thread_in_index(&state, "INBOX", 1), a);
+        assert_eq!(thread_in_index(&state, "INBOX", 2), a, "joined in turn");
+        assert_eq!(
+            thread_in_index(&state, "INBOX", 3),
+            thread_id("<f@x>"),
+            "others left"
+        );
+        assert_eq!(thread_in_index(&state, "Archive", 1), a);
+    }
+
+    #[test]
+    fn a_message_made_up_to_name_two_conversations_does_not_merge_them() {
+        let (a, b) = (thread_id("<a@x>"), thread_id("<b@x>"));
+        let folders: &[(&str, &[(&str, &str)])] =
+            &[("Archive", &[("<a@x>", &a), ("<b@x>", &b), ("<c@x>", &b)])];
+        // It has the Message-ID of one conversation's first message, and names the other's.
+        let mut state = index_of(folders);
+        let mut rows = vec![(1, entry("<b@x>", &a, 9_000, false))];
+        state.join_replies(None, &mut rows, &HashMap::from([(1, "<a@x>".to_string())]));
+        assert_eq!(thread_in_index(&state, "Archive", 2), b);
+        assert_eq!(thread_in_index(&state, "Archive", 3), b);
+        assert!(state.joined.is_empty());
+        // Nor in an index kept with it.
+        let mut state = index_of(folders);
+        let forged = index_of(&[("Junk", &[("<b@x>", &a)])]);
+        state.folders.extend(forged.folders);
+        state.split_joined = false;
+        state.join_split();
+        assert_eq!(thread_in_index(&state, "Archive", 3), b);
+    }
+
+    #[test]
+    fn a_joined_conversation_opens_and_changes_by_the_id_it_had() {
+        let (a, b) = (thread_id("<a@x>"), thread_id("<b@x>"));
+        let client = offline_client();
+        let folder = |name: &str, role| Folder {
+            name: name.into(),
+            role,
+            shared: None,
+        };
+        let folders = vec![
+            folder("INBOX", Role::Inbox),
+            folder("Archive", Role::Archive),
+        ];
+        *client.folders.lock().unwrap() = Some(folders.clone());
+        let mut state = index_of(&[
+            ("INBOX", &[("<c@x>", &b)]),
+            ("Archive", &[("<a@x>", &a), ("<b@x>", &a)]),
+        ]);
+        state.split_joined = false;
+        state.join_split();
+        // Kept with the index.
+        let state: State = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(state.split_joined);
+        *client.state.lock().unwrap() = state;
+
+        let summary = client.summary(&b, false).unwrap();
+        assert_eq!(
+            (summary.id.as_str(), summary.message_count),
+            (b.as_str(), 3)
+        );
+        assert_eq!(client.copies_in(&folders, &b).len(), 3);
+        let copies = client.copies_of(&folders, [a.as_str(), b.as_str()]);
+        assert_eq!((copies[&a].len(), copies[&b].len()), (3, 3));
+        // The lists drop the old row: the change feed names it, and it is no thread now.
+        let rows = client.summaries(&[a.clone(), b.clone()], false).unwrap();
+        assert!(rows[0].is_some() && rows[1].is_none());
+        let trash = client.relabel_for(&b, None, Change::Trash, &copies[&b]);
+        assert_eq!(trash.thread, a);
+    }
+
     #[test]
     fn versions_of_a_draft_in_a_shared_mailbox_or_all_mail_are_one_message() {
         let shared = |role| Folder {
@@ -20180,6 +20623,47 @@ mod live {
         assert!(changes.threads.contains(&plans.id), "{changes:?}");
         let again = c.summary(&plans.id, false).unwrap();
         assert!(again.labels.contains(&work.id), "{:?}", again.labels);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_a_reply_naming_only_your_reply_is_listed_with_its_filed_conversation() {
+        let c = client(&format!("join{}@example.org", std::process::id()));
+        // Ana's message filed in Archive (Done); your reply in Sent.
+        put(
+            &c,
+            "Archive",
+            &mail("<a@x>", "Checking in", "", "How are you?"),
+            true,
+        );
+        let reply = "In-Reply-To: <a@x>\r\nReferences: <a@x>\r\n";
+        put(
+            &c,
+            "Sent",
+            &mail("<b@x>", "Re: Checking in", reply, "Well, thanks."),
+            true,
+        );
+        let (done, _) = c.threads_page(View::Done, None, 30, None).unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(c.thread(&done[0].id).unwrap().len(), 2);
+
+        // Her answer names only your reply.
+        let answer = "In-Reply-To: <b@x>\r\n";
+        put(
+            &c,
+            "INBOX",
+            &mail("<c@x>", "Re: Checking in", answer, "Happy New Year!"),
+            false,
+        );
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(
+            inbox[0].id, done[0].id,
+            "the filed conversation, back in the inbox"
+        );
+        let messages = c.thread(&inbox[0].id).unwrap();
+        let ids: Vec<&str> = messages.iter().map(|m| m.message_id.as_str()).collect();
+        assert_eq!(ids, ["<a@x>", "<b@x>", "<c@x>"]);
     }
 
     #[test]

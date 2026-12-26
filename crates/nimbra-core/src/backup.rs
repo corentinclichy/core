@@ -724,7 +724,9 @@ impl FilterPlan {
 
 /// `settings` with only the accounts of these ids, to export for another device that is to
 /// have no other (`phone_setup`): nothing set up for the ones left out stays, their shared
-/// signatures and the Spaces only they were in included.
+/// signatures and the Spaces only they were in included, nor whose pictures are shown, which
+/// may be their correspondents. Templates are no account's and all stay. The app's own part of
+/// the file (`export_with`'s `app`) is the caller's to make from what this gives.
 pub fn only_accounts(settings: &Settings, ids: &[&str]) -> Settings {
     let mut only = settings.clone();
     let left_out: Vec<&str> = settings
@@ -750,6 +752,7 @@ pub fn only_accounts(settings: &Settings, ids: &[&str]) -> Settings {
         .collect();
     only.spaces.retain(|space| used.contains(&space.id));
     if !left_out.is_empty() {
+        only.images_from.clear();
         // The names of labels folded or put in order in the sidebar: All inboxes keeps every
         // account's by name alone, so which are whose is not known.
         // Any other key with something after a colon may be about an account left out.
@@ -990,6 +993,7 @@ impl Backup {
                 None => FilterPlan {
                     email: email.to_string(),
                     failed: true,
+                    skipped: account.filters.len(),
                     ..FilterPlan::default()
                 },
             };
@@ -1391,7 +1395,9 @@ mod tests {
         let anas = from.default_signature["b1"].clone();
         from.sidebar_order
             .insert("labels:every".into(), vec!["Ana3".into()]);
+        from.images_from = vec!["friend.of.ana@example.net".into()];
         let only = only_accounts(&from, &["b1"]);
+        assert!(only.images_from.is_empty());
         assert_eq!(
             only.collapsed,
             ["mailbox", "fold:labels:b1:Work", "inbox:labels:b1"]
@@ -1417,6 +1423,7 @@ mod tests {
         // Every account: nothing is lost.
         let all = only_accounts(&from, &["", "b1"]);
         assert_eq!(all.signatures.len(), 2);
+        assert_eq!(all.images_from, from.images_from);
         assert_eq!(all.collapsed, from.collapsed);
         assert_eq!(all.sidebar_order, from.sidebar_order);
     }

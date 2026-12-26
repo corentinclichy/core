@@ -20,9 +20,10 @@
 //! The code is no link (`SCHEME` is registered to no app), and the apps must only take one
 //! from their own camera: a link in an email could otherwise bring someone else's settings.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -52,8 +53,13 @@ const MAX_NAME: usize = 64;
 const MAX_HELLO: usize = 1024;
 /// What one phone's whole exchange may take.
 const EXCHANGE: Duration = Duration::from_secs(30);
+/// How long a connection has to show that it knows the code: a stray does not keep its
+/// place for the whole exchange.
+const GREETING: Duration = Duration::from_secs(3);
 /// Connections answered at once: one phone, and room for strays.
-const MAX_CONNECTIONS: usize = 8;
+const MAX_CONNECTIONS: usize = 16;
+/// And from one address: a device on the network cannot take every place.
+const MAX_FROM_ONE: usize = 4;
 const ACCEPT_EVERY: Duration = Duration::from_millis(50);
 /// How often a connection with nothing to read, or no room to write, is looked at again.
 const TICK: Duration = Duration::from_millis(10);
@@ -118,12 +124,28 @@ impl Code {
         if parts.next().is_some() || hosts.is_empty() || hosts.len() > MAX_HOSTS {
             return None;
         }
+        // Never a server on the internet: a code printed on a page, or sent to someone, could
+        // otherwise bring settings its maker chose.
+        if !hosts.iter().all(is_local) {
+            return None;
+        }
         Some(Code {
             key: key.try_into().ok()?,
             port,
             hosts,
         })
     }
+}
+
+/// An address on a local network. This machine's own only in tests.
+fn is_local(ip: &Ipv4Addr) -> bool {
+    if ip.is_loopback() {
+        return cfg!(any(test, feature = "test-support"));
+    }
+    !(crate::rich::is_public(IpAddr::V4(*ip))
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast())
 }
 
 /// Whether `text` is a code from a computer, of any version: for a camera to pass over every
@@ -312,7 +334,8 @@ struct Shared {
     changed: Condvar,
     /// The offer is over: every connection stops, one being given the settings too.
     over: AtomicBool,
-    connections: AtomicUsize,
+    /// How many connections are being answered, by where they come from.
+    connections: Mutex<HashMap<IpAddr, usize>>,
 }
 
 impl Shared {
@@ -329,6 +352,27 @@ impl Shared {
     fn waiting(&self) -> bool {
         locked(&self.inside).state == OfferState::Waiting
     }
+
+    /// Takes a place for a connection from `peer`, when there is one.
+    fn admit(&self, peer: IpAddr) -> bool {
+        let mut connections = locked(&self.connections);
+        let from_it = connections.get(&peer).copied().unwrap_or(0);
+        if from_it >= MAX_FROM_ONE || connections.values().sum::<usize>() >= MAX_CONNECTIONS {
+            return false;
+        }
+        connections.insert(peer, from_it + 1);
+        true
+    }
+
+    fn leave(&self, peer: IpAddr) {
+        let mut connections = locked(&self.connections);
+        if let Some(from_it) = connections.get_mut(&peer) {
+            *from_it -= 1;
+            if *from_it == 0 {
+                connections.remove(&peer);
+            }
+        }
+    }
 }
 
 /// The computer's side: listens from `open` until a phone has the settings, two minutes
@@ -340,7 +384,8 @@ pub struct Offer {
 
 impl Offer {
     /// Starts offering `settings` (`backup::export_with`'s bytes) on the local network. An
-    /// error says there is no network to do it on, or that listening was refused.
+    /// error says there is no network to do it on, that listening was refused, or that they are
+    /// larger than a phone takes (`backup::MAX_BYTES`).
     pub fn open(settings: Vec<u8>) -> Result<Offer> {
         let mut hosts = local_hosts();
         // Tests run on machines without a network too.
@@ -354,6 +399,9 @@ impl Offer {
     }
 
     fn open_on(settings: Vec<u8>, hosts: Vec<Ipv4Addr>, lifetime: Duration) -> Result<Offer> {
+        if settings.len() > backup::MAX_BYTES {
+            bail!("the settings are too large to hand over");
+        }
         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         listener.set_nonblocking(true)?;
         let key = random()?;
@@ -370,12 +418,13 @@ impl Offer {
             }),
             changed: Condvar::new(),
             over: AtomicBool::new(false),
-            connections: AtomicUsize::new(0),
+            connections: Mutex::default(),
         });
         let listening = shared.clone();
+        let here = hosts.clone();
         std::thread::Builder::new()
             .name("phone-setup".into())
-            .spawn(move || listen(&listener, &listening))?;
+            .spawn(move || listen(&listener, &here, &listening))?;
         Ok(Offer {
             code: Code { key, port, hosts }.write(),
             shared,
@@ -394,8 +443,11 @@ impl Offer {
     }
 
     /// The settings to give from now on. The code stays the same. Returns their number, for
-    /// `taken`.
+    /// `taken`. Settings larger than a phone takes end the offer (`Expired`): `open` then says why.
     pub fn put(&self, settings: Vec<u8>) -> u64 {
+        if settings.len() > backup::MAX_BYTES {
+            self.close();
+        }
         let mut inside = locked(&self.shared.inside);
         inside.number += 1;
         if inside.state == OfferState::Waiting {
@@ -433,7 +485,7 @@ impl Drop for Offer {
     }
 }
 
-fn listen(listener: &TcpListener, shared: &Arc<Shared>) {
+fn listen(listener: &TcpListener, here: &[Ipv4Addr], shared: &Arc<Shared>) {
     while shared.waiting() {
         // A phone that came in time is let finish.
         if shared.until.passed() && !locked(&shared.inside).claimed {
@@ -441,9 +493,14 @@ fn listen(listener: &TcpListener, shared: &Arc<Shared>) {
             break;
         }
         match listener.accept() {
-            Ok((stream, _)) => {
-                if shared.connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-                    shared.connections.fetch_sub(1, Ordering::SeqCst);
+            Ok((stream, peer)) => {
+                // Only on the networks the code is for, not every one the computer is on.
+                let asked = stream.local_addr().map(|at| at.ip());
+                if !asked.is_ok_and(|at| here.iter().any(|host| IpAddr::V4(*host) == at)) {
+                    continue;
+                }
+                let peer = peer.ip();
+                if !shared.admit(peer) {
                     continue;
                 }
                 let answering = shared.clone();
@@ -452,10 +509,10 @@ fn listen(listener: &TcpListener, shared: &Arc<Shared>) {
                     .spawn(move || {
                         // Why one failed is nobody's to see: a stray, or a phone that left.
                         let _ = answer(stream, &answering);
-                        answering.connections.fetch_sub(1, Ordering::SeqCst);
+                        answering.leave(peer);
                     });
                 if spawned.is_err() {
-                    shared.connections.fetch_sub(1, Ordering::SeqCst);
+                    shared.leave(peer);
                 }
             }
             Err(_) => std::thread::sleep(ACCEPT_EVERY),
@@ -465,7 +522,7 @@ fn listen(listener: &TcpListener, shared: &Arc<Shared>) {
 
 /// One connection, from the greeting to the phone's word that it has the settings.
 fn answer(stream: TcpStream, shared: &Shared) -> Result<()> {
-    let mut line = Line::new(stream, Deadline::after(EXCHANGE), &shared.over)?;
+    let mut line = Line::new(stream, Deadline::after(GREETING), &shared.over)?;
     let ours: [u8; KEY] = random()?;
     line.write(MAGIC)?;
     line.write(&ours)?;
@@ -476,6 +533,7 @@ fn answer(stream: TcpStream, shared: &Shared) -> Result<()> {
     let device = device_name(&String::from_utf8_lossy(&hello));
 
     // It has the code.
+    line.until = Deadline::after(EXCHANGE);
     {
         let mut inside = locked(&shared.inside);
         if inside.claimed || inside.state != OfferState::Waiting || shared.until.passed() {
@@ -547,7 +605,7 @@ fn ranked(interfaces: impl Iterator<Item = (String, Ipv4Addr)>) -> Vec<Ipv4Addr>
         "vethernet",
     ];
     let mut hosts: Vec<(u8, Ipv4Addr)> = interfaces
-        .filter(|(_, ip)| !ip.is_loopback() && !ip.is_unspecified())
+        .filter(|(_, ip)| !ip.is_loopback() && is_local(ip))
         .map(|(name, ip)| {
             let name = name.to_ascii_lowercase();
             let unlikely = VIRTUAL.iter().any(|v| name.starts_with(v));
@@ -600,8 +658,8 @@ impl std::error::Error for SetupError {}
 
 /// The phone's side: the settings of the computer that shows `code`, as a backup's bytes,
 /// checked to be one (`Backup::read`). `device` is this phone's name, for the computer to
-/// show. Goes to the local network and blocks, for half a minute at most when nothing answers;
-/// setting `cancel` ends that early.
+/// show. Goes to the local network and blocks: over half a minute when nothing answers, and as
+/// long again for the exchange. Setting `cancel` ends that early, within two seconds.
 pub fn receive(code: &str, device: &str, cancel: &AtomicBool) -> Result<Vec<u8>, SetupError> {
     let code = Code::read(code)?;
     let stream = connect(&code, cancel, LOOK_FOR)?;
@@ -691,6 +749,18 @@ mod tests {
         connect(&code, &AtomicBool::new(false), Duration::ZERO)
     }
 
+    fn wait_for(what: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !what() {
+            assert!(Instant::now() < until, "did not come");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn answering(shared: &Shared) -> usize {
+        locked(&shared.connections).values().sum()
+    }
+
     fn settled(offer: &Offer) -> OfferState {
         let until = Instant::now() + Duration::from_secs(5);
         while offer.state() == OfferState::Waiting && Instant::now() < until {
@@ -750,7 +820,7 @@ mod tests {
         offer.withdraw();
         let code = offer.code().to_string();
         let phone = std::thread::spawn(move || scan(&code));
-        std::thread::sleep(Duration::from_millis(200));
+        wait_for(|| locked(&offer.shared.inside).claimed);
         assert!(!phone.is_finished());
         offer.put(settings(30));
         assert_eq!(phone.join().unwrap().unwrap(), settings(30));
@@ -816,11 +886,10 @@ mod tests {
         let offer = offer(long_settings());
         let (mut line, key, salts) = phone_at_hello(&offer);
         let shared = offer.shared.clone();
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(shared.connections.load(Ordering::SeqCst), 1);
+        wait_for(|| locked(&shared.inside).taken.is_some());
+        assert_eq!(answering(&shared), 1);
         drop(offer);
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(shared.connections.load(Ordering::SeqCst), 0);
+        wait_for(|| answering(&shared) == 0);
         let got = line.take(&sealer(&key, &salts, SETTINGS), backup::MAX_BYTES);
         assert!(got.is_err());
         assert_eq!(locked(&shared.inside).state, OfferState::Expired);
@@ -834,7 +903,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
         let phone = std::thread::spawn(move || receive(&code, "Gone", &cancelled));
-        std::thread::sleep(Duration::from_millis(200));
+        wait_for(|| locked(&offer.shared.inside).claimed);
         cancel.store(true, Ordering::SeqCst);
         assert_eq!(phone.join().unwrap(), Err(SetupError::Cancelled));
         offer.put(settings(10));
@@ -867,10 +936,36 @@ mod tests {
     fn strays_that_say_nothing_do_not_keep_a_phone_out() {
         let offer = offer(settings(10));
         let port = Code::read(offer.code()).unwrap().port;
-        let _strays: Vec<TcpStream> = (0..MAX_CONNECTIONS - 1)
+        // As many as there is room for, and more: they lose their place soon.
+        let _strays: Vec<TcpStream> = (0..MAX_CONNECTIONS + 2)
             .map(|_| TcpStream::connect((HERE, port)).unwrap())
             .collect();
+        wait_for(|| answering(&offer.shared) == MAX_FROM_ONE);
         assert!(scan(offer.code()).is_ok());
+    }
+
+    #[test]
+    fn one_address_never_takes_every_place() {
+        let offer = offer(settings(10));
+        let from = |n: u8| IpAddr::V4(Ipv4Addr::new(192, 168, 1, n));
+        let admitted = |n| {
+            (0..MAX_CONNECTIONS)
+                .filter(|_| offer.shared.admit(from(n)))
+                .count()
+        };
+        assert_eq!(admitted(1), MAX_FROM_ONE);
+        assert!(offer.shared.admit(from(2)));
+        offer.shared.leave(from(1));
+        assert!(offer.shared.admit(from(1)) && !offer.shared.admit(from(1)));
+    }
+
+    #[test]
+    fn settings_too_large_for_a_phone_are_not_offered() {
+        let large = vec![b' '; backup::MAX_BYTES + 1];
+        assert!(Offer::open_on(large.clone(), vec![HERE], LIFETIME).is_err());
+        let offer = offer(settings(10));
+        offer.put(large);
+        assert_eq!(offer.state(), OfferState::Expired);
     }
 
     #[test]
@@ -918,8 +1013,13 @@ mod tests {
             format!("nimbra-setup:1:{key}:0:10.0.0.2"),
             format!("nimbra-setup:1:{key}:5000:"),
             format!("nimbra-setup:1:{key}:5000:example.com"),
-            format!("nimbra-setup:1:{key}:5000:1.1.1.1,1.1.1.2,1.1.1.3,1.1.1.4,1.1.1.5"),
+            format!("nimbra-setup:1:{key}:5000:10.1.1.1,10.1.1.2,10.1.1.3,10.1.1.4,10.1.1.5"),
             format!("nimbra-setup:1:{key}:5000:10.0.0.2:more"),
+            // Not on a local network.
+            format!("nimbra-setup:1:{key}:5000:8.8.8.8"),
+            format!("nimbra-setup:1:{key}:5000:10.0.0.2,8.8.8.8"),
+            format!("nimbra-setup:1:{key}:5000:224.0.0.1"),
+            format!("nimbra-setup:1:{key}:5000:0.0.0.0"),
             format!("{good}{}", ",10.0.0.3".repeat(40)),
         ] {
             assert_eq!(why(&bad), Some(SetupError::NotACode), "{bad}");
@@ -933,7 +1033,7 @@ mod tests {
     }
 
     #[test]
-    fn the_code_has_the_wifi_before_virtual_networks_and_never_loopback() {
+    fn the_code_has_the_wifi_before_virtual_networks_and_only_local_addresses() {
         let interfaces = [
             ("lo0", [127, 0, 0, 1]),
             ("utun4", [10, 8, 0, 2]),
@@ -951,7 +1051,7 @@ mod tests {
         let shown: Vec<String> = hosts.iter().map(Ipv4Addr::to_string).collect();
         assert_eq!(
             shown,
-            ["192.168.1.24", "130.60.1.2", "10.8.0.2", "192.168.64.1"]
+            ["192.168.1.24", "10.8.0.2", "192.168.64.1", "172.17.0.1"]
         );
     }
 }

@@ -76,13 +76,14 @@ impl PhoneSetup {
     /// The settings of the computer showing `code`, as a backup's bytes for
     /// `Engine::review_settings_backup` and `import_settings_backup`. `device_name` is what
     /// the computer shows this phone as. Changes nothing here. Local network: it blocks for
-    /// up to half a minute while the computer does not answer (the first time, iOS asks
-    /// whether the app may use the local network meanwhile).
+    /// over half a minute while the computer does not answer (the first time, iOS asks
+    /// whether the app may use the local network meanwhile), and as long again on a slow
+    /// network: never on the main thread.
     pub fn receive(&self, code: String, device_name: String) -> Result<Vec<u8>, PhoneSetupError> {
         phone_setup::receive(&code, &device_name, &self.cancelled).map_err(Into::into)
     }
 
-    /// Ends `receive`, from another thread: it then fails with `Cancelled`.
+    /// Ends `receive`, from another thread: it then fails with `Cancelled`, within two seconds.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
     }
