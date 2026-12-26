@@ -4,13 +4,14 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+
+- `mail::View` has `Screener`, `blocking::Screen` has `gate` and no longer implements `Debug` and `PartialEq`, and `mail::Summary` has `arrived_ms`, so code that matches or builds them must take them in. The Swift and Kotlin APIs are unchanged.
+
 ### Added
 
-- **`screener` holds back the first mail from someone the user does not know**, until the user lets them in (`allow`) or blocks them. It is off until `set_on`, for each account. The mail is not moved: it stays in the inbox on the server, and only the inbox lists and the notifications leave it out. The macOS app calls it Gatekeeper.
-
-### Changed
-
-- **Breaking (Rust):** `mail::View` has `Screener`, and `blocking::Screen` has `gate` and no longer implements `Debug` and `PartialEq`. The Swift and Kotlin APIs are unchanged.
+- **`screener` holds back the first mail from someone the user does not know**, until the user lets them in (`allow`) or blocks them. It is off until `set_on`, for each account. The mail is not moved: it stays in the inbox on the server, and only the inbox lists and the notifications leave it out. The macOS app calls it Gatekeeper. Clearing the kept mail keeps the answers (`screener::clear_mail_soon`). Thanks, [corentinclichy](https://github.com/corentinclichy).
+- `mail::Summary::arrived_ms` and `listing::Row::arrived_ms` say when the server took in a conversation's newest message, whatever the message's own date says.
 
 ## [0.1.130] - 2026-12-25
 
