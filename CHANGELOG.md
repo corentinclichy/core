@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.131] - 2026-12-26
+
 ### Added
 
 - **`filters` sorts new mail that matches a search, on every kind of account**: skip the inbox, mark read, star, add labels, move to a folder, or Trash. Each account keeps its own filters on the device (`filters::save`, up to 200), and clearing the kept mail leaves them. `blocking::screen` now applies them to new mail, one message at a time, never to the rest of its conversation; `filters::sweep` catches up on what came while the app was closed, and `filters::apply_to` does one to mail already there: single messages, or whole conversations. Nothing changes for an account without filters. Thanks, [kwinchester531](https://github.com/kwinchester531).
