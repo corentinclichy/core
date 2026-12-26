@@ -230,6 +230,80 @@ fn how_a_series_repeats_is_read_and_changed_whole_at_microsoft() {
 }
 
 #[test]
+fn the_31st_at_microsoft_is_the_last_day_of_each_month() {
+    let server = Server::start(&["graph.microsoft.com"]);
+    let item = |id: &str, day: &str| {
+        json!({
+            "@odata.etag": "W/\"7\"", "id": id, "iCalUId": "s1", "subject": "Accounts",
+            "isAllDay": false, "isOrganizer": true, "attendees": [],
+            "start": {"dateTime": format!("{day}T09:00:00.0000000"), "timeZone": "UTC"},
+            "end": {"dateTime": format!("{day}T10:00:00.0000000"), "timeZone": "UTC"},
+        })
+    };
+    let mut one = item("one", "2026-12-31");
+    one["seriesMasterId"] = json!("s1");
+    one["originalStart"] = json!("2026-12-31T09:00:00Z");
+    let mut whole = item("s1", "2026-11-30");
+    whole["type"] = json!("seriesMaster");
+    whole["originalStartTimeZone"] = json!("Romance Standard Time");
+    whole["recurrence"] = json!({
+        "pattern": {"type": "absoluteMonthly", "interval": 1, "month": 0, "dayOfMonth": 31,
+            "firstDayOfWeek": "sunday", "index": "first"},
+        "range": {"type": "numbered", "startDate": "2026-11-30", "endDate": "0001-01-01",
+            "numberOfOccurrences": 4, "recurrenceTimeZone": "Romance Standard Time"},
+    });
+    let event = microsoft_event(&one);
+    server.handle(move |asked| {
+        let path = asked.path.split('?').next().unwrap();
+        let item = if path.ends_with("/one") { &one } else { &whole };
+        Some(Reply::json(200, item))
+    });
+    let last_day = read(&microsoft(), &event).unwrap();
+    let last_date = repeat::On::MonthDates([repeat::LAST_DATE].into());
+    assert_eq!((&last_day.on, last_day.ends), (&last_date, Ends::After(4)));
+    let days = last_day.days(day("2026-11-30"), Service::Microsoft);
+    let days: Vec<String> = days.map(|day| day.to_string()).collect();
+    assert_eq!(
+        days,
+        ["2026-11-30", "2026-12-31", "2027-01-31", "2027-02-28"]
+    );
+    // As it was but for its end, it is the same series.
+    let shorter = Repeat {
+        ends: Ends::After(2),
+        ..last_day.clone()
+    };
+    let draft = anew(&microsoft(), &event, Some(shorter));
+    microsoft()
+        .update(&event, &draft, Times::Following)
+        .unwrap();
+    let asked = asked_to_change(&server);
+    assert_eq!(methods(&asked), ["PATCH"]);
+    let recurrence = &asked[0].json()["recurrence"];
+    assert_eq!(recurrence["pattern"]["dayOfMonth"], 31);
+    assert_eq!(recurrence["range"]["numberOfOccurrences"], 3);
+    // Asked for as the 31st, and made though the answer got lost: nothing is left to do.
+    for date in [31, repeat::LAST_DATE] {
+        let first = at("2026-11-30 10:00");
+        let was = crate::calendar::anew::Series::new(
+            Some(Repeat::new(1, repeat::On::Days)),
+            first,
+            "before".into(),
+            Service::Microsoft,
+        );
+        let draft = Draft {
+            was: Some(Repeats::Series(was)),
+            repeat: Some(Repeat {
+                on: repeat::On::MonthDates([date].into()),
+                ..last_day.clone()
+            }),
+            ..Draft::of(&event)
+        };
+        microsoft().update(&event, &draft, Times::All).unwrap();
+    }
+    assert_eq!(asked_to_change(&server).len(), 1);
+}
+
+#[test]
 fn from_a_time_on_or_after_it_at_microsoft() {
     let (server, event) = at_microsoft(no_end(), &[]);
     let draft = anew(&microsoft(), &event, Some(weekly(1, &[3])));

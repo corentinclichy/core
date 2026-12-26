@@ -755,7 +755,9 @@ fn at_microsoft(range: Value, fails: &[(&'static str, u16)]) -> (Server, Event) 
     whole["type"] = json!("seriesMaster");
     whole["originalStartTimeZone"] = json!("Romance Standard Time");
     whole["cancelledOccurrences"] = json!(["OID.s1.2026-12-29"]);
-    whole["exceptionOccurrences"] = json!([{"id": "x", "originalStart": "2026-12-08T09:00:00Z"}]);
+    whole["exceptionOccurrences"] = json!([{"@odata.etag": "W/\"3\"", "id": "x",
+        "isAllDay": false, "originalStart": "2026-12-08T09:00:00Z",
+        "occurrenceId": "OID.s1.2026-12-08"}]);
     whole["recurrence"] = json!({
         "pattern": {"type": "weekly", "interval": 1, "month": 0, "dayOfMonth": 0,
             "daysOfWeek": ["tuesday"], "firstDayOfWeek": "sunday", "index": "first"},
@@ -780,7 +782,15 @@ fn at_microsoft(range: Value, fails: &[(&'static str, u16)]) -> (Server, Event) 
         let path = asked.path.split('?').next().unwrap();
         Some(match path.rsplit('/').next() {
             Some("one") => Reply::json(200, &one),
-            Some("s1") => Reply::json(200, &whole),
+            Some("s1") => {
+                let mut whole = whole.clone();
+                // What a personal account leaves of them beside a `$select`.
+                if asked.path.contains("select=") {
+                    whole["exceptionOccurrences"] =
+                        json!([{"@odata.etag": "W/\"3\"", "id": "x", "isAllDay": false}]);
+                }
+                Reply::json(200, &whole)
+            }
             _ => Reply::json(200, &json!({"value": []})),
         })
     });
@@ -830,6 +840,38 @@ fn all_of_a_series_at_microsoft_moves_with_its_pattern_at_its_own_hours() {
             },
         })
     );
+}
+
+#[test]
+fn times_changed_alone_at_microsoft_say_when_they_were() {
+    let (_server, event) = at_microsoft(no_end(), &[]);
+    let alone = microsoft().changed_alone(&event).unwrap();
+    let gone = When::Day(day("2026-12-29"));
+    assert_eq!(alone, Some(vec![at("2026-12-08 10:00"), gone]));
+}
+
+#[test]
+fn a_series_outlook_touched_by_itself_is_read_and_asked_for_again() {
+    for (refusals, is_done) in [(2, true), (3, false)] {
+        let fails = vec![("PATCH", 412); refusals];
+        let (server, event) = at_microsoft(no_end(), &fails);
+        let changed = microsoft().update(&event, &renamed(&event), Times::All);
+        assert_eq!(changed.is_ok(), is_done);
+        assert!(changed.is_ok() || changed.unwrap_err().is::<Changed>());
+        assert_eq!(asked_to_change(&server).len(), 3);
+        // All that it is decided on is read again: this time of it, and the whole.
+        let log = server.log();
+        let read = |end: &str| {
+            let path = |asked: &&Asked| asked.path.split('?').next().unwrap().ends_with(end);
+            let reads = log.iter().filter(|asked| asked.method == "GET");
+            reads.filter(path).count()
+        };
+        assert_eq!((read("/one"), read("/s1")), (3, 3));
+        let (server, event) = at_microsoft(no_end(), &fails);
+        let deleted = microsoft().delete(&event, Times::Following);
+        assert_eq!(deleted.is_ok(), is_done);
+        assert_eq!(asked_to_change(&server).len(), 3);
+    }
 }
 
 #[test]

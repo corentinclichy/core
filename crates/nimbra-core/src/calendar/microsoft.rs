@@ -9,11 +9,11 @@ use serde_json::{Value, json};
 
 use super::api::{Api, MAX_PAGES, is_no, segment, text};
 use super::busy::{Seen, Span, by_groups};
-use super::repeat::{Ends, LAST_WEEK, On, Repeat, from_its_first, week_of, weekday};
+use super::repeat::{Ends, LAST_DATE, LAST_WEEK, On, Repeat, from_its_first, week_of, weekday};
 use super::search::{Asked, Found, MOST_SERIES};
 use super::{
-    Answer, Calendar, Changes, Draft, Event, Gone, Guest, MOST_GUESTS, MOST_NOTES, NotAllowed,
-    Provider, Reminds, Service, Times, Unsure, When, series, stretch, twice, zones,
+    Answer, Calendar, Changed, Changes, Draft, Event, Gone, Guest, MOST_GUESTS, MOST_NOTES,
+    NotAllowed, Provider, Reminds, Service, Times, Unsure, When, series, stretch, twice, zones,
 };
 use super::{Repeats, anew, knows_who_hears, line, link, manage, one_line, same_address, short};
 use super::{around_first, color, colors, deleted, first, join_in, known_zone, knows_who_loses};
@@ -356,7 +356,7 @@ impl Whole {
                 let days = days.iter().map(|day| day.num_days_from_monday() as u8);
                 On::Weeks(days.collect())
             }
-            (_, Every::Months(day)) => On::MonthDates([u8::try_from(day).ok()?].into()),
+            (_, Every::Months(day)) => On::MonthDates([date(u8::try_from(day).ok()?)].into()),
             (_, Every::Years(month, day)) => {
                 let is_its = (month, day) == (first.month(), first.day());
                 is_its.then_some(On::YearDate)?
@@ -424,6 +424,20 @@ fn only(from: &Value, needed: &[&str], one_more: Option<&str>, can: &[&str]) -> 
         }
     }
     Ok(kept)
+}
+
+/// The 31st is a month's last day for Graph, in the shorter ones too.
+fn date(day: u8) -> u8 {
+    if day == 31 { LAST_DATE } else { day }
+}
+
+/// `draft` with its rule as it is read back once it is written.
+fn as_read_back(draft: &Draft) -> Draft {
+    let mut draft = draft.clone();
+    if let Some(On::MonthDates(dates)) = draft.repeat.as_mut().map(|repeat| &mut repeat.on) {
+        *dates = dates.iter().map(|day| date(*day)).collect();
+    }
+    draft
 }
 
 fn weekday_named(name: &Value) -> Option<Weekday> {
@@ -527,6 +541,24 @@ impl Microsoft {
         self.change_as_read(&whole.id, &whole.item, body, is_done)
     }
 
+    /// Asks for a change to the event `id` only while it is the version read as `was`.
+    /// `Touched` when it is not anymore.
+    fn ask_as_read(
+        &self,
+        method: &str,
+        id: &str,
+        was: &Value,
+        body: Option<&Value>,
+    ) -> Result<Value> {
+        let mut headers = READ.to_vec();
+        headers.extend(version(was));
+        let answer = self.0.ask(method, &path(id), &[], &headers, body);
+        answer.map_err(|error| match error.is::<Changed>() {
+            true => error.context(Touched),
+            false => error,
+        })
+    }
+
     fn change_as_read(
         &self,
         id: &str,
@@ -539,12 +571,27 @@ impl Microsoft {
             |item| item["@odata.etag"].clone(),
             || self.read_whole(id),
             is_done,
-            || {
-                let mut headers = READ.to_vec();
-                headers.extend(version(was));
-                self.0.ask("PATCH", &path(id), &[], &headers, Some(body))
-            },
+            || self.ask_as_read("PATCH", id, was, Some(body)),
         )
+    }
+
+    fn update_one(&self, event: &Event, draft: &Draft) -> Result<Event> {
+        let id = Times::This.id_of(event)?;
+        twice(|| {
+            let now = self.ask_for(id)?;
+            let known = self.there(&event.calendar, &now)?;
+            let changes = Changes::between(event, draft, &known)?;
+            if changes.is_none() {
+                return Ok(known);
+            }
+            if changes.concern_guests() {
+                names_guests(&now)?;
+            }
+            self.can_write(&changes, &now, &known)?;
+            let body = changed(&changes, &now);
+            let answer = self.ask_as_read("PATCH", id, &now, Some(&body))?;
+            self.readable(&event.calendar, &answer)
+        })
     }
 
     fn update_series(&self, event: &Event, draft: &Draft, times: Times) -> Result<Event> {
@@ -710,7 +757,7 @@ impl Microsoft {
         });
         let made = match made {
             // Whether it was made is looked at: by its first time, in a series of its own.
-            Err(error) if error.is::<Unsure>() || error.is::<super::Changed>() => self
+            Err(error) if error.is::<Unsure>() || error.is::<Changed>() => self
                 .new_event(event, wanted, to, is_series)
                 .ok_or(Unsure.into()),
             Err(error) => Err(error),
@@ -765,10 +812,13 @@ impl Microsoft {
         }
         let whole = self.whole(event)?;
         series::same_guests(&known, &whole.event)?;
+        let repeats = whole.repeats();
+        // Another rule than the user saw: it can be the one they asked for, made already.
+        let read_back = (draft.was.as_ref() != Some(&repeats)).then(|| as_read_back(draft));
         let plan = anew::plan(
-            (event, draft, times),
+            (event, read_back.as_ref().unwrap_or(draft), times),
             (&known, &whole.event),
-            &whole.repeats(),
+            &repeats,
             whole.zone,
             Service::Microsoft,
         )?;
@@ -868,7 +918,7 @@ impl Microsoft {
         if !is_done(&now) {
             let is_single = now["recurrence"].is_null() && known.series.is_none();
             if !is_single || draft.was != Some(Repeats::Once) {
-                return Err(super::Changed.into());
+                return Err(Changed.into());
             }
             names_guests(&now)?;
             knows_who_hears(event, &draft.guests, &known.guests)?;
@@ -1164,52 +1214,62 @@ impl Provider for Microsoft {
     }
 
     fn calendars(&self) -> Result<Vec<Calendar>> {
-        let mut calendars = Vec::new();
+        let mut items: Vec<Value> = Vec::new();
         let mut answer = self.0.get("/calendars", &[("$top", "100")])?;
-        for _ in 0..MAX_PAGES {
-            for item in answer["value"].as_array().into_iter().flatten() {
-                let Some(id) = item["id"].as_str() else {
-                    continue;
-                };
-                let video = item["defaultOnlineMeetingProvider"]
-                    .as_str()
-                    .is_some_and(|provider| provider != "unknown");
-                // A colleague's, shared with the user, is among their calendars.
-                let owner = text(&item["owner"]["address"]);
-                // Someone's own can be under another of their addresses than they sign in by.
-                let primary = item["isDefaultCalendar"] == true;
-                let own = primary || owner.is_empty() || same_address(&owner, &self.0.email);
-                calendars.push(Calendar {
-                    id: id.to_string(),
-                    account: self.0.account.clone(),
-                    name: line(&item["name"]),
-                    color: item["hexColor"]
-                        .as_str()
-                        .and_then(color)
-                        .or_else(|| item["color"].as_str().and_then(named)),
-                    writable: item["canEdit"] == true,
-                    keeps_private: own || item["canViewPrivateItems"] == true,
-                    primary,
-                    shown: true,
-                    video,
-                    own,
-                    answers: own,
-                    // Graph does not say what Outlook gives new events.
-                    reminds: Reminds::Unsaid,
-                    // An invitation is the user's own copy, and so is its reminder.
-                    own_reminders: own,
-                    deletable: !primary
-                        && own
-                        && item["isRemovable"] == true
-                        && item["isSharedWithMe"] != true,
-                });
-            }
+        let mut pages = 1;
+        loop {
+            items.extend(answer["value"].as_array().into_iter().flatten().cloned());
             match answer["@odata.nextLink"].as_str() {
+                Some(_) if pages >= MAX_PAGES => return Err(self.0.too_long()),
                 Some(next) => answer = self.0.next(next, &[])?,
-                None => return Ok(calendars),
+                None => break,
             }
+            pages += 1;
         }
-        Err(self.0.too_long())
+        // The user can own them under another address than they sign in by: the one their
+        // default calendar has.
+        let default = items.iter().find(|item| item["isDefaultCalendar"] == true);
+        let user = default.map(|item| text(&item["owner"]["address"]));
+        let calendars = items.iter().filter_map(|item| {
+            let id = item["id"].as_str()?;
+            let video = item["defaultOnlineMeetingProvider"]
+                .as_str()
+                .is_some_and(|provider| provider != "unknown");
+            // A colleague's, shared with the user, is among their calendars.
+            let owner = text(&item["owner"]["address"]);
+            let primary = item["isDefaultCalendar"] == true;
+            let own = primary
+                || owner.is_empty()
+                || same_address(&owner, &self.0.email)
+                || user.as_ref().is_some_and(|user| same_address(&owner, user));
+            Some(Calendar {
+                id: id.to_string(),
+                account: self.0.account.clone(),
+                name: line(&item["name"]),
+                color: item["hexColor"]
+                    .as_str()
+                    .and_then(color)
+                    .or_else(|| item["color"].as_str().and_then(named)),
+                writable: item["canEdit"] == true,
+                keeps_private: own || item["canViewPrivateItems"] == true,
+                primary,
+                shown: true,
+                video,
+                own,
+                answers: own,
+                // Graph does not say what Outlook gives new events.
+                reminds: Reminds::Unsaid,
+                // An invitation is the user's own copy, and so is its reminder.
+                own_reminders: own,
+                // Holidays and birthdays are Outlook's to fill, removable or not.
+                deletable: !primary
+                    && own
+                    && item["canEdit"] == true
+                    && item["isRemovable"] == true
+                    && item["isSharedWithMe"] != true,
+            })
+        });
+        Ok(calendars.collect())
     }
 
     fn events(&self, calendar: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Event>> {
@@ -1306,7 +1366,7 @@ impl Provider for Microsoft {
         let answer = match made {
             // Asked for again, or not answered twice: whether it was made is looked at. Told
             // that it was not, the user would make it once more, and invite everyone again.
-            Err(error) if error.is::<Unsure>() || error.is::<super::Changed>() => {
+            Err(error) if error.is::<Unsure>() || error.is::<Changed>() => {
                 let found = self.made_from(calendar, draft);
                 return found.ok_or_else(|| Unsure.into());
             }
@@ -1343,34 +1403,14 @@ impl Provider for Microsoft {
                 self.update(event, draft, times)
             });
         }
-        if draft.was.is_some() {
-            return self.update_repeat(event, draft, times);
-        }
-        if times != Times::This && event.series.is_some() {
-            return self.update_series(event, draft, times);
-        }
-        let id = Times::This.id_of(event)?;
-        twice(|| {
-            let now = self.ask_for(id)?;
-            let known = self.there(&event.calendar, &now)?;
-            let changes = Changes::between(event, draft, &known)?;
-            if changes.is_none() {
-                return Ok(known);
+        as_it_is_by_now(|| {
+            if draft.was.is_some() {
+                return self.update_repeat(event, draft, times);
             }
-            if changes.concern_guests() {
-                names_guests(&now)?;
+            match times != Times::This && event.series.is_some() {
+                true => self.update_series(event, draft, times),
+                false => self.update_one(event, draft),
             }
-            self.can_write(&changes, &now, &known)?;
-            let mut headers = READ.to_vec();
-            headers.extend(version(&now));
-            let answer = self.0.ask(
-                "PATCH",
-                &path(id),
-                &[],
-                &headers,
-                Some(&changed(&changes, &now)),
-            )?;
-            self.readable(&event.calendar, &answer)
         })
     }
 
@@ -1378,13 +1418,8 @@ impl Provider for Microsoft {
         let answer = self.0.ask(
             "GET",
             &path(Times::All.id_of(event)?),
-            &[
-                (
-                    "$select",
-                    "id,isAllDay,cancelledOccurrences,exceptionOccurrences",
-                ),
-                ("$expand", "exceptionOccurrences"),
-            ],
+            // With a `$select` beside it, a personal account leaves out when each was.
+            &[("$expand", "exceptionOccurrences")],
             &READ,
             None,
         )?;
@@ -1410,20 +1445,22 @@ impl Provider for Microsoft {
     }
 
     fn delete(&self, event: &Event, times: Times) -> Result<()> {
-        if times == Times::Following && event.series.is_some() && self.ends_series(event)? {
-            return Ok(());
-        }
-        let id = times.id_of(event)?;
-        deleted(twice(|| {
-            let mut now = Value::Null;
-            if event.mine {
-                now = self.ask_for(id)?;
-                let known = self.there(&event.calendar, &now)?;
-                names_guests(&now)?;
-                knows_who_loses(event, &known.guests, times)?;
+        as_it_is_by_now(|| {
+            if times == Times::Following && event.series.is_some() && self.ends_series(event)? {
+                return Ok(());
             }
-            self.0.ask("DELETE", &path(id), &[], &version(&now), None)
-        }))
+            let id = times.id_of(event)?;
+            deleted(twice(|| {
+                let mut now = Value::Null;
+                if event.mine {
+                    now = self.ask_for(id)?;
+                    let known = self.there(&event.calendar, &now)?;
+                    names_guests(&now)?;
+                    knows_who_loses(event, &known.guests, times)?;
+                }
+                self.ask_as_read("DELETE", id, &now, None)
+            }))
+        })
     }
 
     fn answer(&self, event: &Event, answer: Answer, times: Times) -> Result<()> {
@@ -1472,6 +1509,30 @@ impl Provider for Microsoft {
     fn copy(&self, _: &Event, calendar: &str, draft: &Draft) -> Result<Event> {
         colors::made(draft, |draft| self.copied(calendar, draft))
     }
+}
+
+/// Beside `Changed`: the event was not the version just read anymore. Nothing says that what
+/// the user changed was changed elsewhere.
+#[derive(Debug)]
+struct Touched;
+
+impl std::fmt::Display for Touched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Changed.fmt(f)
+    }
+}
+
+/// Outlook touches an event by itself about a second after it was written. All of `change`
+/// is done again then, twice at most: it reads all that it is decided on, and refuses by
+/// itself what is no longer as the user saw it.
+fn as_it_is_by_now<T>(change: impl Fn() -> Result<T>) -> Result<T> {
+    for _ in 0..2 {
+        match change() {
+            Err(error) if error.is::<Touched>() => {}
+            answer => return answer,
+        }
+    }
+    change()
 }
 
 /// Changed only while it is the version just read.
@@ -1663,9 +1724,9 @@ mod tests {
     use super::*;
     use crate::calendar::api::for_tests;
     use crate::calendar::busy::tests::{asked as asked_span, at};
-    use crate::calendar::repeat::{LAST_DATE, LAST_WEEK};
     use crate::calendar::search::Words;
     use crate::fetching::serve::{Reply, Server};
+    use std::sync::{Arc, Mutex};
 
     fn microsoft() -> Microsoft {
         Microsoft(for_tests(Service::Microsoft))
@@ -1811,6 +1872,77 @@ mod tests {
         let body = asked.json();
         let fields: Vec<&String> = body.as_object().unwrap().keys().collect();
         assert_eq!(fields, ["end", "isAllDay", "start"]);
+    }
+
+    /// The user's own meeting, that Outlook touches `touches` times, each right before it is
+    /// asked to change it: `by` is what else is new in it then.
+    fn touched(touches: usize, by: fn(&mut Value)) -> (Server, Event) {
+        let server = Server::start(&["graph.microsoft.com"]);
+        let mut mine = invited();
+        mine["isOrganizer"] = json!(true);
+        let event = microsoft().read("cal", &mine).unwrap();
+        let state = Arc::new(Mutex::new((mine, 0)));
+        server.handle(move |asked| {
+            let (now, touched) = &mut *state.lock().unwrap();
+            if asked.method == "GET" {
+                return Some(Reply::json(200, now));
+            }
+            if *touched < touches {
+                *touched += 1;
+                now["@odata.etag"] = json!(format!("W/\"touched {touched}\""));
+                by(now);
+            }
+            if asked.header("if-match") != now["@odata.etag"].as_str() {
+                return Some(Reply::status(412));
+            }
+            if let Some(title) = (asked.method == "PATCH").then(|| asked.json()["subject"].clone())
+            {
+                now["subject"] = title;
+            }
+            Some(Reply::json(200, now))
+        });
+        (server, event)
+    }
+
+    #[test]
+    fn an_event_outlook_touched_by_itself_is_read_and_asked_for_again() {
+        let titled = |event: &Event| Draft {
+            title: "Plans".into(),
+            ..Draft::of(event)
+        };
+        for touches in 0..=3 {
+            let (server, event) = touched(touches, |_| {});
+            let changed = microsoft().update(&event, &titled(&event), Times::This);
+            assert_eq!(sent(&server).len(), (touches + 1).min(3));
+            match touches {
+                3 => assert!(changed.unwrap_err().is::<Changed>()),
+                _ => assert_eq!(changed.unwrap().title, "Plans"),
+            }
+            let (server, event) = touched(touches, |_| {});
+            let deleted = microsoft().delete(&event, Times::This);
+            assert_eq!(sent(&server).len(), (touches + 1).min(3));
+            match touches {
+                3 => assert!(deleted.unwrap_err().is::<Changed>()),
+                _ => deleted.unwrap(),
+            }
+        }
+        // Another field changed elsewhere stays, and the same one is a conflict.
+        let (server, event) = touched(1, |now| now["location"]["displayName"] = json!("Room 5"));
+        let changed = microsoft().update(&event, &titled(&event), Times::This);
+        assert_eq!(changed.unwrap().place, "Room 5");
+        assert_eq!(sent(&server)[1].json(), json!({"subject": "Plans"}));
+        let (server, event) = touched(1, |now| now["subject"] = json!("Theirs"));
+        let changed = microsoft().update(&event, &titled(&event), Times::This);
+        assert!(changed.unwrap_err().is::<Changed>());
+        assert_eq!(sent(&server).len(), 1);
+        // Someone invited meanwhile is not told that it is deleted.
+        let (server, event) = touched(1, |now| {
+            let eve = json!({"emailAddress": {"address": "eve@example.com"}, "type": "required"});
+            now["attendees"].as_array_mut().unwrap().push(eve);
+        });
+        let deleted = microsoft().delete(&event, Times::This);
+        assert!(deleted.unwrap_err().is::<Changed>());
+        assert_eq!(sent(&server).len(), 1);
     }
 
     #[test]
@@ -2206,6 +2338,45 @@ mod tests {
         let calendars = microsoft().calendars().unwrap();
         let what: Vec<_> = calendars.iter().map(|c| (c.own, c.answers)).collect();
         assert_eq!(what, [(true, true), (false, false)]);
+    }
+
+    #[test]
+    fn calendars_of_the_default_ones_owner_are_the_users_whatever_the_page() {
+        let server = Server::start(&["graph.microsoft.com"]);
+        let one = |id: &str, owner: &str, edits: bool| {
+            json!({"id": id, "name": id, "canEdit": edits, "isRemovable": true,
+                "isSharedWithMe": false, "owner": {"address": owner}})
+        };
+        let mut default = one("default", "outlook_1@outlook.com", true);
+        default["isDefaultCalendar"] = json!(true);
+        default["isRemovable"] = json!(false);
+        let first = json!({
+            "value": [
+                one("made", "Outlook_1@outlook.com", true),
+                one("holidays", "outlook_1@outlook.com", false),
+                one("colleague", "leo@example.com", true),
+            ],
+            "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/calendars?$skip=100",
+        });
+        let second = json!({"value": [default]});
+        server.handle(move |asked| {
+            let is_next = asked.path.contains("skip");
+            Some(Reply::json(200, if is_next { &second } else { &first }))
+        });
+        let calendars = microsoft().calendars().unwrap();
+        let what: Vec<_> = calendars
+            .iter()
+            .map(|c| (c.id.as_str(), c.own, c.answers, c.deletable))
+            .collect();
+        assert_eq!(
+            what,
+            [
+                ("made", true, true, true),
+                ("holidays", true, true, false),
+                ("colleague", false, false, false),
+                ("default", true, true, false),
+            ]
+        );
     }
 
     #[test]
