@@ -17,6 +17,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **Importing a settings backup on iOS and Android adds its filters**, which act on mail that comes from then on, some of them moving it to Trash (`BackupReview::trash_filters`). They were left out before.
 - Exporting the settings on iOS and Android fails when an account's filters cannot be read, rather than leaving them out without a word.
 
+### Fixed
+
+- **A reply stays in its conversation on IMAP accounts** when it names only the message it answers, or was found before it: it was listed as a conversation of its own. Conversations already split are joined once, at the first launch. A joined conversation still opens and changes by the id it had, so a snooze, a reminder or a change made offline is not lost. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.131] - 2026-12-26
 
 ### Added
