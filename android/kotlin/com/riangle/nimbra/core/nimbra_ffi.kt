@@ -1339,6 +1339,18 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_system_contacts_count(
     ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_delete_template(
+    ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_rename_template(
+    ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_restore_template(
+    ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_save_template(
+    ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_template_named(
+    ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_templates(
+    ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_check_interval_seconds(
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_watch(
@@ -1868,6 +1880,18 @@ internal object UniffiLib {
     ): Int
     external fun uniffi_nimbra_ffi_fn_method_engine_system_contacts_count(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Int
+    external fun uniffi_nimbra_ffi_fn_method_engine_delete_template(`ptr`: Long,`templateId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_nimbra_ffi_fn_method_engine_rename_template(`ptr`: Long,`templateId`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_nimbra_ffi_fn_method_engine_restore_template(`ptr`: Long,`deleted`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_nimbra_ffi_fn_method_engine_save_template(`ptr`: Long,`name`: RustBuffer.ByValue,`untitled`: RustBuffer.ByValue,`subject`: RustBuffer.ByValue,`html`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_nimbra_ffi_fn_method_engine_template_named(`ptr`: Long,`name`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_nimbra_ffi_fn_method_engine_templates(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_engine_check_interval_seconds(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Int
     external fun uniffi_nimbra_ffi_fn_method_engine_watch(`ptr`: Long,`accountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -2967,6 +2991,24 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_system_contacts_count() and 0xFFFF) != 32832) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_delete_template() and 0xFFFF) != 12350) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_rename_template() and 0xFFFF) != 52270) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_restore_template() and 0xFFFF) != 59409) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_save_template() and 0xFFFF) != 261) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_template_named() and 0xFFFF) != 50770) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_templates() and 0xFFFF) != 32775) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_check_interval_seconds() and 0xFFFF) != 15347) {
@@ -6105,6 +6147,42 @@ public interface EngineInterface {
      * How many cards are kept. Disk the first time (and the Keychain), no network.
      */
     fun `systemContactsCount`(): kotlin.UInt
+    
+    /**
+     * Deletes a template, and gives it back for Undo (`restore_template`); `nil` when there
+     * is no such one. Disk.
+     */
+    fun `deleteTemplate`(`templateId`: kotlin.String): DeletedTemplate?
+    
+    /**
+     * Renames a template; an empty name changes nothing. Disk.
+     */
+    fun `renameTemplate`(`templateId`: kotlin.String, `name`: kotlin.String)
+    
+    /**
+     * Puts a deleted template back in its place. Refused when one of its name was made
+     * since, or there is no room for it any more. Disk.
+     */
+    fun `restoreTemplate`(`deleted`: DeletedTemplate)
+    
+    /**
+     * Saves a message as a template: `html` is what the user wrote, without the signature
+     * and the quote (`split_draft_html`). A template of that name is replaced, in its
+     * place. Without a name it is `untitled` (the app's "Untitled"). As it was kept. Disk.
+     */
+    fun `saveTemplate`(`name`: kotlin.String, `untitled`: kotlin.String, `subject`: kotlin.String, `html`: kotlin.String): MailTemplate
+    
+    /**
+     * Whether a template has the name (case and spaces aside), which `save_template` would
+     * replace: ask first. Memory only.
+     */
+    fun `templateNamed`(`name`: kotlin.String): MailTemplate?
+    
+    /**
+     * The templates, in the order they were made. Each device has its own: a settings
+     * backup carries them. Memory only.
+     */
+    fun `templates`(): List<MailTemplate>
     
     /**
      * How long to wait between two checks for mail, as set in Preferences (10 seconds to
@@ -11043,6 +11121,119 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
 
     
     /**
+     * Deletes a template, and gives it back for Undo (`restore_template`); `nil` when there
+     * is no such one. Disk.
+     */
+    @Throws(TemplateException::class)override fun `deleteTemplate`(`templateId`: kotlin.String): DeletedTemplate? {
+            return FfiConverterOptionalTypeDeletedTemplate.lift(
+    callWithHandle {
+    uniffiRustCallWithError(TemplateException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_delete_template(
+        it,
+        
+        FfiConverterString.lower(`templateId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Renames a template; an empty name changes nothing. Disk.
+     */
+    @Throws(TemplateException::class)override fun `renameTemplate`(`templateId`: kotlin.String, `name`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(TemplateException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_rename_template(
+        it,
+        
+        FfiConverterString.lower(`templateId`),
+        FfiConverterString.lower(`name`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Puts a deleted template back in its place. Refused when one of its name was made
+     * since, or there is no room for it any more. Disk.
+     */
+    @Throws(TemplateException::class)override fun `restoreTemplate`(`deleted`: DeletedTemplate)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(TemplateException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_restore_template(
+        it,
+        
+        FfiConverterTypeDeletedTemplate.lower(`deleted`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Saves a message as a template: `html` is what the user wrote, without the signature
+     * and the quote (`split_draft_html`). A template of that name is replaced, in its
+     * place. Without a name it is `untitled` (the app's "Untitled"). As it was kept. Disk.
+     */
+    @Throws(TemplateException::class)override fun `saveTemplate`(`name`: kotlin.String, `untitled`: kotlin.String, `subject`: kotlin.String, `html`: kotlin.String): MailTemplate {
+            return FfiConverterTypeMailTemplate.lift(
+    callWithHandle {
+    uniffiRustCallWithError(TemplateException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_save_template(
+        it,
+        
+        FfiConverterString.lower(`name`),
+        FfiConverterString.lower(`untitled`),
+        FfiConverterString.lower(`subject`),
+        FfiConverterString.lower(`html`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Whether a template has the name (case and spaces aside), which `save_template` would
+     * replace: ask first. Memory only.
+     */override fun `templateNamed`(`name`: kotlin.String): MailTemplate? {
+            return FfiConverterOptionalTypeMailTemplate.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_template_named(
+        it,
+        
+        FfiConverterString.lower(`name`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * The templates, in the order they were made. Each device has its own: a settings
+     * backup carries them. Memory only.
+     */override fun `templates`(): List<MailTemplate> {
+            return FfiConverterSequenceTypeMailTemplate.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_templates(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * How long to wait between two checks for mail, as set in Preferences (10 seconds to
      * an hour). Memory only.
      */override fun `checkIntervalSeconds`(): kotlin.UInt {
@@ -13395,6 +13586,16 @@ data class BackupReview (
      * (200), or, after an import, those of an account whose store could not be written.
      */
     var `filtersLeftOut`: kotlin.UInt = 0u 
+    , 
+    /**
+     * How many templates it adds after this device's own, which stay.
+     */
+    var `templates`: kotlin.UInt = 0u 
+    , 
+    /**
+     * How many of the file's templates are left out: not valid, or more than are kept.
+     */
+    var `templatesLeftOut`: kotlin.UInt = 0u 
     
 ){
     
@@ -13419,6 +13620,8 @@ public object FfiConverterTypeBackupReview: FfiConverterRustBuffer<BackupReview>
             FfiConverterUInt.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
         )
     }
 
@@ -13430,7 +13633,9 @@ public object FfiConverterTypeBackupReview: FfiConverterRustBuffer<BackupReview>
             FfiConverterUInt.allocationSize(value.`unreadableNotes`) +
             FfiConverterUInt.allocationSize(value.`filters`) +
             FfiConverterUInt.allocationSize(value.`trashFilters`) +
-            FfiConverterUInt.allocationSize(value.`filtersLeftOut`)
+            FfiConverterUInt.allocationSize(value.`filtersLeftOut`) +
+            FfiConverterUInt.allocationSize(value.`templates`) +
+            FfiConverterUInt.allocationSize(value.`templatesLeftOut`)
     )
 
     override fun write(value: BackupReview, buf: ByteBuffer) {
@@ -13442,6 +13647,8 @@ public object FfiConverterTypeBackupReview: FfiConverterRustBuffer<BackupReview>
             FfiConverterUInt.write(value.`filters`, buf)
             FfiConverterUInt.write(value.`trashFilters`, buf)
             FfiConverterUInt.write(value.`filtersLeftOut`, buf)
+            FfiConverterUInt.write(value.`templates`, buf)
+            FfiConverterUInt.write(value.`templatesLeftOut`, buf)
     }
 }
 
@@ -13763,6 +13970,50 @@ public object FfiConverterTypeCopyOutcome: FfiConverterRustBuffer<CopyOutcome> {
             FfiConverterString.write(value.`threadId`, buf)
             FfiConverterTypeThreadAction.write(value.`action`, buf)
             FfiConverterTypeThreadOutcome.write(value.`outcome`, buf)
+    }
+}
+
+
+
+/**
+ * A template deleted, for `Engine::restore_template`.
+ */
+data class DeletedTemplate (
+    /**
+     * Its place in the list, from 0.
+     */
+    var `place`: kotlin.UInt
+    , 
+    var `template`: MailTemplate
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeDeletedTemplate: FfiConverterRustBuffer<DeletedTemplate> {
+    override fun read(buf: ByteBuffer): DeletedTemplate {
+        return DeletedTemplate(
+            FfiConverterUInt.read(buf),
+            FfiConverterTypeMailTemplate.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: DeletedTemplate) = (
+            FfiConverterUInt.allocationSize(value.`place`) +
+            FfiConverterTypeMailTemplate.allocationSize(value.`template`)
+    )
+
+    override fun write(value: DeletedTemplate, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`place`, buf)
+            FfiConverterTypeMailTemplate.write(value.`template`, buf)
     }
 }
 
@@ -15040,6 +15291,64 @@ public object FfiConverterTypeMailServers: FfiConverterRustBuffer<MailServers> {
             FfiConverterTypeMailServer.write(value.`imap`, buf)
             FfiConverterTypeMailServer.write(value.`smtp`, buf)
             FfiConverterOptionalString.write(value.`smtpUsername`, buf)
+    }
+}
+
+
+
+/**
+ * A message saved to start others from: its subject (may be empty) and its text, with its
+ * formatting and pictures. Never its recipients, attachments, signature or quote.
+ */
+data class MailTemplate (
+    var `id`: kotlin.String
+    , 
+    /**
+     * What it is listed as: never empty, and no other template's (case aside).
+     */
+    var `name`: kotlin.String
+    , 
+    var `subject`: kotlin.String
+    , 
+    /**
+     * Cleaned, as a signature is: it goes in the composer as it is.
+     */
+    var `html`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMailTemplate: FfiConverterRustBuffer<MailTemplate> {
+    override fun read(buf: ByteBuffer): MailTemplate {
+        return MailTemplate(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MailTemplate) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`subject`) +
+            FfiConverterString.allocationSize(value.`html`)
+    )
+
+    override fun write(value: MailTemplate, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`subject`, buf)
+            FfiConverterString.write(value.`html`, buf)
     }
 }
 
@@ -22345,6 +22654,164 @@ public object FfiConverterTypeSplitCategory: FfiConverterRustBuffer<SplitCategor
 
 
 
+
+
+/**
+ * Why a template was not saved, for the app to say in its language.
+ */
+sealed class TemplateException: kotlin.Exception() {
+    
+    /**
+     * Nothing is written in it.
+     */
+    class Empty(
+        ) : TemplateException() {
+        override val message
+            get() = ""
+    }
+    
+    /**
+     * Over 1 MB, its pictures included.
+     */
+    class TooLarge(
+        ) : TemplateException() {
+        override val message
+            get() = ""
+    }
+    
+    /**
+     * It fits, but not beside the others: together they would be over 2 MB.
+     */
+    class NoRoom(
+        ) : TemplateException() {
+        override val message
+            get() = ""
+    }
+    
+    /**
+     * There are as many as are kept (100).
+     */
+    class Full(
+        ) : TemplateException() {
+        override val message
+            get() = ""
+    }
+    
+    /**
+     * Another template has the name.
+     */
+    class NameTaken(
+        ) : TemplateException() {
+        override val message
+            get() = ""
+    }
+    
+    /**
+     * The settings could not be written.
+     */
+    class Failed(
+        
+        val `reason`: kotlin.String
+        ) : TemplateException() {
+        override val message
+            get() = "reason=${ `reason` }"
+    }
+    
+
+    
+
+
+    companion object ErrorHandler : UniffiRustCallStatusErrorHandler<TemplateException> {
+        override fun lift(error_buf: RustBuffer.ByValue): TemplateException = FfiConverterTypeTemplateError.lift(error_buf)
+    }
+
+    
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeTemplateError : FfiConverterRustBuffer<TemplateException> {
+    override fun read(buf: ByteBuffer): TemplateException {
+        
+
+        return when(buf.getInt()) {
+            1 -> TemplateException.Empty()
+            2 -> TemplateException.TooLarge()
+            3 -> TemplateException.NoRoom()
+            4 -> TemplateException.Full()
+            5 -> TemplateException.NameTaken()
+            6 -> TemplateException.Failed(
+                FfiConverterString.read(buf),
+                )
+            else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: TemplateException): ULong {
+        return when(value) {
+            is TemplateException.Empty -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+            is TemplateException.TooLarge -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+            is TemplateException.NoRoom -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+            is TemplateException.Full -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+            is TemplateException.NameTaken -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+            is TemplateException.Failed -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`reason`)
+            )
+        }
+    }
+
+    override fun write(value: TemplateException, buf: ByteBuffer) {
+        when(value) {
+            is TemplateException.Empty -> {
+                buf.putInt(1)
+                Unit
+            }
+            is TemplateException.TooLarge -> {
+                buf.putInt(2)
+                Unit
+            }
+            is TemplateException.NoRoom -> {
+                buf.putInt(3)
+                Unit
+            }
+            is TemplateException.Full -> {
+                buf.putInt(4)
+                Unit
+            }
+            is TemplateException.NameTaken -> {
+                buf.putInt(5)
+                Unit
+            }
+            is TemplateException.Failed -> {
+                buf.putInt(6)
+                FfiConverterString.write(value.`reason`, buf)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+
+}
+
+
+
 /**
  * The size of mail text in the reader, from smallest to largest. The Mac draws them at
  * 13.5, 15, 17 and 19 points.
@@ -23013,6 +23480,38 @@ public object FfiConverterOptionalTypeConversationNote: FfiConverterRustBuffer<C
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeDeletedTemplate: FfiConverterRustBuffer<DeletedTemplate?> {
+    override fun read(buf: ByteBuffer): DeletedTemplate? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeDeletedTemplate.read(buf)
+    }
+
+    override fun allocationSize(value: DeletedTemplate?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeDeletedTemplate.allocationSize(value)
+        }
+    }
+
+    override fun write(value: DeletedTemplate?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeDeletedTemplate.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeDraftQuote: FfiConverterRustBuffer<DraftQuote?> {
     override fun read(buf: ByteBuffer): DraftQuote? {
         if (buf.get().toInt() == 0) {
@@ -23163,6 +23662,38 @@ public object FfiConverterOptionalTypeMailMessage: FfiConverterRustBuffer<MailMe
         } else {
             buf.put(1)
             FfiConverterTypeMailMessage.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeMailTemplate: FfiConverterRustBuffer<MailTemplate?> {
+    override fun read(buf: ByteBuffer): MailTemplate? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeMailTemplate.read(buf)
+    }
+
+    override fun allocationSize(value: MailTemplate?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeMailTemplate.allocationSize(value)
+        }
+    }
+
+    override fun write(value: MailTemplate?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeMailTemplate.write(value, buf)
         }
     }
 }
@@ -24695,6 +25226,34 @@ public object FfiConverterSequenceTypeMailMessage: FfiConverterRustBuffer<List<M
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeMailMessage.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeMailTemplate: FfiConverterRustBuffer<List<MailTemplate>> {
+    override fun read(buf: ByteBuffer): List<MailTemplate> {
+        val len = buf.getInt()
+        return List<MailTemplate>(len) {
+            FfiConverterTypeMailTemplate.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<MailTemplate>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeMailTemplate.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<MailTemplate>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeMailTemplate.write(it, buf)
         }
     }
 }

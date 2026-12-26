@@ -40,6 +40,7 @@ mod signature_pictures;
 mod smime;
 mod spaces;
 mod system_contacts;
+mod templates;
 mod types;
 mod watching;
 

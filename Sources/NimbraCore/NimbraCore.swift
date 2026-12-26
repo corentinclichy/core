@@ -2950,6 +2950,42 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func systemContactsCount() throws  -> UInt32
     
     /**
+     * Deletes a template, and gives it back for Undo (`restore_template`); `nil` when there
+     * is no such one. Disk.
+     */
+    func deleteTemplate(templateId: String) throws  -> DeletedTemplate?
+    
+    /**
+     * Renames a template; an empty name changes nothing. Disk.
+     */
+    func renameTemplate(templateId: String, name: String) throws 
+    
+    /**
+     * Puts a deleted template back in its place. Refused when one of its name was made
+     * since, or there is no room for it any more. Disk.
+     */
+    func restoreTemplate(deleted: DeletedTemplate) throws 
+    
+    /**
+     * Saves a message as a template: `html` is what the user wrote, without the signature
+     * and the quote (`split_draft_html`). A template of that name is replaced, in its
+     * place. Without a name it is `untitled` (the app's "Untitled"). As it was kept. Disk.
+     */
+    func saveTemplate(name: String, untitled: String, subject: String, html: String) throws  -> MailTemplate
+    
+    /**
+     * Whether a template has the name (case and spaces aside), which `save_template` would
+     * replace: ask first. Memory only.
+     */
+    func templateNamed(name: String)  -> MailTemplate?
+    
+    /**
+     * The templates, in the order they were made. Each device has its own: a settings
+     * backup carries them. Memory only.
+     */
+    func templates()  -> [MailTemplate]
+    
+    /**
      * How long to wait between two checks for mail, as set in Preferences (10 seconds to
      * an hour). Memory only.
      */
@@ -6759,6 +6795,91 @@ open func systemContactsCount()throws  -> UInt32  {
 }
     
     /**
+     * Deletes a template, and gives it back for Undo (`restore_template`); `nil` when there
+     * is no such one. Disk.
+     */
+open func deleteTemplate(templateId: String)throws  -> DeletedTemplate?  {
+    return try  FfiConverterOptionTypeDeletedTemplate.lift(try rustCallWithError(FfiConverterTypeTemplateError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_delete_template(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(templateId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Renames a template; an empty name changes nothing. Disk.
+     */
+open func renameTemplate(templateId: String, name: String)throws   {try rustCallWithError(FfiConverterTypeTemplateError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_rename_template(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(templateId),
+        FfiConverterString.lower(name),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Puts a deleted template back in its place. Refused when one of its name was made
+     * since, or there is no room for it any more. Disk.
+     */
+open func restoreTemplate(deleted: DeletedTemplate)throws   {try rustCallWithError(FfiConverterTypeTemplateError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_restore_template(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeDeletedTemplate_lower(deleted),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Saves a message as a template: `html` is what the user wrote, without the signature
+     * and the quote (`split_draft_html`). A template of that name is replaced, in its
+     * place. Without a name it is `untitled` (the app's "Untitled"). As it was kept. Disk.
+     */
+open func saveTemplate(name: String, untitled: String, subject: String, html: String)throws  -> MailTemplate  {
+    return try  FfiConverterTypeMailTemplate_lift(try rustCallWithError(FfiConverterTypeTemplateError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_save_template(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(untitled),
+        FfiConverterString.lower(subject),
+        FfiConverterString.lower(html),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Whether a template has the name (case and spaces aside), which `save_template` would
+     * replace: ask first. Memory only.
+     */
+open func templateNamed(name: String) -> MailTemplate?  {
+    return try!  FfiConverterOptionTypeMailTemplate.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_template_named(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(name),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The templates, in the order they were made. Each device has its own: a settings
+     * backup carries them. Memory only.
+     */
+open func templates() -> [MailTemplate]  {
+    return try!  FfiConverterSequenceTypeMailTemplate.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_templates(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * How long to wait between two checks for mail, as set in Preferences (10 seconds to
      * an hour). Memory only.
      */
@@ -8777,6 +8898,14 @@ public struct BackupReview: Equatable, Hashable {
      * (200), or, after an import, those of an account whose store could not be written.
      */
     public var filtersLeftOut: UInt32
+    /**
+     * How many templates it adds after this device's own, which stay.
+     */
+    public var templates: UInt32
+    /**
+     * How many of the file's templates are left out: not valid, or more than are kept.
+     */
+    public var templatesLeftOut: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -8812,7 +8941,13 @@ public struct BackupReview: Equatable, Hashable {
         /**
          * How many of the file's filters are left out: not valid, more than an account keeps
          * (200), or, after an import, those of an account whose store could not be written.
-         */filtersLeftOut: UInt32 = UInt32(0)) {
+         */filtersLeftOut: UInt32 = UInt32(0), 
+        /**
+         * How many templates it adds after this device's own, which stay.
+         */templates: UInt32 = UInt32(0), 
+        /**
+         * How many of the file's templates are left out: not valid, or more than are kept.
+         */templatesLeftOut: UInt32 = UInt32(0)) {
         self.accounts = accounts
         self.added = added
         self.missing = missing
@@ -8821,6 +8956,8 @@ public struct BackupReview: Equatable, Hashable {
         self.filters = filters
         self.trashFilters = trashFilters
         self.filtersLeftOut = filtersLeftOut
+        self.templates = templates
+        self.templatesLeftOut = templatesLeftOut
     }
 
     
@@ -8846,7 +8983,9 @@ public struct FfiConverterTypeBackupReview: FfiConverterRustBuffer {
                 unreadableNotes: FfiConverterUInt32.read(from: &buf), 
                 filters: FfiConverterUInt32.read(from: &buf), 
                 trashFilters: FfiConverterUInt32.read(from: &buf), 
-                filtersLeftOut: FfiConverterUInt32.read(from: &buf)
+                filtersLeftOut: FfiConverterUInt32.read(from: &buf), 
+                templates: FfiConverterUInt32.read(from: &buf), 
+                templatesLeftOut: FfiConverterUInt32.read(from: &buf)
         )
     }
 
@@ -8859,6 +8998,8 @@ public struct FfiConverterTypeBackupReview: FfiConverterRustBuffer {
         FfiConverterUInt32.write(value.filters, into: &buf)
         FfiConverterUInt32.write(value.trashFilters, into: &buf)
         FfiConverterUInt32.write(value.filtersLeftOut, into: &buf)
+        FfiConverterUInt32.write(value.templates, into: &buf)
+        FfiConverterUInt32.write(value.templatesLeftOut, into: &buf)
     }
 }
 
@@ -9312,6 +9453,69 @@ public func FfiConverterTypeCopyOutcome_lift(_ buf: RustBuffer) throws -> CopyOu
 #endif
 @Sendable public func FfiConverterTypeCopyOutcome_lower(_ value: CopyOutcome) -> RustBuffer {
     return FfiConverterTypeCopyOutcome.lower(value)
+}
+
+
+/**
+ * A template deleted, for `Engine::restore_template`.
+ */
+public struct DeletedTemplate: Equatable, Hashable {
+    /**
+     * Its place in the list, from 0.
+     */
+    public var place: UInt32
+    public var template: MailTemplate
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Its place in the list, from 0.
+         */place: UInt32, template: MailTemplate) {
+        self.place = place
+        self.template = template
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension DeletedTemplate: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDeletedTemplate: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DeletedTemplate {
+        return
+            try DeletedTemplate(
+                place: FfiConverterUInt32.read(from: &buf), 
+                template: FfiConverterTypeMailTemplate.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DeletedTemplate, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.place, into: &buf)
+        FfiConverterTypeMailTemplate.write(value.template, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDeletedTemplate_lift(_ buf: RustBuffer) throws -> DeletedTemplate {
+    return try FfiConverterTypeDeletedTemplate.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeDeletedTemplate_lower(_ value: DeletedTemplate) -> RustBuffer {
+    return FfiConverterTypeDeletedTemplate.lower(value)
 }
 
 
@@ -11021,6 +11225,84 @@ public func FfiConverterTypeMailServers_lift(_ buf: RustBuffer) throws -> MailSe
 #endif
 @Sendable public func FfiConverterTypeMailServers_lower(_ value: MailServers) -> RustBuffer {
     return FfiConverterTypeMailServers.lower(value)
+}
+
+
+/**
+ * A message saved to start others from: its subject (may be empty) and its text, with its
+ * formatting and pictures. Never its recipients, attachments, signature or quote.
+ */
+public struct MailTemplate: Equatable, Hashable {
+    public var id: String
+    /**
+     * What it is listed as: never empty, and no other template's (case aside).
+     */
+    public var name: String
+    public var subject: String
+    /**
+     * Cleaned, as a signature is: it goes in the composer as it is.
+     */
+    public var html: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, 
+        /**
+         * What it is listed as: never empty, and no other template's (case aside).
+         */name: String, subject: String, 
+        /**
+         * Cleaned, as a signature is: it goes in the composer as it is.
+         */html: String) {
+        self.id = id
+        self.name = name
+        self.subject = subject
+        self.html = html
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MailTemplate: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMailTemplate: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MailTemplate {
+        return
+            try MailTemplate(
+                id: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                subject: FfiConverterString.read(from: &buf), 
+                html: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MailTemplate, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.subject, into: &buf)
+        FfiConverterString.write(value.html, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMailTemplate_lift(_ buf: RustBuffer) throws -> MailTemplate {
+    return try FfiConverterTypeMailTemplate.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMailTemplate_lower(_ value: MailTemplate) -> RustBuffer {
+    return FfiConverterTypeMailTemplate.lower(value)
 }
 
 
@@ -20218,6 +20500,132 @@ public func FfiConverterTypeSplitCategory_lift(_ buf: RustBuffer) throws -> Spli
 
 
 /**
+ * Why a template was not saved, for the app to say in its language.
+ */
+public 
+enum TemplateError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+
+    
+    
+    /**
+     * Nothing is written in it.
+     */
+    case Empty
+    /**
+     * Over 1 MB, its pictures included.
+     */
+    case TooLarge
+    /**
+     * It fits, but not beside the others: together they would be over 2 MB.
+     */
+    case NoRoom
+    /**
+     * There are as many as are kept (100).
+     */
+    case Full
+    /**
+     * Another template has the name.
+     */
+    case NameTaken
+    /**
+     * The settings could not be written.
+     */
+    case Failed(message: String
+    )
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
+}
+
+#if compiler(>=6)
+extension TemplateError: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTemplateError: FfiConverterRustBuffer {
+    typealias SwiftType = TemplateError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TemplateError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .Empty
+        case 2: return .TooLarge
+        case 3: return .NoRoom
+        case 4: return .Full
+        case 5: return .NameTaken
+        case 6: return .Failed(
+            message: try FfiConverterString.read(from: &buf)
+            )
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TemplateError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case .Empty:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .TooLarge:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .NoRoom:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .Full:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .NameTaken:
+            writeInt(&buf, Int32(5))
+        
+        
+        case let .Failed(message):
+            writeInt(&buf, Int32(6))
+            FfiConverterString.write(message, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTemplateError_lift(_ buf: RustBuffer) throws -> TemplateError {
+    return try FfiConverterTypeTemplateError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeTemplateError_lower(_ value: TemplateError) -> RustBuffer {
+    return FfiConverterTypeTemplateError.lower(value)
+}
+
+
+/**
  * The size of mail text in the reader, from smallest to largest. The Mac draws them at
  * 13.5, 15, 17 and 19 points.
  */
@@ -20943,6 +21351,30 @@ fileprivate struct FfiConverterOptionTypeConversationNote: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeDeletedTemplate: FfiConverterRustBuffer {
+    typealias SwiftType = DeletedTemplate?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeDeletedTemplate.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeDeletedTemplate.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeDraftQuote: FfiConverterRustBuffer {
     typealias SwiftType = DraftQuote?
 
@@ -21055,6 +21487,30 @@ fileprivate struct FfiConverterOptionTypeMailMessage: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeMailMessage.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMailTemplate: FfiConverterRustBuffer {
+    typealias SwiftType = MailTemplate?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMailTemplate.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMailTemplate.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -22272,6 +22728,31 @@ fileprivate struct FfiConverterSequenceTypeMailMessage: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeMailMessage.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMailTemplate: FfiConverterRustBuffer {
+    typealias SwiftType = [MailTemplate]
+
+    public static func write(_ value: [MailTemplate], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMailTemplate.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MailTemplate] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MailTemplate]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMailTemplate.read(from: &buf))
         }
         return seq
     }
@@ -24484,6 +24965,24 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_system_contacts_count() != 32832) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_delete_template() != 12350) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_rename_template() != 52270) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_restore_template() != 59409) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_save_template() != 261) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_template_named() != 50770) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_templates() != 32775) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_check_interval_seconds() != 15347) {
