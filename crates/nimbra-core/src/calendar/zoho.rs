@@ -193,6 +193,7 @@ impl Zoho {
             series: repeats.then(|| uid.clone()),
             uid,
             original,
+            changed_alone: repeats && is_changed_alone(item),
             title: line(&item["title"]),
             start,
             end,
@@ -665,9 +666,9 @@ fn write(data: &mut Value, changes: &Changes, now: &Value, everyone: &[Value]) {
 }
 
 /// Says in `data` when the event is, as `known` has it, if it does not say so yet. A time of a
-/// repeating event needs it when its guests are to hear of the change: without it, Zoho puts
-/// that time on the day of the first. For a change that is the user's own it is left out: Zoho
-/// writes to the guests of one time as soon as it is said, and changes that time alone without.
+/// repeating event always needs it: without it, Zoho puts that time on the day of the first.
+/// With it, Zoho writes to the guests the first time that one is changed by itself, whatever
+/// is asked (`series::is_heard`), and to nobody after that.
 fn placed(data: &mut Value, known: &Event, now: &Value) {
     if data["dateandtime"].is_null() {
         let there = now["dateandtime"]["timezone"].as_str();
@@ -847,6 +848,8 @@ impl Zoho {
             reminder: draft.reminder,
             free: draft.free,
             marked_private: draft.marked_private,
+            // What it does to those changed alone is not said.
+            changed_alone: false,
             ..known
         })
     }
@@ -927,6 +930,7 @@ impl Zoho {
             free: draft.free,
             marked_private: draft.marked_private,
             original: known.original.filter(|_| series.is_some()),
+            changed_alone: false,
             series,
             ..known.clone()
         };
@@ -1446,7 +1450,7 @@ impl Provider for Zoho {
             };
             let mut data = Self::named(event, Times::This)?;
             write(&mut data, &changes, &now, &everyone);
-            if event.series.is_some() && changes.concern_guests() {
+            if event.series.is_some() {
                 placed(&mut data, &known, &now);
             }
             let method = asked_by(&changes, &mut data, &alone, &known, Times::This)?;
@@ -1474,6 +1478,7 @@ impl Provider for Zoho {
                     false => known.guests,
                 },
                 reminder: changes.reminder.unwrap_or(known.reminder),
+                changed_alone: event.series.is_some(),
                 ..made
             })
         })
@@ -2646,7 +2651,7 @@ mod tests {
     }
 
     #[test]
-    fn one_time_of_a_series_says_when_it_is_only_for_a_change_its_guests_hear_of() {
+    fn one_time_of_a_series_always_says_when_it_is_now() {
         type Change = fn(&mut Draft);
         let server = Server::start(&["calendar.zoho.com"]);
         // As it was made, and moved by itself to the next day.
@@ -2660,12 +2665,14 @@ mod tests {
             server.handle(move |_| Some(Reply::json(200, &json!({"events": [now]}))));
             let event = zoho().read("c", &item).unwrap();
             assert!(!event.guests.is_empty());
+            assert_eq!(event.changed_alone, day != "20261222");
             let same = Draft::of(&event);
             let changed = |change: Change| {
                 let mut draft = same.clone();
                 change(&mut draft);
                 let made = zoho().update(&event, &draft, Times::This).unwrap();
                 assert_eq!(made.id, event.id);
+                assert!(made.changed_alone, "from now on");
                 let (method, data) = sent(&server).pop().unwrap();
                 // Which time it is, by when it was first, wherever it was moved.
                 assert_eq!(data["recurrenceid"], "20261222T090000Z");
@@ -2681,9 +2688,9 @@ mod tests {
             for change in silent {
                 let (method, data, start) = changed(change);
                 assert_eq!((method.as_str(), start), ("PATCH", event.start));
-                for name in ["dateandtime", "isallday", "notify_attendee"] {
-                    assert!(data.get(name).is_none(), "{name}: {data}");
-                }
+                assert_eq!(data["isallday"], false);
+                assert_eq!(data["dateandtime"]["start"], format!("{day}T090000Z"));
+                assert!(data.get("notify_attendee").is_none(), "{data}");
             }
             let heard: [(Change, &str, String); 4] = [
                 (
@@ -3038,6 +3045,9 @@ mod tests {
                 "uid": "05bc@zoho.com",
                 "recurrenceid": "20261222T090000Z",
                 "recurrence_edittype": "only",
+                "isallday": false,
+                "dateandtime": {"timezone": "Europe/Paris", "start": "20261222T090000Z",
+                    "end": "20261222T091500Z"},
             });
             // An empty list is refused: with none said, none is left.
             if !sent_as.is_null() {

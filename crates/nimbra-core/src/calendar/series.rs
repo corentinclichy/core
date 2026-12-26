@@ -117,13 +117,7 @@ pub fn choices(service: Service, event: &Event, draft: Option<&Draft>) -> &'stat
             ..Draft::of(event)
         }
     };
-    let is_all_theirs = is_unchanged(Draft {
-        reminder: event.reminder,
-        color: event.color,
-        free: event.free,
-        marked_private: event.marked_private,
-        ..draft.clone()
-    });
+    let is_all_theirs = is_own(event, draft);
     let is_all_but_color = is_unchanged(Draft {
         color: event.color,
         ..draft.clone()
@@ -148,6 +142,45 @@ pub fn choices(service: Service, event: &Event, draft: Option<&Draft>) -> &'stat
         (true, true) => NOT_THIS,
         (false, true) => ALL,
     }
+}
+
+/// Whether all that `draft` changes in `event` is the user's own: its reminder, its colour,
+/// whether they stay available and whether it is private.
+pub fn is_own(event: &Event, draft: &Draft) -> bool {
+    // A field gives its text without the spaces around it.
+    let rest = |draft: &Draft| Draft {
+        key: String::new(),
+        title: draft.title.trim().into(),
+        place: draft.place.trim().into(),
+        notes: draft.notes.trim().into(),
+        repeat: None,
+        reminder: None,
+        color: None,
+        free: event.free,
+        marked_private: event.marked_private,
+        video: false,
+        agreed: 0,
+        ..draft.clone()
+    };
+    rest(draft) == rest(&Draft::of(event))
+}
+
+/// Whether guests are written to when `event` is changed as `draft` says, for these `times` of
+/// it. What is the user's own (`is_own`) nobody hears of, but at Zoho: it writes to the guests
+/// of a series the first time one of its times is changed by itself, whatever that changes.
+pub fn is_heard(service: Service, event: &Event, draft: &Draft, times: Times) -> bool {
+    if event.guests.is_empty() && draft.guests.is_empty() {
+        return false;
+    }
+    let is_told_anyway = service == Service::Zoho
+        && times == Times::This
+        && event.mine
+        && event.series.is_some()
+        && !event.changed_alone;
+    // Its colour is not sent to Zoho.
+    let is_sent = (draft.reminder, draft.free, draft.marked_private)
+        != (event.reminder, event.free, event.marked_private);
+    !is_own(event, draft) || (is_told_anyway && is_sent)
 }
 
 /// The same when how it repeats changes: never one time of it alone, which has no rule. One

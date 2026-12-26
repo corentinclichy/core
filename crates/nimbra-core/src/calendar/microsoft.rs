@@ -84,6 +84,7 @@ impl Microsoft {
                 .as_str()
                 .or(whole.flatten())
                 .map(String::from),
+            changed_alone: false,
             original: item["originalStart"]
                 .as_str()
                 .and_then(|at| DateTime::parse_from_rfc3339(at).ok())

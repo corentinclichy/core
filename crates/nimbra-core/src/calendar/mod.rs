@@ -162,6 +162,10 @@ pub struct Event {
     /// When the series has this time of it, moved since or not: an email about one time of a
     /// repeating event names it so (iCalendar's `RECURRENCE-ID`).
     pub original: Option<When>,
+    /// This time of a series was changed by itself before. Only Zoho's are said to be, where it
+    /// decides who hears of the next change (`series::is_heard`).
+    #[serde(default)]
+    pub changed_alone: bool,
     pub title: String,
     pub start: When,
     /// The first moment, or day, after it.

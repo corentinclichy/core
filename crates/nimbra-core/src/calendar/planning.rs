@@ -179,6 +179,7 @@ mod tests {
             uid: uid.into(),
             series: None,
             original: None,
+            changed_alone: false,
             title: uid.into(),
             start: When::At(start.to_utc()),
             end: When::At(end.to_utc()),

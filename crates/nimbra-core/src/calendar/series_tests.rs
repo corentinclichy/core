@@ -1050,6 +1050,80 @@ fn deleting_the_following_at_zoho_says_so() {
 }
 
 #[test]
+fn guests_hear_of_the_first_change_to_one_time_at_zoho_whatever_it_is() {
+    use Times::{All, This};
+    let (_server, event) = at_zoho(&[]);
+    assert!(event.mine && !event.guests.is_empty() && !event.changed_alone);
+    let same = Draft::of(&event);
+    let own = [
+        Draft {
+            reminder: Some(30),
+            ..same.clone()
+        },
+        Draft {
+            free: true,
+            ..same.clone()
+        },
+        Draft {
+            marked_private: true,
+            ..same.clone()
+        },
+    ];
+    let color = Draft {
+        color: Some(colors::COLORS[0].1),
+        ..same.clone()
+    };
+    let changed = Event {
+        changed_alone: true,
+        ..event.clone()
+    };
+    let single = Event {
+        series: None,
+        ..event.clone()
+    };
+    let theirs = Event {
+        mine: false,
+        ..event.clone()
+    };
+    let mut alone = event.clone();
+    alone.guests.clear();
+    for draft in &own {
+        assert!(is_own(&event, draft));
+        assert!(is_heard(Service::Zoho, &event, draft, This));
+        assert!(!is_heard(Service::Zoho, &event, draft, All));
+        for other in [&changed, &single, &theirs] {
+            assert!(!is_heard(Service::Zoho, other, draft, This));
+        }
+        let nobody = Draft {
+            guests: Vec::new(),
+            ..draft.clone()
+        };
+        assert!(!is_heard(Service::Zoho, &alone, &nobody, This));
+        for service in [Service::Google, Service::Microsoft] {
+            assert!(!is_heard(service, &event, draft, This));
+        }
+    }
+    // Nothing goes to Zoho for a colour, nor for spaces around a word.
+    let spaces = Draft {
+        title: format!(" {} ", same.title),
+        ..same.clone()
+    };
+    for draft in [&color, &spaces, &same] {
+        assert!(!is_heard(Service::Zoho, &event, draft, This));
+    }
+    for service in [Service::Google, Service::Microsoft, Service::Zoho] {
+        for (event, times) in [
+            (&event, This),
+            (&event, All),
+            (&changed, This),
+            (&single, This),
+        ] {
+            assert!(is_heard(service, event, &renamed(event), times));
+        }
+    }
+}
+
+#[test]
 fn a_time_moved_by_itself_says_nothing_of_the_others_hours() {
     let there = AtGoogle::new("FREQ=WEEKLY");
     let server = there.serve();

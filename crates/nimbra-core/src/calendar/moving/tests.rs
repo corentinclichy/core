@@ -16,6 +16,7 @@ fn event() -> Event {
         uid: "one@example.com".into(),
         series: None,
         original: None,
+        changed_alone: false,
         title: "Dentist".into(),
         start: when(9),
         end: when(10),

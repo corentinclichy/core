@@ -92,6 +92,7 @@ impl Google {
                 .or(whole.flatten())
                 .map(String::from),
             original: when(&item["originalStartTime"]),
+            changed_alone: false,
             title: line(&item["summary"]),
             start,
             end,

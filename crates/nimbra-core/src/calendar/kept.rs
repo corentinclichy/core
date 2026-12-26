@@ -277,6 +277,7 @@ mod tests {
             uid: id.into(),
             series: None,
             original: None,
+            changed_alone: false,
             title: id.into(),
             start: When::At(at),
             end: When::At(at + chrono::Duration::hours(1)),

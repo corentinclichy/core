@@ -221,6 +221,7 @@ mod tests {
             uid: "e".into(),
             series: None,
             original: None,
+            changed_alone: false,
             title: "Réunion d'équipe".into(),
             start: at("2026-12-22T10:00:00Z"),
             end: at("2026-12-22T11:00:00Z"),
