@@ -4,14 +4,17 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
-### Breaking
-
-- `mail::View` has `Screener`, `blocking::Screen` has `gate` and no longer implements `Debug` and `PartialEq`, and `mail::Summary` has `arrived_ms`, so code that matches or builds them must take them in. The Swift and Kotlin APIs are unchanged.
-
 ### Added
 
+- **`filters` sorts new mail that matches a search, on every kind of account**: skip the inbox, mark read, star, add labels, move to a folder, or Trash. Each account keeps its own filters on the device (`filters::save`, up to 200), and clearing the kept mail leaves them. `blocking::screen` now applies them to new mail, one message at a time, never to the rest of its conversation; `filters::sweep` catches up on what came while the app was closed, and `filters::apply_to` does one to conversations already there. Nothing changes for an account without filters. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Composer templates.** `Settings::save_template` keeps a message's subject and text, with its formatting and pictures, to start others from; `rename_template`, `delete_template` and `restore_template` manage them. Up to 100, of 1 MB each and 2 MB together. They are kept in the settings and go into a settings backup; importing one that has templates replaces the ones on the device. iOS and Android keep templates from a backup but don't show them yet. An older version leaves them out when it saves its settings. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **`screener` holds back the first mail from someone the user does not know**, until the user lets them in (`allow`) or blocks them. It is off until `set_on`, for each account. The mail is not moved: it stays in the inbox on the server, and only the inbox lists and the notifications leave it out. The macOS app calls it Gatekeeper. Clearing the kept mail keeps the answers (`screener::clear_mail_soon`). Thanks, [corentinclichy](https://github.com/corentinclichy).
 - `mail::Summary::arrived_ms` and `listing::Row::arrived_ms` say when the server took in a conversation's newest message, whatever the message's own date says.
+
+### Breaking
+
+- `Settings` and `Backup` have a new field, `templates`. The Swift and Kotlin APIs are unchanged.
+- `mail::View` has `Screener`, `blocking::Screen` has `gate` and no longer implements `Debug` and `PartialEq`, and `mail::Summary` has `arrived_ms`, so code that matches or builds them must take them in. The Swift and Kotlin APIs are unchanged.
 
 ## [0.1.130] - 2026-12-25
 

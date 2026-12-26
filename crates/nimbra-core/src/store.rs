@@ -59,9 +59,10 @@ static UNREADABLE: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 /// The writer's lane for what changes every record (no record has an empty name).
 const EVERY_RECORD: &str = "";
 /// The records of what the user asked for that no server has: messages waiting to be sent or
-/// filed in Sent, those to send later, changes waiting for the connection, and snoozes.
+/// filed in Sent, those to send later, changes waiting for the connection, snoozes, and
+/// filters.
 /// Clearing the kept mail leaves them (by the start of their file's name).
-const ONLY_HERE: [&str; 8] = [
+const ONLY_HERE: [&str; 9] = [
     "sending-",
     "sent-copy-",
     "ok-sent-copy-",
@@ -70,6 +71,7 @@ const ONLY_HERE: [&str; 8] = [
     "outbox.",
     "on-the-way.",
     "snoozed.",
+    "filters.",
 ];
 /// How long a read waits for the writer before it reads what is on disk all the same.
 const READ_WAIT: Duration = Duration::from_secs(10);
@@ -1480,7 +1482,14 @@ mod tests {
     #[test]
     fn clearing_the_mail_leaves_what_no_server_has() {
         let store = Arc::new(Store::temp());
-        let kept = ["outbox", "scheduled", "snoozed", "sending-1", "sent-copy-1"];
+        let kept = [
+            "outbox",
+            "scheduled",
+            "snoozed",
+            "sending-1",
+            "sent-copy-1",
+            "filters",
+        ];
         for name in kept.into_iter().chain(["view-inbox", "meta"]) {
             store.save(name, &1).unwrap();
         }

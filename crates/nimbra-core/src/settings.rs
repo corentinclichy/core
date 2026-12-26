@@ -26,6 +26,12 @@ pub struct Settings {
     /// none. An alias not in here follows its account (`default_signature_from`).
     pub alias_signature:
         std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    /// Messages saved to start others from (the composer's Templates), every account's,
+    /// in the order they were made. Their HTML is always `signature::clean_template`ed
+    /// before it is kept here (`save_template`). An older version passes over the field, and
+    /// leaves it out when it saves its settings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub templates: Vec<Template>,
     /// Notify about new mail in the inbox.
     pub notifications: bool,
     /// Local account ids whose new mail stays silent, even in All inboxes.
@@ -272,6 +278,189 @@ pub struct Signature {
     /// signature's pictures are now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<SignaturePicture>,
+}
+
+/// A message saved to start others from: its subject (may be empty) and its text, with
+/// its formatting and pictures. Never its recipients, attachments, signature or quote.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Template {
+    /// Random, and never reused.
+    pub id: String,
+    /// What it is listed as: never empty, and no other template's (case aside).
+    pub name: String,
+    pub subject: String,
+    pub html: String,
+}
+
+/// The most templates kept.
+pub const MAX_TEMPLATES: usize = 100;
+/// The longest template name kept, in characters.
+pub const MAX_TEMPLATE_NAME: usize = 100;
+/// The longest template subject kept, in characters.
+pub const MAX_TEMPLATE_SUBJECT: usize = 998;
+/// The most one template's HTML may be (its pictures are in it).
+pub const MAX_TEMPLATE_BYTES: usize = 1024 * 1024;
+/// The most all templates' HTML may be together: they are kept with the settings, which are
+/// written whole on each change, and go into a backup.
+pub const MAX_TEMPLATES_BYTES: usize = 2 * 1024 * 1024;
+
+/// Why a template could not be saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemplateError {
+    /// Nothing written, or nothing left once cleaned.
+    Empty,
+    /// Over `MAX_TEMPLATE_BYTES`, or all templates would be over `MAX_TEMPLATES_BYTES`.
+    TooLarge,
+    /// `MAX_TEMPLATES` already.
+    Full,
+    /// Another template has the name (a rename).
+    NameTaken,
+}
+
+/// A template's name as kept: one line, spaces run together, at most
+/// `MAX_TEMPLATE_NAME` characters. Empty when nothing is left.
+pub fn template_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_TEMPLATE_NAME)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+impl Settings {
+    /// The template with `id`.
+    pub fn template(&self, id: &str) -> Option<&Template> {
+        self.templates.iter().find(|t| t.id == id)
+    }
+
+    /// The template named `name` (as `template_name` keeps it, case aside), if any.
+    pub fn template_named(&self, name: &str) -> Option<&Template> {
+        let name = template_name(name).to_lowercase();
+        self.templates
+            .iter()
+            .find(|t| t.name.to_lowercase() == name)
+    }
+
+    /// Saves a message as a template named `name`, and returns its id. A template of that
+    /// name (case aside) is replaced, keeping its id and place; else a new one goes last.
+    /// A name left empty is "Untitled" (`untitled`, the app's translation).
+    pub fn save_template(
+        &mut self,
+        name: &str,
+        untitled: &str,
+        subject: &str,
+        html: &str,
+    ) -> Result<String, TemplateError> {
+        // Past what cleaning reads (it would come back empty): too large, not empty.
+        if html.len() > 4 * MAX_TEMPLATE_BYTES {
+            return Err(TemplateError::TooLarge);
+        }
+        let html = crate::signature::clean_template(html);
+        if html.len() > MAX_TEMPLATE_BYTES {
+            return Err(TemplateError::TooLarge);
+        }
+        let written = scraper::Html::parse_fragment(&html)
+            .root_element()
+            .text()
+            .any(|t| !t.trim().is_empty());
+        if !written && !html.contains("<img") {
+            return Err(TemplateError::Empty);
+        }
+        let name = Some(template_name(name))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| template_name(untitled));
+        let subject: String = subject
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(MAX_TEMPLATE_SUBJECT)
+            .collect();
+        let replaced = self.template_named(&name).map(|t| t.id.clone());
+        let others: usize = self
+            .templates
+            .iter()
+            .filter(|t| Some(&t.id) != replaced.as_ref())
+            .map(|t| t.html.len())
+            .sum();
+        if others + html.len() > MAX_TEMPLATES_BYTES {
+            return Err(TemplateError::TooLarge);
+        }
+        if let Some(id) = replaced {
+            let template = self
+                .templates
+                .iter_mut()
+                .find(|t| t.id == id)
+                .expect("found by name");
+            template.name = name;
+            template.subject = subject;
+            template.html = html;
+            return Ok(id);
+        }
+        if self.templates.len() >= MAX_TEMPLATES {
+            return Err(TemplateError::Full);
+        }
+        let id = self.new_template_id();
+        self.templates.push(Template {
+            id: id.clone(),
+            name,
+            subject,
+            html,
+        });
+        Ok(id)
+    }
+
+    /// Renames a template. A name left empty changes nothing; one another template has is
+    /// refused.
+    pub fn rename_template(&mut self, id: &str, name: &str) -> Result<(), TemplateError> {
+        let name = template_name(name);
+        if name.is_empty() {
+            return Ok(());
+        }
+        if self.template_named(&name).is_some_and(|t| t.id != id) {
+            return Err(TemplateError::NameTaken);
+        }
+        if let Some(template) = self.templates.iter_mut().find(|t| t.id == id) {
+            template.name = name;
+        }
+        Ok(())
+    }
+
+    /// Deletes a template, and returns it with its place, for Undo (`restore_template`).
+    pub fn delete_template(&mut self, id: &str) -> Option<(usize, Template)> {
+        let at = self.templates.iter().position(|t| t.id == id)?;
+        Some((at, self.templates.remove(at)))
+    }
+
+    /// Puts a deleted template back in its place, unless one of its name (or id) has been
+    /// made since.
+    pub fn restore_template(&mut self, at: usize, template: Template) {
+        if self.template(&template.id).is_some()
+            || self.template_named(&template.name).is_some()
+            || self.templates.len() >= MAX_TEMPLATES
+        {
+            return;
+        }
+        let at = at.min(self.templates.len());
+        self.templates.insert(at, template);
+    }
+
+    fn new_template_id(&self) -> String {
+        let mut n = self.templates.len();
+        loop {
+            let id = crate::mail::random_hex(6).unwrap_or_else(|_| {
+                n += 1;
+                format!("t{n}")
+            });
+            if self.template(&id).is_none() {
+                return id;
+            }
+        }
+    }
 }
 
 impl Settings {
@@ -1325,6 +1514,7 @@ impl Default for Settings {
             signatures: Vec::new(),
             default_signature: Default::default(),
             alias_signature: Default::default(),
+            templates: Vec::new(),
             notifications: true,
             muted_accounts: Default::default(),
             off_accounts: Default::default(),
@@ -2601,6 +2791,123 @@ mod tests {
             accounts: vec![account("a"), account("b"), account("c")],
             ..Settings::default()
         }
+    }
+
+    #[test]
+    fn a_template_is_saved_cleaned_and_replaced_by_name() {
+        let mut s = Settings::default();
+        let id = s
+            .save_template(
+                "  Thanks \n for   writing ",
+                "Untitled",
+                " Re:  hello ",
+                "<p onclick=\"x()\">Hi <b>there</b><script>bad()</script></p>",
+            )
+            .unwrap();
+        let t = s.template(&id).unwrap();
+        assert_eq!(t.name, "Thanks for writing");
+        assert_eq!(t.subject, "Re: hello");
+        assert!(t.html.contains("<b>there</b>"));
+        assert!(!t.html.contains("script") && !t.html.contains("onclick"));
+        // The same name, any case: replaced in place, same id.
+        s.save_template("Other", "Untitled", "", "<p>B</p>")
+            .unwrap();
+        let again = s
+            .save_template("THANKS FOR WRITING", "Untitled", "", "<p>New</p>")
+            .unwrap();
+        assert_eq!(again, id);
+        assert_eq!(s.templates.len(), 2);
+        assert_eq!(s.templates[0].name, "THANKS FOR WRITING");
+        assert!(s.templates[0].html.contains("New"));
+        assert_eq!(s.templates[0].subject, "");
+    }
+
+    #[test]
+    fn a_template_needs_something_written_and_room() {
+        let mut s = Settings::default();
+        assert_eq!(
+            s.save_template("A", "Untitled", "Subject", "<p> <br></p>"),
+            Err(TemplateError::Empty)
+        );
+        // A picture alone is something.
+        let picture = "<img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==\">";
+        assert!(s.save_template("", "Untitled", "", picture).is_ok());
+        assert_eq!(s.templates[0].name, "Untitled");
+        assert!(s.templates[0].html.contains("data:image/png;base64,"));
+        // More than cleaning reads is too large, not empty.
+        assert_eq!(
+            s.save_template(
+                "Huge",
+                "Untitled",
+                "",
+                &"x".repeat(4 * MAX_TEMPLATE_BYTES + 1)
+            ),
+            Err(TemplateError::TooLarge)
+        );
+        let long = "s".repeat(MAX_TEMPLATE_SUBJECT + 1);
+        let id = s
+            .save_template("Long", "Untitled", &long, "<p>x</p>")
+            .unwrap();
+        assert_eq!(s.template(&id).unwrap().subject.len(), MAX_TEMPLATE_SUBJECT);
+        let big = format!("<p>{}</p>", "x".repeat(MAX_TEMPLATE_BYTES));
+        assert_eq!(
+            s.save_template("Big", "Untitled", "", &big),
+            Err(TemplateError::TooLarge)
+        );
+        let half = format!("<p>{}</p>", "y".repeat(MAX_TEMPLATE_BYTES - 100));
+        s.save_template("H1", "Untitled", "", &half).unwrap();
+        s.save_template("H2", "Untitled", "", &half).unwrap();
+        assert_eq!(
+            s.save_template("H3", "Untitled", "", &half),
+            Err(TemplateError::TooLarge)
+        );
+        // Replacing one is measured without the one it replaces.
+        assert!(s.save_template("H2", "Untitled", "", &half).is_ok());
+        let mut s = Settings::default();
+        for n in 0..MAX_TEMPLATES {
+            s.save_template(&format!("T{n}"), "Untitled", "", "<p>x</p>")
+                .unwrap();
+        }
+        assert_eq!(
+            s.save_template("One more", "Untitled", "", "<p>x</p>"),
+            Err(TemplateError::Full)
+        );
+        assert!(s.save_template("T3", "Untitled", "", "<p>y</p>").is_ok());
+    }
+
+    #[test]
+    fn templates_rename_delete_and_come_back() {
+        let mut s = Settings::default();
+        let a = s.save_template("A", "Untitled", "", "<p>a</p>").unwrap();
+        let b = s.save_template("B", "Untitled", "", "<p>b</p>").unwrap();
+        assert_eq!(s.rename_template(&a, "b"), Err(TemplateError::NameTaken));
+        assert_eq!(s.rename_template(&a, "   "), Ok(()));
+        assert_eq!(s.template(&a).unwrap().name, "A");
+        assert_eq!(s.rename_template(&a, "a"), Ok(()));
+        assert_eq!(s.template(&a).unwrap().name, "a");
+        let (at, gone) = s.delete_template(&a).unwrap();
+        assert_eq!((at, s.templates.len()), (0, 1));
+        s.restore_template(at, gone.clone());
+        assert_eq!(s.templates[0].id, a);
+        assert_eq!(s.templates[1].id, b);
+        // Not back when one of its name was made meanwhile.
+        let (at, gone) = s.delete_template(&a).unwrap();
+        s.save_template("A", "Untitled", "", "<p>new</p>").unwrap();
+        s.restore_template(at, gone);
+        assert_eq!(s.templates.len(), 2);
+        assert!(s.delete_template("nope").is_none());
+    }
+
+    #[test]
+    fn templates_are_left_out_until_there_are_some_and_old_files_read() {
+        let s = Settings::default();
+        assert!(!serde_json::to_string(&s).unwrap().contains("templates"));
+        let read: Settings = serde_json::from_str("{}").unwrap();
+        assert!(read.templates.is_empty());
+        let mut s = Settings::default();
+        s.save_template("A", "Untitled", "S", "<p>a</p>").unwrap();
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.templates, s.templates);
     }
 
     #[test]
