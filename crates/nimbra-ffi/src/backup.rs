@@ -118,6 +118,12 @@ pub struct BackupReview {
     /// (200), or, after an import, those of an account whose store could not be written.
     #[uniffi(default = 0)]
     pub filters_left_out: u32,
+    /// How many templates it adds after this device's own, which stay.
+    #[uniffi(default = 0)]
+    pub templates: u32,
+    /// How many of the file's templates are left out: not valid, or more than are kept.
+    #[uniffi(default = 0)]
+    pub templates_left_out: u32,
 }
 
 impl BackupReview {
@@ -129,6 +135,8 @@ impl BackupReview {
             filters: count(|f| f.added),
             trash_filters: count(|f| f.trash),
             filters_left_out: count(|f| f.skipped),
+            templates: u32::try_from(plan.templates.added).unwrap_or(u32::MAX),
+            templates_left_out: u32::try_from(plan.templates.skipped).unwrap_or(u32::MAX),
             accounts: plan.accounts,
             added: plan.added,
             missing: plan.missing,
