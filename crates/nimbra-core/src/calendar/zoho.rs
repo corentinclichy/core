@@ -56,7 +56,7 @@ const RANGE: Duration = Duration::days(31);
 /// How many of those are read to find an event in, before the one today is in and from it on:
 /// half a year back and a year ahead, a few at a time (`MOST_AT_ONCE`).
 const SEARCHED: (i64, i64) = (6, 13);
-/// How much a search reads of one calendar at once, and how much is read in a while, all
+/// How much a search reads at once for each of its calendars, and how much is read in a while, all
 /// told, before a search asks for no more: Zoho refuses requests once it had many.
 /// What was read is known for the next letter typed, which goes on from there.
 const MOST_AT_ONCE: usize = 8;
@@ -73,6 +73,25 @@ const WITH_NOTES: [(&str, &str); 1] = [("Accept", "application/json+large")];
 static COUNTED: LazyLock<Mutex<HashMap<(String, String), bool>>> = LazyLock::new(Mutex::default);
 
 mod moving;
+
+/// How far a search has read a calendar.
+struct Look<'a> {
+    calendar: &'a str,
+    between: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    is_over: bool,
+    has_failed: bool,
+}
+
+impl<'a> Look<'a> {
+    fn new(calendar: &'a str) -> Self {
+        Look {
+            calendar,
+            between: None,
+            is_over: false,
+            has_failed: false,
+        }
+    }
+}
 
 pub(super) struct Zoho(pub Api, pub Scanned);
 
@@ -122,6 +141,79 @@ impl Zoho {
             free: draft.free && self.counts(calendar)?,
             ..draft.clone()
         })
+    }
+
+    /// Zoho has no search of events, and gives them 31 days at a time: those around today are
+    /// read, and searched here. The nearest are read in every calendar before the next are in
+    /// any: there may be too much for one go.
+    fn look_around(&self, calendars: &[String], asked: &Asked) -> (Found, Option<anyhow::Error>) {
+        // The same stretches whenever it is asked, to know those read before.
+        let starts = |stretch: i64| DateTime::UNIX_EPOCH + RANGE * stretch as i32;
+        let today = (asked.now - DateTime::UNIX_EPOCH)
+            .num_days()
+            .div_euclid(RANGE.num_days());
+        let mut stretches: Vec<i64> = (today - SEARCHED.0..today + SEARCHED.1).collect();
+        // What comes before what is over.
+        stretches.sort_by_key(|stretch| ((stretch - today).abs(), stretch < &today));
+        let mut looks: Vec<Look> = calendars
+            .iter()
+            .map(|calendar| Look::new(calendar))
+            .collect();
+        let (mut found, mut failed) = (Found::default(), None);
+        let before = self.0.read_lately();
+        let most = MOST_AT_ONCE * calendars.len();
+        let mut is_refused = false;
+        for stretch in stretches {
+            let (from, to) = (starts(stretch), starts(stretch + 1));
+            looks.retain_mut(|look| {
+                if look.is_over || !(asked.wanted)() {
+                    return true;
+                }
+                let lately = self.0.read_lately();
+                let is_enough =
+                    is_refused || lately >= MOST_LATELY || lately.saturating_sub(before) >= most;
+                if is_enough && !self.1.knows(look.calendar, stretch) {
+                    look.is_over = true;
+                    return true;
+                }
+                let read = || self.events(look.calendar, from, to);
+                match self.1.read(look.calendar, stretch, read, asked.words) {
+                    Ok(events) => {
+                        let (first, last) = look.between.unwrap_or((from, to));
+                        look.between = Some((first.min(from), last.max(to)));
+                        for event in events {
+                            let is_it = |known: &Event| {
+                                (&known.calendar, &known.id) == (&event.calendar, &event.id)
+                            };
+                            if !found.events.iter().any(is_it) {
+                                found.events.push(event);
+                            }
+                        }
+                    }
+                    Err(error) if error.is::<RateLimited>() => {
+                        (is_refused, look.is_over) = (true, true);
+                    }
+                    // Gone since the list was read, or refused for good.
+                    Err(error) if error.is::<Gone>() || error.is::<NotAllowed>() => return false,
+                    Err(error) => {
+                        (look.is_over, look.has_failed) = (true, true);
+                        failed.get_or_insert(error);
+                    }
+                }
+                true
+            });
+        }
+        // Where all of them were searched.
+        let between = looks.iter().map(|look| look.between);
+        found.limits.between = between
+            .reduce(|one, other| {
+                let ((from, to), (first, last)) = (one?, other?);
+                Some((from.max(first), to.min(last)))
+            })
+            .flatten();
+        let is_unread = |look: &Look| look.between.is_none() && !look.has_failed;
+        found.limits.unread = looks.iter().any(is_unread);
+        (found, failed)
     }
 
     fn path(calendar: &str, id: &str) -> String {
@@ -1318,45 +1410,19 @@ impl Provider for Zoho {
         Ok(events)
     }
 
-    /// Zoho has no search of events, and gives them 31 days at a time: those around today are
-    /// read, and searched here.
     fn search(&self, calendar: &str, asked: &Asked) -> Result<Found> {
-        // The same stretches whenever it is asked, to know those read before.
-        let starts = |stretch: i64| DateTime::UNIX_EPOCH + RANGE * stretch as i32;
-        let today = (asked.now - DateTime::UNIX_EPOCH)
-            .num_days()
-            .div_euclid(RANGE.num_days());
-        let (first, after) = (today - SEARCHED.0, today + SEARCHED.1);
-        let mut stretches: Vec<i64> = (first..after).collect();
-        // The nearest first, what comes before what is over: there may be too much for one go.
-        stretches.sort_by_key(|stretch| ((stretch - today).abs(), stretch < &today));
-        let mut found = Found::default();
-        let before = self.0.read_lately();
-        for stretch in stretches {
-            let lately = self.0.read_lately();
-            let is_enough = lately >= MOST_LATELY || lately - before.min(lately) >= MOST_AT_ONCE;
-            if !(asked.wanted)() || (is_enough && !self.1.knows(calendar, stretch)) {
-                found.limits.more = true;
-                break;
-            }
-            let read = || self.events(calendar, starts(stretch), starts(stretch + 1));
-            let events = match self.1.read(calendar, stretch, read, asked.words) {
-                Err(error) if error.is::<RateLimited>() && found.limits.between.is_some() => {
-                    found.limits.more = true;
-                    break;
-                }
-                events => events?,
-            };
-            let (from, to) = (starts(stretch), starts(stretch + 1));
-            let (first, last) = found.limits.between.unwrap_or((from, to));
-            found.limits.between = Some((first.min(from), last.max(to)));
-            for event in events {
-                if !found.events.iter().any(|known| known.id == event.id) {
-                    found.events.push(event);
-                }
-            }
+        match self.look_around(&[calendar.to_string()], asked) {
+            (_, Some(error)) => Err(error),
+            (found, None) => Ok(found),
         }
-        Ok(found)
+    }
+
+    fn search_together(
+        &self,
+        calendars: &[String],
+        asked: &Asked,
+    ) -> Option<(Found, Option<anyhow::Error>)> {
+        Some(self.look_around(calendars, asked))
     }
 
     fn create(&self, calendar: &str, draft: &Draft) -> Result<Event> {
@@ -3135,13 +3201,18 @@ mod tests {
         assert_eq!(found.events.len(), 1);
         let (from, to) = found.limits.between.unwrap();
         let now: DateTime<Utc> = "2026-12-22T09:00:00Z".parse().unwrap();
-        assert!(found.limits.more && from < now && now < to);
+        assert!(from < now && now < to && to - now < RANGE * 12);
         let mut requests = server.requests();
         assert_eq!(requests, MOST_AT_ONCE);
         // The next ones go on from there, to the end.
-        while search(&title).limits.more {
-            assert!(server.requests() <= requests + MOST_AT_ONCE);
-            requests = server.requests();
+        loop {
+            search(&title);
+            let more = server.requests() - requests;
+            assert!(more <= MOST_AT_ONCE);
+            requests += more;
+            if more == 0 {
+                break;
+            }
         }
         let (from, to) = search(&title).limits.between.unwrap();
         assert!(now - from >= RANGE * 6 && to - now >= RANGE * 12);
@@ -3156,6 +3227,142 @@ mod tests {
         let requests = server.requests();
         search(&title);
         assert!(server.requests() > requests, "read again once changed");
+    }
+
+    /// What was read, by calendar and from when.
+    fn stretches_read(server: &Server) -> Vec<(String, String)> {
+        let log = server.log();
+        let read = log.iter().map(|asked| {
+            let url = url::Url::parse(&format!("https://x{}", asked.path)).unwrap();
+            let calendar = url.path_segments().unwrap().nth(3).unwrap().to_string();
+            let (_, range) = url.query_pairs().find(|(name, _)| name == "range").unwrap();
+            let range: Value = serde_json::from_str(&range).unwrap();
+            (calendar, text(&range["start"]))
+        });
+        read.collect()
+    }
+
+    /// A search for the dentist, on 22 December.
+    fn look(zoho: &Zoho, calendars: &[String]) -> (Found, Option<anyhow::Error>) {
+        let words = Words::new("dentist").unwrap();
+        let asked = super::Asked {
+            words: &words,
+            now: "2026-12-22T09:00:00Z".parse().unwrap(),
+            wanted: &|| true,
+        };
+        crate::calendar::search::search(Service::Zoho, zoho, calendars, &asked)
+    }
+
+    fn named(count: usize) -> Vec<String> {
+        (0..count).map(|n| format!("c{n}")).collect()
+    }
+
+    #[test]
+    fn a_search_reads_the_nearest_of_every_calendar_first_and_the_next_one_goes_further() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        server.handle(|asked| {
+            let mut event = mine();
+            (event["rrule"], event["recurrenceid"]) = (Value::Null, Value::Null);
+            event["title"] = json!("Dentist");
+            event["dateandtime"] = json!({"timezone": "Europe/Paris",
+                "start": "20270222T100000+0100", "end": "20270222T110000+0100"});
+            let url = url::Url::parse(&format!("https://x{}", asked.path)).unwrap();
+            let (_, range) = url.query_pairs().find(|(name, _)| name == "range").unwrap();
+            let range: Value = serde_json::from_str(&range).unwrap();
+            let at = "20270222T090000Z";
+            let is_there = asked.path.contains("/c9/")
+                && text(&range["start"]).as_str() <= at
+                && at < text(&range["end"]).as_str();
+            let events = if is_there { vec![event] } else { Vec::new() };
+            Some(Reply::json(200, &json!({"events": events})))
+        });
+        let (zoho, calendars) = (zoho(), named(10));
+        let (mut found, _) = look(&zoho, &calendars);
+        assert_eq!(
+            found.events.len(),
+            1,
+            "two months away, in the last calendar"
+        );
+        assert_eq!(server.requests(), MOST_LATELY);
+        let mut waits = 0;
+        loop {
+            let (from, to) = found.limits.between.unwrap();
+            assert!(!found.limits.unread && !found.limits.more);
+            // Each calendar was read over all that is said, and nothing twice.
+            let read = stretches_read(&server);
+            let mut start = from;
+            while start < to {
+                for calendar in &calendars {
+                    let one = (calendar.clone(), stamp(When::At(start)));
+                    assert_eq!(
+                        read.iter().filter(|read| **read == one).count(),
+                        1,
+                        "{one:?}"
+                    );
+                }
+                start += RANGE;
+            }
+            let requests = server.requests();
+            if requests == 10 * 19 {
+                break;
+            }
+            // Zoho was asked for enough: the same is found, and the rest a while later.
+            assert_eq!(look(&zoho, &calendars).0, found);
+            assert_eq!(server.requests(), requests);
+            zoho.0.forget_reads();
+            waits += 1;
+            let (next, _) = look(&zoho, &calendars);
+            let (first, last) = next.limits.between.unwrap();
+            assert!(first <= from && last >= to && last - first > to - from);
+            assert!(server.requests() <= requests + MOST_LATELY);
+            found = next;
+        }
+        // The first ones are still known by then.
+        assert!(crate::calendar::search::FRESH > crate::calendar::api::LATELY * waits);
+    }
+
+    #[test]
+    fn a_search_says_when_a_calendar_was_not_read_and_no_period_then() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        server.handle(|_| Some(Reply::json(200, &json!({"events": []}))));
+        let (zoho, calendars) = (zoho(), named(MOST_LATELY + 5));
+        let (found, failed) = look(&zoho, &calendars);
+        assert!(found.limits.unread && failed.is_none());
+        assert_eq!(found.limits.between, None);
+        zoho.0.forget_reads();
+        let (found, _) = look(&zoho, &calendars);
+        assert!(!found.limits.unread && found.limits.between.is_some());
+    }
+
+    #[test]
+    fn a_calendar_that_fails_or_is_gone_does_not_keep_the_others_from_being_searched() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        server.handle(|asked| {
+            let mut event = mine();
+            event["title"] = json!("Dentist");
+            Some(match &asked.path {
+                path if path.contains("/c0/") => Reply::status(404),
+                path if path.contains("/c1/") => Reply::status(500),
+                _ => Reply::json(200, &json!({"events": [event]})),
+            })
+        });
+        let calendars = named(3);
+        let (found, failed) = look(&zoho(), &calendars);
+        assert_eq!(found.events.len(), 1);
+        assert!(failed.is_some() && !found.limits.unread);
+        assert_eq!(found.limits.between, None);
+        let (found, failed) = look(&zoho(), &[calendars[0].clone(), calendars[2].clone()]);
+        assert!(failed.is_none() && found.limits.between.is_some());
+        // Asked to slow down, no other is asked for.
+        server.handle(|_| {
+            let mut slower = Reply::status(429);
+            slower.headers.push(("Retry-After".into(), "600".into()));
+            Some(slower)
+        });
+        let requests = server.requests();
+        let (found, failed) = look(&zoho(), &calendars);
+        assert!(failed.is_none() && found.limits.unread);
+        assert_eq!(server.requests(), requests + 1);
     }
 
     fn people(emails: &[&str]) -> Vec<String> {

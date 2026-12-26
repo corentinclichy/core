@@ -23,7 +23,7 @@ pub(super) const MAX_PAGES: usize = 20;
 const RESTS: u32 = 3;
 const LONGEST_REST: Duration = Duration::from_secs(10);
 /// How far back the reads are counted.
-const LATELY: Duration = Duration::from_secs(5 * 60);
+pub(super) const LATELY: Duration = Duration::from_secs(5 * 60);
 
 pub(super) struct Api {
     pub account: String,
@@ -94,6 +94,12 @@ impl Api {
             reads.pop_front();
         }
         reads.len()
+    }
+
+    /// As once `LATELY` has gone by.
+    #[cfg(test)]
+    pub fn forget_reads(&self) {
+        self.reads.lock().unwrap().clear();
     }
 
     pub fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {

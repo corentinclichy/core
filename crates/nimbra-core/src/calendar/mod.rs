@@ -561,6 +561,16 @@ pub trait Provider: Send + Sync {
     /// provider can say, and what it did not look in. Of a repeating event, its next time.
     fn search(&self, calendar: &str, asked: &search::Asked) -> Result<search::Found>;
 
+    /// The same of all of `calendars` at once, with the first error, from a provider that can
+    /// only be asked so much for all of them. `None` where each is searched by itself.
+    fn search_together(
+        &self,
+        _calendars: &[String],
+        _asked: &search::Asked,
+    ) -> Option<(search::Found, Option<anyhow::Error>)> {
+        None
+    }
+
     /// Makes an event. Its guests get their invitation from the provider. Of a repeating one,
     /// its first time is returned: on the first day it repeats on from its start. A guest that
     /// the provider left out is not in it: all others are, also when it does not say who is.

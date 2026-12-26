@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
+use super::api::LATELY;
 use super::{Event, Guest, Provider, Service};
 use crate::contacts::fold;
 
@@ -86,9 +87,12 @@ pub struct Asked<'a> {
 pub struct Limits {
     /// Only the titles were searched.
     pub titles_only: bool,
-    /// Only what is between these two was searched.
+    /// Only what is between these two was searched, in every calendar.
     pub between: Option<(DateTime<Utc>, DateTime<Utc>)>,
-    /// There is more than was read.
+    /// A calendar was not searched at all: its provider had been asked for enough. It can be
+    /// in a few minutes.
+    pub unread: bool,
+    /// More was found than was read.
     pub more: bool,
 }
 
@@ -107,8 +111,11 @@ pub fn search(
     calendars: &[String],
     asked: &Asked,
 ) -> (Found, Option<anyhow::Error>) {
-    // Outlook takes four requests at once for a mailbox and Zoho few, and the calendar is
-    // read and changed meanwhile.
+    if let Some(answer) = provider.search_together(calendars, asked) {
+        return answer;
+    }
+    // Outlook takes four requests at once for a mailbox, and the calendar is read and
+    // changed meanwhile.
     let at_once = match service {
         Service::Google => 4,
         Service::Microsoft | Service::Zoho => 1,
@@ -138,6 +145,7 @@ pub fn search(
                                 }
                                 (one, other) => one.or(other),
                             };
+                            all.limits.unread |= found.limits.unread;
                             all.limits.more |= found.limits.more;
                         }
                         // Gone since the list was read, or refused for good.
@@ -154,8 +162,10 @@ pub fn search(
     answers.into_inner().unwrap()
 }
 
-/// How long a stretch that was read to be searched is not read again.
-const FRESH: Duration = Duration::from_secs(5 * 60);
+/// How long a stretch that was read to be searched is not read again: for longer than its
+/// reads are counted (`LATELY`), or the next search would have to read it all again, and never
+/// go further.
+pub(super) const FRESH: Duration = Duration::from_secs(4 * LATELY.as_secs());
 
 type Stretches = HashMap<(String, i64), (Instant, Vec<Event>)>;
 
