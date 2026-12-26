@@ -11,8 +11,18 @@
 //! An invitation is not answered from here: what Zoho documents for it writes to every
 //! guest, and does not say whether the organizer hears.
 //!
+//! The notes it is given are HTML to it: what looks like a tag goes, without a word. They are
+//! sent escaped (`escaped`), and come back as they were typed.
+//!
+//! A calendar can be left out of what others see of when the user is busy
+//! (`include_infreebusy`). Every event there is said to leave the user available, whatever was
+//! asked: what is said of it is dropped as it is read (`Zoho::heard`), and never sent.
+//!
 //! A group invited as one is apart from the guests, with its members. They are guests here:
 //! they hear of a change like the others.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
@@ -54,11 +64,63 @@ const LONGEST: usize = 60_000;
 /// Asks for the notes too.
 const WITH_NOTES: [(&str, &str); 1] = [("Accept", "application/json+large")];
 
+/// Whether each calendar, by its account and its id, counts in when the user is busy, as the
+/// list of calendars last said. Kept for as long as the app runs: Zoho refuses requests once
+/// it had many.
+static COUNTED: LazyLock<Mutex<HashMap<(String, String), bool>>> = LazyLock::new(Mutex::default);
+
 mod moving;
 
 pub(super) struct Zoho(pub Api, pub Scanned);
 
 impl Zoho {
+    fn known_to_count(&self, calendar: &str) -> Option<bool> {
+        let known = COUNTED.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (self.0.account.clone(), calendar.to_string());
+        known.get(&key).copied()
+    }
+
+    fn remember(&self, calendar: &str, counts: bool) {
+        let mut known = COUNTED.lock().unwrap_or_else(PoisonError::into_inner);
+        known.insert((self.0.account.clone(), calendar.to_string()), counts);
+    }
+
+    /// Whether what `calendar` says of the user being available is about its events. The list
+    /// of calendars is asked for only when it was not read yet.
+    fn counts(&self, calendar: &str) -> Result<bool> {
+        if let Some(counts) = self.known_to_count(calendar) {
+            return Ok(counts);
+        }
+        self.calendars()?;
+        let counts = self.known_to_count(calendar).unwrap_or(true);
+        // One that is not listed is not asked about again.
+        self.remember(calendar, counts);
+        Ok(counts)
+    }
+
+    /// Takes out of `items`, read in `calendar`, an availability that is not theirs. Only one
+    /// that says the user is available is worth a request.
+    fn heard(&self, calendar: &str, items: &mut [Value]) -> Result<()> {
+        let counts = match items.iter().any(is_free) {
+            true => self.counts(calendar)?,
+            false => self.known_to_count(calendar).unwrap_or(true),
+        };
+        if !counts {
+            items
+                .iter_mut()
+                .for_each(|item| forget(item, "transparency"));
+        }
+        Ok(())
+    }
+
+    /// `draft` as `calendar` can have it.
+    fn fitting(&self, calendar: &str, draft: &Draft) -> Result<Draft> {
+        Ok(Draft {
+            free: draft.free && self.counts(calendar)?,
+            ..draft.clone()
+        })
+    }
+
     fn path(calendar: &str, id: &str) -> String {
         format!("/calendars/{}/events/{}", segment(calendar), segment(id))
     }
@@ -114,7 +176,7 @@ impl Zoho {
             when(&json!(recurrence), day).filter(|at| repeats && at.is_day() == start.is_day());
         let private = item["title"].is_null();
         let place = line(&item["location"]);
-        let notes = short(plain(&text(&item["description"])), MOST_NOTES);
+        let notes = short(notes_of(item), MOST_NOTES);
         Some(Event {
             // Zoho names every time of a repeating event by the same `uid`: which time it is
             // goes after it.
@@ -155,7 +217,7 @@ impl Zoho {
             // Which time it is could not be read: a change would be made to every one.
             can_change: mine && (!repeats || original.is_some()),
             answer,
-            free: item["transparency"] == 1 || item["transparency"] == "1",
+            free: is_free(item),
             private,
             marked_private: !private && item["isprivate"] == true,
             // Where Zoho does not say, what is shown could be wrong.
@@ -223,7 +285,16 @@ impl Zoho {
             &WITH_NOTES,
             None,
         )?;
-        Ok(answer["events"].as_array().cloned().unwrap_or_default())
+        let mut items = answer["events"].as_array().cloned().unwrap_or_default();
+        for item in &mut items {
+            // Whether a list says it of formatted notes is not known: nothing is not taken for
+            // a no, as it is of an event asked for alone.
+            if item["richtext_description"].is_null() {
+                forget(item, "richtext_description");
+            }
+        }
+        self.heard(calendar, &mut items)?;
+        Ok(items)
     }
 
     /// `event` as it is by now, read the way it was first: a time of a repeating event has
@@ -264,7 +335,9 @@ impl Zoho {
             .0
             .get(&Self::path(&event.calendar, &event.uid), &query)?;
         let found = answer["events"].get_mut(0);
-        Ok(found.map(Value::take).unwrap_or_default())
+        let mut found = found.map(Value::take).unwrap_or_default();
+        self.heard(&event.calendar, std::slice::from_mut(&mut found))?;
+        Ok(found)
     }
 
     /// The series `event` is one of. Asked for alone, Zoho gives a time of it that was changed
@@ -353,10 +426,16 @@ impl Zoho {
     }
 
     fn changed(&self, calendar: &str, answer: &Value) -> Result<Event> {
-        answer["events"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let mut items = answer["events"].as_array().cloned().unwrap_or_default();
+        // The change is made: no other request may fail now. Whether the calendar counts was
+        // read before asking for an available event, so not known, none was asked for.
+        if self.known_to_count(calendar) != Some(true) && items.iter().any(is_free) {
+            items
+                .iter_mut()
+                .for_each(|item| forget(item, "transparency"));
+        }
+        items
+            .iter()
             .find_map(|item| self.read(calendar, item))
             .ok_or_else(|| anyhow!("Zoho's answer was not readable"))
     }
@@ -382,13 +461,60 @@ fn is_deleted(item: &Value) -> bool {
     item["estatus"] == "deleted" || item["estatus"] == "CANCELLED"
 }
 
-/// Whether the notes of an event asked for alone are no more than the text read of them.
-fn has_plain_notes(item: &Value) -> bool {
+/// Whether Zoho says that the event leaves the user available.
+fn is_free(item: &Value) -> bool {
+    item["transparency"] == 1 || item["transparency"] == "1"
+}
+
+fn forget(item: &mut Value, name: &str) {
+    if let Some(item) = item.as_object_mut() {
+        item.remove(name);
+    }
+}
+
+/// Notes as Zoho takes them, which reads them as HTML.
+fn escaped(notes: &str) -> String {
+    notes
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Whether the notes of `item` are text as they are: Zoho says there is no formatted version
+/// of them, or nothing in them is written like a tag (neither `a<b and c>d` nor an address is).
+fn are_text(item: &Value) -> bool {
+    let is_tag = |after: &str| {
+        after.split_once('>').is_some_and(|(tag, _)| {
+            let tag = tag.trim_matches('/').trim_end();
+            let (name, more) = tag.split_once(char::is_whitespace).unwrap_or((tag, ""));
+            !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric())
+                && (more.is_empty() || more.contains('='))
+        })
+    };
+    let has_no_other = item.get("richtext_description") == Some(&Value::Null);
+    has_no_other || !text(&item["description"]).split('<').skip(1).any(is_tag)
+}
+
+fn notes_of(item: &Value) -> String {
     let notes = text(&item["description"]);
-    is_plain(&notes)
+    match are_text(item) {
+        true => notes,
+        false => plain(&notes),
+    }
+}
+
+/// Whether the notes of an event are no more than the text read of them.
+fn has_plain_notes(item: &Value) -> bool {
+    let notes = notes_of(item);
+    let is_whole = match are_text(item) {
+        true => notes.chars().count() < MOST_NOTES,
+        false => is_plain(&text(&item["description"])),
+    };
+    is_whole
         && item["richtext_description"]
             .as_str()
-            .is_none_or(|html| is_only_text(html, !plain(&notes).is_empty()))
+            .is_none_or(|html| is_only_text(html, !notes.is_empty()))
 }
 
 /// Those of the groups invited, `{"<group>": [guests]}`.
@@ -441,7 +567,7 @@ fn write(data: &mut Value, changes: &Changes, now: &Value, everyone: &[Value]) {
         data["location"] = json!(place);
     }
     if let Some(notes) = changes.notes {
-        data["description"] = json!(notes);
+        data["description"] = json!(escaped(notes));
     }
     if let Some(free) = changes.free {
         data["transparency"] = json!(i32::from(free));
@@ -524,14 +650,19 @@ fn put_whole(
     if times == Times::Following || has_more {
         return Err(NotAllowed.into());
     }
-    let notes = match now["richtext_description"].is_null() {
-        true => "description",
-        false => "richtext_description",
-    };
-    let is_written = !data["description"].is_null();
+    if data["description"].is_null() {
+        // The formatted version is HTML already, and the other is text.
+        if !now["richtext_description"].is_null() {
+            data["richtext_description"] = now["richtext_description"].clone();
+        } else if !are_text(now) {
+            // From a list, which may not say that they are formatted.
+            return Err(NotAllowed.into());
+        } else if let Some(notes) = now["description"].as_str() {
+            data["description"] = json!(escaped(notes));
+        }
+    }
     let kept = ["title", "location", "color", "isprivate", "url"];
-    let kept = kept.into_iter().chain((!is_written).then_some(notes));
-    for name in kept.chain(rule) {
+    for name in kept.into_iter().chain(rule) {
         if data[name].is_null() && !now[name].is_null() {
             data[name] = now[name].clone();
         }
@@ -892,12 +1023,21 @@ impl Zoho {
     }
 }
 
+/// `event` in a calendar that does not count in when the user is busy.
+fn busy_there(event: &Event) -> Event {
+    Event {
+        free: false,
+        can_set_free: false,
+        ..event.clone()
+    }
+}
+
 /// A new event, as Zoho takes it.
 fn made(draft: &Draft) -> Value {
     let mut data = json!({
         "title": draft.title,
         "location": draft.place,
-        "description": draft.notes,
+        "description": escaped(&draft.notes),
         "isallday": draft.start.is_day(),
         "dateandtime": times(draft.start, draft.end, &zone()),
     });
@@ -1014,7 +1154,10 @@ impl Provider for Zoho {
         let taken = self.calendars()?;
         let is_free = |hex: &&&str| !taken.iter().any(|c| c.color == color(hex));
         let color = COLORS.iter().find(is_free).unwrap_or(&COLORS[0]);
-        let data = json!({"name": name, "color": color, "timezone": zone()}).to_string();
+        // Without the last, whether an event leaves the user available cannot be said there.
+        let data = json!({"name": name, "color": color, "timezone": zone(),
+            "include_infreebusy": true})
+        .to_string();
         let query = [("calendarData", data.as_str())];
         let ask = || self.0.ask("POST", "/calendars", &query, &[], None);
         manage::make(self, name, ask, |made| {
@@ -1040,8 +1183,10 @@ impl Provider for Zoho {
             .flatten()
             .filter_map(|item| {
                 let privilege = text(&item["privilege"]).to_ascii_lowercase();
+                let id = item["uid"].as_str()?.to_string();
+                self.remember(&id, item["include_infreebusy"] != false);
                 Some(Calendar {
-                    id: item["uid"].as_str()?.to_string(),
+                    id,
                     account: self.0.account.clone(),
                     name: line(&item["name"]),
                     color: item["color"].as_str().and_then(color),
@@ -1130,7 +1275,7 @@ impl Provider for Zoho {
         if draft.color.is_some() {
             return colors::made(draft, |draft| self.create(calendar, draft));
         }
-        let draft = &from_its_first(draft, Service::Zoho)?;
+        let draft = &from_its_first(&self.fitting(calendar, draft)?, Service::Zoho)?;
         let path = format!("/calendars/{}/events", segment(calendar));
         match self.change("POST", &path, &made(draft)) {
             // Zoho has no name of ours for it: whether it was made is looked at, and it is
@@ -1171,6 +1316,14 @@ impl Provider for Zoho {
             return colors::updated(event, draft, |event, draft| {
                 self.update(event, draft, times)
             });
+        }
+        if (event.free || draft.free) && !self.counts(&event.calendar)? {
+            let event = busy_there(event);
+            let draft = Draft {
+                free: false,
+                ..draft.clone()
+            };
+            return self.update(&event, &draft, times);
         }
         if draft.was.is_some() {
             return match event.series {
@@ -1283,11 +1436,16 @@ impl Provider for Zoho {
     }
 
     fn move_to(&self, event: &Event, calendar: &str) -> Result<Event> {
+        if event.free && !self.counts(calendar)? {
+            return self.moved(&busy_there(event), calendar);
+        }
         self.moved(event, calendar)
     }
 
     fn copy(&self, _: &Event, calendar: &str, draft: &Draft) -> Result<Event> {
-        colors::made(draft, |draft| self.copied(calendar, draft))
+        colors::made(draft, |draft| {
+            self.copied(calendar, &self.fitting(calendar, draft)?)
+        })
     }
 }
 
@@ -1980,6 +2138,313 @@ mod tests {
                 assert_eq!(sent[0].1["description"], "Mine\nin lines");
             }
         }
+    }
+
+    /// The notes as Zoho keeps them, from what it is sent: tags go, and the rest is decoded.
+    fn kept_notes(sent: &str) -> String {
+        let mut kept = String::new();
+        let mut rest = sent;
+        while let Some((before, after)) = rest.split_once('<') {
+            kept.push_str(before);
+            let is_tag = after.starts_with(|c: char| c.is_alphabetic());
+            match is_tag.then(|| after.split_once('>').map_or("", |(_, after)| after)) {
+                Some(after) => rest = after,
+                None => {
+                    kept.push('<');
+                    rest = after;
+                }
+            }
+        }
+        kept.push_str(rest);
+        kept.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+    }
+
+    /// One event of the user's, which takes each change as Zoho does. The calendars are listed
+    /// as `calendars`, and those that do not count say every event leaves the user available.
+    fn keeping(item: Value, calendars: Value) -> Server {
+        let server = Server::start(&["calendar.zoho.com"]);
+        let item = std::sync::Mutex::new(item);
+        server.handle(move |asked| {
+            if asked.path.starts_with("/api/v1/calendars?") {
+                return Some(Reply::json(200, &json!({"calendars": calendars})));
+            }
+            let mut item = item.lock().unwrap();
+            if asked.method != "GET" {
+                let data = eventdata(asked);
+                for (name, value) in data.as_object().unwrap() {
+                    if !["uid", "recurrenceid", "etag", "dateandtime"].contains(&name.as_str()) {
+                        item[name] = value.clone();
+                    }
+                }
+                if let Some(sent) = data["description"].as_str() {
+                    item["description"] = json!(kept_notes(sent));
+                    item["richtext_description"] = Value::Null;
+                }
+            }
+            let mut calendars = calendars.as_array().unwrap().iter();
+            if calendars.any(|one| {
+                one["include_infreebusy"] == false
+                    && asked
+                        .path
+                        .contains(&format!("/{}/", one["uid"].as_str().unwrap()))
+            }) {
+                item["transparency"] = json!(1);
+            }
+            let mut said = item.clone();
+            if asked.path.contains("byinstance=") {
+                // Not known to be said in a list.
+                forget(&mut said, "richtext_description");
+            }
+            Some(Reply::json(200, &json!({"events": [said]})))
+        });
+        server
+    }
+
+    fn mine() -> Value {
+        let mut item = repeating();
+        item["role"] = json!("organizer");
+        item["organizer"] = json!("ana@example.com");
+        item
+    }
+
+    const TYPED: &str = "x < y et a<b, <moi@ici.fr> & c>d\n&lt;balise&gt; fin";
+
+    #[test]
+    fn notes_come_back_as_they_were_typed_and_can_be_changed_again() {
+        let server = keeping(mine(), json!([]));
+        let seen = |event: &Event| {
+            let read = december(&zoho()).pop().unwrap();
+            assert_eq!(read.id, event.id);
+            read
+        };
+        let mut draft = Draft::of(&zoho().read("c", &mine()).unwrap());
+        draft.notes = TYPED.into();
+        let made = zoho().create("c", &draft).unwrap();
+        assert_eq!(made.notes, TYPED);
+        let mut event = seen(&made);
+        // The second has what looks like a tag, and is none.
+        for notes in [TYPED, "a<b et c>d <leo@example.com>"] {
+            let draft = Draft {
+                notes: notes.into(),
+                ..Draft::of(&event)
+            };
+            let changed = zoho().update(&event, &draft, Times::This).unwrap();
+            assert_eq!(changed.notes, notes);
+            event = seen(&changed);
+            assert_eq!(event.notes, notes);
+            assert!(zoho().notes_are_text(&event).unwrap());
+        }
+        // Said in the event alone, even a tag is text.
+        let changed = zoho().update(
+            &event,
+            &Draft {
+                notes: "A <b> fin".into(),
+                ..Draft::of(&event)
+            },
+            Times::This,
+        );
+        assert_eq!(changed.unwrap().notes, "A <b> fin");
+        // The title and the place are kept as they are sent.
+        let draft = Draft {
+            title: "a & <b>".into(),
+            place: "<c> & d".into(),
+            ..draft
+        };
+        let data = made_of(&server, &draft);
+        assert_eq!(
+            (&data["title"], &data["location"]),
+            (&json!("a & <b>"), &json!("<c> & d"))
+        );
+    }
+
+    fn made_of(server: &Server, draft: &Draft) -> Value {
+        zoho().create("c", draft).unwrap();
+        sent(server).pop().unwrap().1
+    }
+
+    #[test]
+    fn notes_put_again_with_the_whole_event_are_not_lost() {
+        for (rich, name, expected) in [
+            (Value::Null, "description", json!(escaped(TYPED))),
+            (
+                json!("<b>x</b> &amp; y"),
+                "richtext_description",
+                json!("<b>x</b> &amp; y"),
+            ),
+        ] {
+            let mut item = mine();
+            item["description"] = json!(TYPED);
+            item["richtext_description"] = rich;
+            let server = keeping(item.clone(), json!([]));
+            let event = zoho().read("c", &item).unwrap();
+            let mut draft = Draft::of(&event);
+            draft.guests.clear();
+            zoho().update(&event, &draft, Times::This).unwrap();
+            let (method, data) = sent(&server).pop().unwrap();
+            assert_eq!((method.as_str(), &data[name]), ("PUT", &expected));
+        }
+    }
+
+    #[test]
+    fn a_change_to_the_notes_of_a_series_whose_answer_got_lost_is_known_to_be_made() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        let item = std::sync::Mutex::new(mine());
+        server.handle(move |asked| {
+            let mut item = item.lock().unwrap();
+            if asked.method != "GET" {
+                let data = eventdata(asked);
+                item["description"] = json!(kept_notes(data["description"].as_str().unwrap()));
+                item["richtext_description"] = Value::Null;
+                item["etag"] = json!(9);
+                return Some(Reply::status(502));
+            }
+            Some(Reply::json(200, &json!({"events": [*item]})))
+        });
+        let event = zoho().read("c", &mine()).unwrap();
+        let draft = Draft {
+            notes: "A <b> & <moi@ici.fr>".into(),
+            agreed: usize::MAX,
+            ..Draft::of(&event)
+        };
+        let changed = zoho().update(&event, &draft, Times::All).unwrap();
+        assert_eq!(changed.notes, draft.notes);
+        assert_eq!(sent(&server).len(), 1);
+    }
+
+    fn listed(id: &str, counts: Option<bool>) -> Value {
+        let mut one = json!({"uid": id, "name": id, "privilege": "owner", "category": "own"});
+        if let Some(counts) = counts {
+            one["include_infreebusy"] = json!(counts);
+        }
+        one
+    }
+
+    fn in_december(calendar: &str) -> Event {
+        let [from, to] =
+            ["2026-12-05T00:00:00Z", "2026-12-28T00:00:00Z"].map(|at| at.parse().unwrap());
+        zoho().events(calendar, from, to).unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn a_calendar_that_does_not_count_says_nothing_of_the_user_being_available() {
+        // What is known of a calendar is kept from one test to another: each has its own.
+        let calendars = json!([
+            listed("uncounted", Some(false)),
+            listed("counted", Some(true)),
+            listed("unsaid", None),
+        ]);
+        let mut item = mine();
+        item["transparency"] = json!(1);
+        let server = keeping(item, calendars);
+        let asked_calendars = || {
+            let log = server.log();
+            let lists = log
+                .iter()
+                .filter(|a| a.path.starts_with("/api/v1/calendars?"));
+            lists.count()
+        };
+        for (calendar, free) in [("counted", true), ("unsaid", true), ("uncounted", false)] {
+            let event = in_december(calendar);
+            assert_eq!((event.free, event.can_set_free), (free, free), "{calendar}");
+        }
+        // Asked for once, for all of them and by all that ask.
+        assert_eq!(asked_calendars(), 1);
+        let busy = in_december("uncounted");
+        // As it was read before this was known, and as copied from elsewhere.
+        let stale = Event {
+            free: true,
+            can_set_free: true,
+            ..busy.clone()
+        };
+        for (event, free) in [(&stale, false), (&stale, true), (&busy, true)] {
+            for times in [Times::This, Times::All, Times::Following] {
+                let before = sent(&server).len();
+                let draft = Draft {
+                    free,
+                    agreed: usize::MAX,
+                    ..Draft::of(event)
+                };
+                let same = zoho().update(event, &draft, times).unwrap();
+                assert!(!same.free && !same.can_set_free);
+                assert_eq!(sent(&server).len(), before, "nothing is left to change");
+                // With a guest out, all is put again but that.
+                let draft = Draft {
+                    title: format!("{before}"),
+                    guests: match times {
+                        Times::This => Vec::new(),
+                        _ => draft.guests.clone(),
+                    },
+                    ..draft
+                };
+                let changed = zoho().update(event, &draft, times).unwrap();
+                assert_eq!(changed.title, draft.title);
+                assert!(!changed.free && !changed.can_set_free);
+                let (_, data) = sent(&server).pop().unwrap();
+                assert!(data.get("transparency").is_none(), "{data}");
+                // As it was, for the next.
+                let back = in_december("uncounted");
+                let draft = Draft {
+                    title: event.title.clone(),
+                    guests: event.guests.clone(),
+                    ..Draft::of(&back)
+                };
+                zoho().update(&back, &draft, Times::This).unwrap();
+            }
+        }
+        assert_eq!(asked_calendars(), 1);
+    }
+
+    #[test]
+    fn an_available_event_is_made_busy_in_a_calendar_that_does_not_count() {
+        let server = keeping(mine(), json!([listed("fresh", Some(false))]));
+        let draft = Draft {
+            key: "0a1b".into(),
+            free: true,
+            ..Draft::of(&zoho().read("fresh", &mine()).unwrap())
+        };
+        let event = zoho().read("elsewhere", &mine()).unwrap();
+        for made in [
+            zoho().create("fresh", &draft).unwrap(),
+            zoho().copy(&event, "fresh", &draft).unwrap(),
+        ] {
+            assert!(!made.free && !made.can_set_free);
+        }
+        for (_, data) in sent(&server) {
+            assert!(data.get("transparency").is_none(), "{data}");
+        }
+        let free = Event {
+            free: true,
+            ..event
+        };
+        server.handle(|_| Some(Reply::json(200, &json!({"events": [mine()]}))));
+        let moved = zoho().move_to(&free, "fresh").unwrap();
+        assert!(!moved.free && !moved.can_set_free);
+    }
+
+    #[test]
+    fn a_new_calendar_counts_in_when_the_user_is_busy() {
+        let server = Server::start(&["calendar.zoho.com"]);
+        let is_made = std::sync::atomic::AtomicBool::new(false);
+        server.handle(move |asked| {
+            use std::sync::atomic::Ordering::Relaxed;
+            if asked.method == "POST" {
+                is_made.store(true, Relaxed);
+            }
+            let all = match is_made.load(Relaxed) {
+                true => vec![listed("made", Some(true))],
+                false => Vec::new(),
+            };
+            Some(Reply::json(200, &json!({"calendars": all})))
+        });
+        assert_eq!(zoho().create_calendar("made").unwrap().id, "made");
+        let log = server.log();
+        let asked = log.iter().find(|asked| asked.method == "POST").unwrap();
+        let url = url::Url::parse(&format!("https://x{}", asked.path)).unwrap();
+        let (_, data) = url.query_pairs().next().unwrap();
+        let data: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(data["include_infreebusy"], true);
     }
 
     #[test]
