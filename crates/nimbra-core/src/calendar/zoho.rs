@@ -665,7 +665,9 @@ fn write(data: &mut Value, changes: &Changes, now: &Value, everyone: &[Value]) {
 }
 
 /// Says in `data` when the event is, as `known` has it, if it does not say so yet. A time of a
-/// repeating event always needs it: without it, Zoho puts that time on the day of the first.
+/// repeating event needs it when its guests are to hear of the change: without it, Zoho puts
+/// that time on the day of the first. For a change that is the user's own it is left out: Zoho
+/// writes to the guests of one time as soon as it is said, and changes that time alone without.
 fn placed(data: &mut Value, known: &Event, now: &Value) {
     if data["dateandtime"].is_null() {
         let there = now["dateandtime"]["timezone"].as_str();
@@ -1444,7 +1446,7 @@ impl Provider for Zoho {
             };
             let mut data = Self::named(event, Times::This)?;
             write(&mut data, &changes, &now, &everyone);
-            if event.series.is_some() {
+            if event.series.is_some() && changes.concern_guests() {
                 placed(&mut data, &known, &now);
             }
             let method = asked_by(&changes, &mut data, &alone, &known, Times::This)?;
@@ -2644,6 +2646,84 @@ mod tests {
     }
 
     #[test]
+    fn one_time_of_a_series_says_when_it_is_only_for_a_change_its_guests_hear_of() {
+        type Change = fn(&mut Draft);
+        let server = Server::start(&["calendar.zoho.com"]);
+        // As it was made, and moved by itself to the next day.
+        for day in ["20261222", "20261223"] {
+            let mut item = mine();
+            item["dateandtime"]["start"] = json!(format!("{day}T100000+0100"));
+            item["dateandtime"]["end"] = json!(format!("{day}T101500+0100"));
+            item["isbrk"] = json!(day != "20261222");
+            (item["transparency"], item["isprivate"]) = (json!(0), json!(false));
+            let now = item.clone();
+            server.handle(move |_| Some(Reply::json(200, &json!({"events": [now]}))));
+            let event = zoho().read("c", &item).unwrap();
+            assert!(!event.guests.is_empty());
+            let same = Draft::of(&event);
+            let changed = |change: Change| {
+                let mut draft = same.clone();
+                change(&mut draft);
+                let made = zoho().update(&event, &draft, Times::This).unwrap();
+                assert_eq!(made.id, event.id);
+                let (method, data) = sent(&server).pop().unwrap();
+                // Which time it is, by when it was first, wherever it was moved.
+                assert_eq!(data["recurrenceid"], "20261222T090000Z");
+                assert_eq!(data["recurrence_edittype"], "only");
+                (method, data, made.start)
+            };
+            let silent: [Change; 4] = [
+                |draft| draft.reminder = Some(30),
+                |draft| draft.reminder = None,
+                |draft| draft.free = true,
+                |draft| draft.marked_private = true,
+            ];
+            for change in silent {
+                let (method, data, start) = changed(change);
+                assert_eq!((method.as_str(), start), ("PATCH", event.start));
+                for name in ["dateandtime", "isallday", "notify_attendee"] {
+                    assert!(data.get(name).is_none(), "{name}: {data}");
+                }
+            }
+            let heard: [(Change, &str, String); 4] = [
+                (
+                    |draft| draft.title = "Plans".into(),
+                    "PATCH",
+                    format!("{day}T090000Z"),
+                ),
+                (
+                    |draft| draft.guests.clear(),
+                    "PUT",
+                    format!("{day}T090000Z"),
+                ),
+                // With the user's own changes in the same save too.
+                (
+                    |draft| (draft.reminder, draft.place) = (Some(30), "Room 2".into()),
+                    "PATCH",
+                    format!("{day}T090000Z"),
+                ),
+                (
+                    |draft| {
+                        draft.start = When::At("2026-12-24T09:00:00Z".parse().unwrap());
+                        draft.end = When::At("2026-12-24T10:00:00Z".parse().unwrap());
+                    },
+                    "PATCH",
+                    "20261224T090000Z".to_string(),
+                ),
+            ];
+            for (change, by, start) in heard {
+                let (method, data, _) = changed(change);
+                assert_eq!(method, by);
+                assert_eq!(data["dateandtime"]["start"], start);
+                assert_eq!(
+                    (&data["isallday"], &data["notify_attendee"]),
+                    (&json!(false), &json!(1))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn an_event_too_long_to_be_sent_is_not_said_to_be_perhaps_made() {
         let server = Server::start(&["calendar.zoho.com"]);
         let mut draft = Draft::of(&zoho().read("c", &repeating()).unwrap());
@@ -2958,9 +3038,6 @@ mod tests {
                 "uid": "05bc@zoho.com",
                 "recurrenceid": "20261222T090000Z",
                 "recurrence_edittype": "only",
-                "isallday": false,
-                "dateandtime": {"timezone": "Europe/Paris", "start": "20261222T090000Z",
-                    "end": "20261222T091500Z"},
             });
             // An empty list is refused: with none said, none is left.
             if !sent_as.is_null() {
