@@ -256,14 +256,54 @@ impl Screen {
 /// away in the Blocked label (made when there is none). The label's id and how many threads
 /// went there. Blocking (network: `sweep`, deep).
 pub fn block(client: &mail::Client, store: &Store, address: &str) -> Result<(String, usize)> {
+    block_and_tell(client, store, address).map(|(label, moved)| (label, moved.len()))
+}
+
+/// `block`, with every thread that went to the Blocked label, each as it was before: what an
+/// Undo puts back (`put_back`). Blocking (network).
+pub fn block_and_tell(
+    client: &mail::Client,
+    store: &Store,
+    address: &str,
+) -> Result<(String, Vec<Summary>)> {
     if !set(store, address, true)? {
         anyhow::bail!("That sender has no address to block.");
     }
     // Their other threads in the inbox go too.
     let label = label_id(client)?;
     remember_label(store, Some(&label));
-    let moved = sweep(client, store);
+    let moved = sweep_inbox(client, store);
+    crate::screener::check(client, store);
     Ok((label, moved))
+}
+
+/// Puts threads a block took (`block_and_tell`) back in the inbox, as unread as each was
+/// (`true`): blocking marked them read. One that is gone since is passed over. Blocking
+/// (network).
+pub fn put_back<'a>(
+    client: &mail::Client,
+    store: &Store,
+    threads: impl IntoIterator<Item = (&'a str, bool)>,
+) -> Result<()> {
+    let label = known_label(store);
+    let leave: Vec<&str> = label.iter().map(String::as_str).collect();
+    for (id, unread) in threads {
+        let back: &[&str] = if unread {
+            &["INBOX", "UNREAD"]
+        } else {
+            &["INBOX"]
+        };
+        match client.relabel(id, back, &leave) {
+            Err(error) if !mail::is_gone(&error) => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether the thread is there for `address`: its latest message from someone else is theirs.
+pub fn is_from(thread: &Summary, address: &str) -> bool {
+    theirs(thread).is_some_and(|sender| sender == address)
 }
 
 /// Unblocks a sender: off the list, on the list of those the user unblocked (never learnt
@@ -426,13 +466,14 @@ pub fn screen(client: &mail::Client, store: &Store, fresh: Vec<String>) -> Vec<S
 /// and the rows are known (each list request is 10; each thread whose row changed since it
 /// was last listed, 40 more; each thread moved, 10), and a deep look 20 more.
 pub fn sweep(client: &mail::Client, store: &Store) -> usize {
-    let moved = sweep_inbox(client, store);
+    let moved = sweep_inbox(client, store).len();
     // What came while Nimbra was closed waits in the Screener, when it is on.
     crate::screener::check(client, store);
     moved
 }
 
-fn sweep_inbox(client: &mail::Client, store: &Store) -> usize {
+/// The threads it moved, each as it was before.
+fn sweep_inbox(client: &mail::Client, store: &Store) -> Vec<Summary> {
     let mut list = load(store);
     let label = match find_label(client) {
         Ok(label) => label,
@@ -475,7 +516,7 @@ fn sweep_inbox(client: &mail::Client, store: &Store) -> usize {
         ..Screen::default()
     };
     if screen.is_empty() {
-        return 0;
+        return Vec::new();
     }
     let mut found: Vec<Summary> = Vec::new();
     if let Some(label) = &label
@@ -508,7 +549,7 @@ fn sweep_inbox(client: &mail::Client, store: &Store) -> usize {
     let mut seen = std::collections::HashSet::new();
     found.retain(|t| seen.insert(t.id.clone()));
     if found.is_empty() {
-        return 0;
+        return Vec::new();
     }
     let label = match label {
         Some(label) => label,
@@ -517,13 +558,11 @@ fn sweep_inbox(client: &mail::Client, store: &Store) -> usize {
                 remember_label(store, Some(&label));
                 label
             }
-            Err(_) => return 0,
+            Err(_) => return Vec::new(),
         },
     };
+    found.retain(|t| put_away(client, &t.id, &label).is_ok());
     found
-        .iter()
-        .filter(|t| put_away(client, &t.id, &label).is_ok())
-        .count()
 }
 
 /// Keeps the Blocked label's id as found (`None`: the account has none). Blocking (disk).
