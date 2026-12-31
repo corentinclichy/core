@@ -113,6 +113,14 @@ impl Server {
         })
     }
 
+    /// iCloud Mail's servers. They keep keywords, but never find them in a search.
+    pub(crate) fn is_icloud(&self) -> bool {
+        matches!(
+            self.app_password_provider(),
+            Some(AppPasswordProvider::Apple)
+        )
+    }
+
     pub(crate) fn app_password_provider(&self) -> Option<AppPasswordProvider> {
         let under = |domain: &str| {
             self.host == domain
