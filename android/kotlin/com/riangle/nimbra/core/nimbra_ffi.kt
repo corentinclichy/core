@@ -2536,7 +2536,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_kept_events() and 0xFFFF) != 38778) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_refresh_events() and 0xFFFF) != 31773) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_refresh_events() and 0xFFFF) != 4781) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_remove_calendar_account() and 0xFFFF) != 39631) {
@@ -4714,7 +4714,8 @@ public interface EngineInterface {
     /**
      * Reads an account's calendars at its provider for those months (fourteen at most), and
      * keeps them. A calendar that could not be read shows what was kept of it
-     * (`CalendarAgenda::is_whole`). Network.
+     * (`CalendarAgenda::is_whole`). One that another reading of the account or a change to it
+     * overtook is not kept: leave it out, and read again. Network.
      */
     fun `refreshEvents`(`accountId`: kotlin.String, `from`: CalendarDay, `to`: CalendarDay): CalendarAgenda
     
@@ -7253,7 +7254,8 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
     /**
      * Reads an account's calendars at its provider for those months (fourteen at most), and
      * keeps them. A calendar that could not be read shows what was kept of it
-     * (`CalendarAgenda::is_whole`). Network.
+     * (`CalendarAgenda::is_whole`). One that another reading of the account or a change to it
+     * overtook is not kept: leave it out, and read again. Network.
      */
     @Throws(CalendarException::class)override fun `refreshEvents`(`accountId`: kotlin.String, `from`: CalendarDay, `to`: CalendarDay): CalendarAgenda {
             return FfiConverterTypeCalendarAgenda.lift(
@@ -14654,6 +14656,12 @@ data class CalendarAccount (
     var `service`: CalendarService
     , 
     var `email`: kotlin.String
+    , 
+    /**
+     * Only CalDAV has one: where its password was given. Signing in again goes there
+     * (`add_caldav_calendar`), and nowhere the address may lead to by now.
+     */
+    var `server`: kotlin.String?
     
 ){
     
@@ -14673,19 +14681,22 @@ public object FfiConverterTypeCalendarAccount: FfiConverterRustBuffer<CalendarAc
             FfiConverterString.read(buf),
             FfiConverterTypeCalendarService.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
     override fun allocationSize(value: CalendarAccount) = (
             FfiConverterString.allocationSize(value.`id`) +
             FfiConverterTypeCalendarService.allocationSize(value.`service`) +
-            FfiConverterString.allocationSize(value.`email`)
+            FfiConverterString.allocationSize(value.`email`) +
+            FfiConverterOptionalString.allocationSize(value.`server`)
     )
 
     override fun write(value: CalendarAccount, buf: ByteBuffer) {
             FfiConverterString.write(value.`id`, buf)
             FfiConverterTypeCalendarService.write(value.`service`, buf)
             FfiConverterString.write(value.`email`, buf)
+            FfiConverterOptionalString.write(value.`server`, buf)
     }
 }
 
@@ -19772,6 +19783,12 @@ data class TextSpan (
      * reads them): open those with `Engine::find_linked_message`, never in a browser.
      */
     var `link`: kotlin.String?
+    , 
+    /**
+     * A `tel:` or `sms:` link instead, as the email wrote it, without `*` or `#`: show the
+     * number and ask before opening it.
+     */
+    var `phone`: kotlin.String? = null 
     
 ){
     
@@ -19794,6 +19811,7 @@ public object FfiConverterTypeTextSpan: FfiConverterRustBuffer<TextSpan> {
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -19803,7 +19821,8 @@ public object FfiConverterTypeTextSpan: FfiConverterRustBuffer<TextSpan> {
             FfiConverterBoolean.allocationSize(value.`bold`) +
             FfiConverterBoolean.allocationSize(value.`italic`) +
             FfiConverterBoolean.allocationSize(value.`code`) +
-            FfiConverterOptionalString.allocationSize(value.`link`)
+            FfiConverterOptionalString.allocationSize(value.`link`) +
+            FfiConverterOptionalString.allocationSize(value.`phone`)
     )
 
     override fun write(value: TextSpan, buf: ByteBuffer) {
@@ -19813,6 +19832,7 @@ public object FfiConverterTypeTextSpan: FfiConverterRustBuffer<TextSpan> {
             FfiConverterBoolean.write(value.`italic`, buf)
             FfiConverterBoolean.write(value.`code`, buf)
             FfiConverterOptionalString.write(value.`link`, buf)
+            FfiConverterOptionalString.write(value.`phone`, buf)
     }
 }
 
@@ -20852,6 +20872,26 @@ sealed class CalendarException: kotlin.Exception() {
     }
     
     /**
+     * Only half of a change to an event "and the following" was made: from that day on it may
+     * be in the calendar twice, the old and the new.
+     */
+    class Twice(
+        ) : CalendarException() {
+        override val message
+            get() = ""
+    }
+    
+    /**
+     * That change was made, then taken back: the calendar is as it was, but the guests were
+     * written to.
+     */
+    class TakenBack(
+        ) : CalendarException() {
+        override val message
+            get() = ""
+    }
+    
+    /**
      * The calendar does not allow it.
      */
     class NotAllowed(
@@ -20965,17 +21005,19 @@ public object FfiConverterTypeCalendarError : FfiConverterRustBuffer<CalendarExc
             4 -> CalendarException.Gone()
             5 -> CalendarException.Changed()
             6 -> CalendarException.Unsure()
-            7 -> CalendarException.NotAllowed()
-            8 -> CalendarException.SignInAgain()
-            9 -> CalendarException.Unticked()
-            10 -> CalendarException.NotSetUp()
-            11 -> CalendarException.NoAddress()
-            12 -> CalendarException.NoServer()
-            13 -> CalendarException.Elsewhere(
+            7 -> CalendarException.Twice()
+            8 -> CalendarException.TakenBack()
+            9 -> CalendarException.NotAllowed()
+            10 -> CalendarException.SignInAgain()
+            11 -> CalendarException.Unticked()
+            12 -> CalendarException.NotSetUp()
+            13 -> CalendarException.NoAddress()
+            14 -> CalendarException.NoServer()
+            15 -> CalendarException.Elsewhere(
                 FfiConverterString.read(buf),
                 )
-            14 -> CalendarException.WrongPassword()
-            15 -> CalendarException.Failed(
+            16 -> CalendarException.WrongPassword()
+            17 -> CalendarException.Failed(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
@@ -21006,6 +21048,14 @@ public object FfiConverterTypeCalendarError : FfiConverterRustBuffer<CalendarExc
                 4UL
             )
             is CalendarException.Unsure -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+            is CalendarException.Twice -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+            is CalendarException.TakenBack -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
             )
@@ -21077,41 +21127,49 @@ public object FfiConverterTypeCalendarError : FfiConverterRustBuffer<CalendarExc
                 buf.putInt(6)
                 Unit
             }
-            is CalendarException.NotAllowed -> {
+            is CalendarException.Twice -> {
                 buf.putInt(7)
                 Unit
             }
-            is CalendarException.SignInAgain -> {
+            is CalendarException.TakenBack -> {
                 buf.putInt(8)
                 Unit
             }
-            is CalendarException.Unticked -> {
+            is CalendarException.NotAllowed -> {
                 buf.putInt(9)
                 Unit
             }
-            is CalendarException.NotSetUp -> {
+            is CalendarException.SignInAgain -> {
                 buf.putInt(10)
                 Unit
             }
-            is CalendarException.NoAddress -> {
+            is CalendarException.Unticked -> {
                 buf.putInt(11)
                 Unit
             }
-            is CalendarException.NoServer -> {
+            is CalendarException.NotSetUp -> {
                 buf.putInt(12)
                 Unit
             }
-            is CalendarException.Elsewhere -> {
+            is CalendarException.NoAddress -> {
                 buf.putInt(13)
+                Unit
+            }
+            is CalendarException.NoServer -> {
+                buf.putInt(14)
+                Unit
+            }
+            is CalendarException.Elsewhere -> {
+                buf.putInt(15)
                 FfiConverterString.write(value.`server`, buf)
                 Unit
             }
             is CalendarException.WrongPassword -> {
-                buf.putInt(14)
+                buf.putInt(16)
                 Unit
             }
             is CalendarException.Failed -> {
-                buf.putInt(15)
+                buf.putInt(17)
                 FfiConverterString.write(value.`message`, buf)
                 Unit
             }

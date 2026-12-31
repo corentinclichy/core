@@ -42,6 +42,7 @@ impl Mail {
                 italic: false,
                 code: false,
                 link: Some(href.into()),
+                phone: None,
             }],
         });
         self

@@ -1336,7 +1336,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
     /**
      * Reads an account's calendars at its provider for those months (fourteen at most), and
      * keeps them. A calendar that could not be read shows what was kept of it
-     * (`CalendarAgenda::is_whole`). Network.
+     * (`CalendarAgenda::is_whole`). One that another reading of the account or a change to it
+     * overtook is not kept: leave it out, and read again. Network.
      */
     func refreshEvents(accountId: String, from: CalendarDay, to: CalendarDay) throws  -> CalendarAgenda
     
@@ -3672,7 +3673,8 @@ open func keptEvents(from: CalendarDay, to: CalendarDay)throws  -> [CalendarAgen
     /**
      * Reads an account's calendars at its provider for those months (fourteen at most), and
      * keeps them. A calendar that could not be read shows what was kept of it
-     * (`CalendarAgenda::is_whole`). Network.
+     * (`CalendarAgenda::is_whole`). One that another reading of the account or a change to it
+     * overtook is not kept: leave it out, and read again. Network.
      */
 open func refreshEvents(accountId: String, from: CalendarDay, to: CalendarDay)throws  -> CalendarAgenda  {
     return try  FfiConverterTypeCalendarAgenda_lift(try rustCallWithError(FfiConverterTypeCalendarError_lift) {
@@ -9602,13 +9604,23 @@ public struct CalendarAccount: Equatable, Hashable {
     public var id: String
     public var service: CalendarService
     public var email: String
+    /**
+     * Only CalDAV has one: where its password was given. Signing in again goes there
+     * (`add_caldav_calendar`), and nowhere the address may lead to by now.
+     */
+    public var server: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, service: CalendarService, email: String) {
+    public init(id: String, service: CalendarService, email: String, 
+        /**
+         * Only CalDAV has one: where its password was given. Signing in again goes there
+         * (`add_caldav_calendar`), and nowhere the address may lead to by now.
+         */server: String?) {
         self.id = id
         self.service = service
         self.email = email
+        self.server = server
     }
 
     
@@ -9629,7 +9641,8 @@ public struct FfiConverterTypeCalendarAccount: FfiConverterRustBuffer {
             try CalendarAccount(
                 id: FfiConverterString.read(from: &buf), 
                 service: FfiConverterTypeCalendarService.read(from: &buf), 
-                email: FfiConverterString.read(from: &buf)
+                email: FfiConverterString.read(from: &buf), 
+                server: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -9637,6 +9650,7 @@ public struct FfiConverterTypeCalendarAccount: FfiConverterRustBuffer {
         FfiConverterString.write(value.id, into: &buf)
         FfiConverterTypeCalendarService.write(value.service, into: &buf)
         FfiConverterString.write(value.email, into: &buf)
+        FfiConverterOptionString.write(value.server, into: &buf)
     }
 }
 
@@ -16468,6 +16482,11 @@ public struct TextSpan: Equatable, Hashable {
      * reads them): open those with `Engine::find_linked_message`, never in a browser.
      */
     public var link: String?
+    /**
+     * A `tel:` or `sms:` link instead, as the email wrote it, without `*` or `#`: show the
+     * number and ask before opening it.
+     */
+    public var phone: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -16475,13 +16494,18 @@ public struct TextSpan: Equatable, Hashable {
         /**
          * Already limited to http, https, mailto and links to an email (`parse_message_link`
          * reads them): open those with `Engine::find_linked_message`, never in a browser.
-         */link: String?) {
+         */link: String?, 
+        /**
+         * A `tel:` or `sms:` link instead, as the email wrote it, without `*` or `#`: show the
+         * number and ask before opening it.
+         */phone: String? = nil) {
         self.start = start
         self.end = end
         self.bold = bold
         self.italic = italic
         self.code = code
         self.link = link
+        self.phone = phone
     }
 
     
@@ -16505,7 +16529,8 @@ public struct FfiConverterTypeTextSpan: FfiConverterRustBuffer {
                 bold: FfiConverterBool.read(from: &buf), 
                 italic: FfiConverterBool.read(from: &buf), 
                 code: FfiConverterBool.read(from: &buf), 
-                link: FfiConverterOptionString.read(from: &buf)
+                link: FfiConverterOptionString.read(from: &buf), 
+                phone: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -16516,6 +16541,7 @@ public struct FfiConverterTypeTextSpan: FfiConverterRustBuffer {
         FfiConverterBool.write(value.italic, into: &buf)
         FfiConverterBool.write(value.code, into: &buf)
         FfiConverterOptionString.write(value.link, into: &buf)
+        FfiConverterOptionString.write(value.phone, into: &buf)
     }
 }
 
@@ -17846,6 +17872,16 @@ enum CalendarError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError 
      */
     case Unsure
     /**
+     * Only half of a change to an event "and the following" was made: from that day on it may
+     * be in the calendar twice, the old and the new.
+     */
+    case Twice
+    /**
+     * That change was made, then taken back: the calendar is as it was, but the guests were
+     * written to.
+     */
+    case TakenBack
+    /**
      * The calendar does not allow it.
      */
     case NotAllowed
@@ -17922,17 +17958,19 @@ public struct FfiConverterTypeCalendarError: FfiConverterRustBuffer {
         case 4: return .Gone
         case 5: return .Changed
         case 6: return .Unsure
-        case 7: return .NotAllowed
-        case 8: return .SignInAgain
-        case 9: return .Unticked
-        case 10: return .NotSetUp
-        case 11: return .NoAddress
-        case 12: return .NoServer
-        case 13: return .Elsewhere(
+        case 7: return .Twice
+        case 8: return .TakenBack
+        case 9: return .NotAllowed
+        case 10: return .SignInAgain
+        case 11: return .Unticked
+        case 12: return .NotSetUp
+        case 13: return .NoAddress
+        case 14: return .NoServer
+        case 15: return .Elsewhere(
             server: try FfiConverterString.read(from: &buf)
             )
-        case 14: return .WrongPassword
-        case 15: return .Failed(
+        case 16: return .WrongPassword
+        case 17: return .Failed(
             message: try FfiConverterString.read(from: &buf)
             )
 
@@ -17972,41 +18010,49 @@ public struct FfiConverterTypeCalendarError: FfiConverterRustBuffer {
             writeInt(&buf, Int32(6))
         
         
-        case .NotAllowed:
+        case .Twice:
             writeInt(&buf, Int32(7))
         
         
-        case .SignInAgain:
+        case .TakenBack:
             writeInt(&buf, Int32(8))
         
         
-        case .Unticked:
+        case .NotAllowed:
             writeInt(&buf, Int32(9))
         
         
-        case .NotSetUp:
+        case .SignInAgain:
             writeInt(&buf, Int32(10))
         
         
-        case .NoAddress:
+        case .Unticked:
             writeInt(&buf, Int32(11))
         
         
-        case .NoServer:
+        case .NotSetUp:
             writeInt(&buf, Int32(12))
         
         
-        case let .Elsewhere(server):
+        case .NoAddress:
             writeInt(&buf, Int32(13))
+        
+        
+        case .NoServer:
+            writeInt(&buf, Int32(14))
+        
+        
+        case let .Elsewhere(server):
+            writeInt(&buf, Int32(15))
             FfiConverterString.write(server, into: &buf)
             
         
         case .WrongPassword:
-            writeInt(&buf, Int32(14))
+            writeInt(&buf, Int32(16))
         
         
         case let .Failed(message):
-            writeInt(&buf, Int32(15))
+            writeInt(&buf, Int32(17))
             FfiConverterString.write(message, into: &buf)
             
         }
@@ -26979,7 +27025,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_kept_events() != 38778) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_refresh_events() != 31773) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_refresh_events() != 4781) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_remove_calendar_account() != 39631) {

@@ -61,6 +61,11 @@ pub struct Span {
     /// Destination, already limited to http, https, mailto and links to an email
     /// (`links::parse`: `nimbra://message/…`).
     pub link: Option<String>,
+    /// The `tel:` or `sms:` link it has instead, as the email wrote it, for an app that can
+    /// call (`phone_link`). Apart from `link`, which apps open as it comes: a number is shown
+    /// and confirmed first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
 }
 
 impl Block {
@@ -99,6 +104,7 @@ pub fn from_text(paragraphs: Vec<String>) -> Vec<Block> {
                 .into_iter()
                 .map(|range| Span {
                     link: Some(link_to(&text[range.clone()])),
+                    phone: None,
                     range,
                     bold: false,
                     italic: false,
@@ -454,7 +460,8 @@ enum Step<'a> {
 
 /// What closing an element undoes.
 enum Leave {
-    Link(Option<String>),
+    /// The links around it: the one apps open, and the one to a phone.
+    Link((Option<String>, Option<String>)),
     Styled(fn(&mut Builder) -> &mut u32),
     Heading,
     Quote(u8),
@@ -477,6 +484,7 @@ struct Builder {
     italic: u32,
     code: u32,
     link: Option<String>,
+    phone: Option<String>,
     quote: u8,
     heading: Option<u8>,
     preformatted: bool,
@@ -595,8 +603,10 @@ impl Builder {
             "i" | "em" => self.styled(|b| &mut b.italic),
             "code" | "tt" | "kbd" => self.styled(|b| &mut b.code),
             "a" => {
-                let previous = self.link.take();
-                self.link = value.attr("href").and_then(safe_link).or(previous.clone());
+                let previous = (self.link.take(), self.phone.take());
+                let href = value.attr("href");
+                self.link = href.and_then(safe_link).or(previous.0.clone());
+                self.phone = href.and_then(phone_link).or(previous.1.clone());
                 Leave::Link(previous)
             }
             _ if BLOCKS.contains(&name) => self.block(name),
@@ -665,7 +675,7 @@ impl Builder {
 
     fn leave(&mut self, leave: Leave) {
         match leave {
-            Leave::Link(outer) => self.link = outer,
+            Leave::Link(outer) => (self.link, self.phone) = outer,
             Leave::Styled(counter) => *counter(self) -= 1,
             Leave::Heading => {
                 self.flush();
@@ -769,7 +779,11 @@ impl Builder {
         } else {
             Vec::new()
         };
-        let styled = self.bold > 0 || self.italic > 0 || self.code > 0 || self.link.is_some();
+        let styled = self.bold > 0
+            || self.italic > 0
+            || self.code > 0
+            || self.link.is_some()
+            || self.phone.is_some();
         let mut at = start;
         for url in urls {
             let url = start + url.start..start + url.end;
@@ -791,6 +805,7 @@ impl Builder {
             bold: self.bold > 0,
             italic: self.italic > 0,
             code: self.code > 0,
+            phone: self.phone.clone().filter(|_| link.is_none()),
             link,
         });
     }
@@ -907,6 +922,16 @@ fn safe_link(href: &str) -> Option<String> {
         || lower.starts_with("http://")
         || lower.starts_with("mailto:")
         || crate::links::parse(href).is_some())
+    .then(|| href.to_string())
+}
+
+/// A link to call or to text a number. Never one with `*` or `#`, plain or encoded: such a
+/// code can change a phone's settings (forward its calls), not call anyone.
+fn phone_link(href: &str) -> Option<String> {
+    let href = href.trim();
+    let lower = href.to_ascii_lowercase();
+    ((lower.starts_with("tel:") || lower.starts_with("sms:"))
+        && !["*", "#", "%2a", "%23"].iter().any(|c| lower.contains(c)))
     .then(|| href.to_string())
 }
 
@@ -1165,6 +1190,42 @@ mod tests {
             .collect();
         assert_eq!(links, ["https://example.com/x", "mailto:a@b.co"]);
         assert_eq!(blocks[0].text, "ok bad worse mail");
+    }
+
+    #[test]
+    fn a_phone_link_is_kept_apart_from_the_links_apps_open() {
+        let blocks = from_html(
+            "<p>Call <a href='tel:+33%201%2023'><b>the</b> office</a>, \
+             <a href=' SMS:+33612345678?body=Hi '>text</a>, \
+             <a href='tel:*21*0123%23'>no</a> <a href='tel:%2A21%2A0123'>no</a> \
+             <a href='sms:123#'>no</a> <a href='telprompt:0123'>no</a> \
+             <a href='https://example.com'>site</a></p>",
+        );
+        let block = &blocks[0];
+        assert_eq!(block.text, "Call the office, text, no no no no site");
+        let of = |pick: fn(&Span) -> Option<&str>| -> Vec<(&str, &str)> {
+            let spans = block.spans.iter();
+            spans
+                .filter_map(|s| Some((&block.text[s.range.clone()], pick(s)?)))
+                .collect()
+        };
+        assert_eq!(
+            of(|s| s.phone.as_deref()),
+            [
+                ("the", "tel:+33%201%2023"),
+                (" office", "tel:+33%201%2023"),
+                ("text", "SMS:+33612345678?body=Hi"),
+            ]
+        );
+        assert_eq!(of(|s| s.link.as_deref()), [("site", "https://example.com")]);
+    }
+
+    #[test]
+    fn a_span_kept_before_phone_links_were_read_still_loads() {
+        let kept =
+            r#"{"range":{"start":0,"end":2},"bold":true,"italic":false,"code":false,"link":null}"#;
+        let span: Span = serde_json::from_str(kept).expect("an older span");
+        assert_eq!(span.phone, None);
     }
 
     #[test]

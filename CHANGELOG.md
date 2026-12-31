@@ -7,6 +7,11 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Added
 
 - **The user's calendars, for the iPhone and Android apps.** `Engine` signs in to a Google, Microsoft or CalDAV calendar apart from the mail, answers what was kept of its events at once (`kept_events`) and reads them again (`refresh_events`), and creates, changes, deletes and answers events, with the times of a repeating one that can be changed. `event_clashes` and `free_times` say what is in the way of a meeting and when else the user is free, and a `CalendarError` says why something could not be done. `EngineConfig` takes a calendar client for Google and Microsoft, both optional: nothing else changes for an app that has no calendar. Thanks, [corentinclichy](https://github.com/corentinclichy).
+- **Phone links in mail reach the reader.** `rich::Span` and `TextSpan` have a new field `phone`: the `tel:` or `sms:` link of a piece of text, as the email wrote it. It is apart from `link`, so an app that opens every `link` does nothing new until it reads `phone`, and it is to show the number and ask first. Links with `*` or `#`, plain or encoded, are left out: they can change a phone's settings. **Breaking** for code that builds a `rich::Span` as a struct literal: add `phone: None`. Mail kept before has none until it is read again. Thanks, [corentinclichy](https://github.com/corentinclichy).
+
+### Fixed
+
+- **A suggested person is never shown under someone else's address.** A sender can write any text as their name, an email address too, so a suggestion could read as an address the user knows while the mail went to the sender's own. A name that holds an address other than the person's own is no longer kept, shown or matched (`suggest`, `rank`, `people`, `name_of`), also where it was kept before. Thanks, [kurrat](https://github.com/kurrat).
 
 ## [0.1.145] - 2026-12-30
 
