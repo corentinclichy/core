@@ -140,7 +140,10 @@ let fresh = try engine.refreshEvents(accountId: account.id, from: first, to: las
 - `eventClashes` and `freeTimes` are plain functions over the events the app has: call them off the main actor
   when there are many.
 - A CalDAV server of another organisation than the address's throws `Elsewhere(server:)` before the password is
-  sent. Show the server, and give it as `server` once the user says it is theirs.
+  sent. Show the server, and give it as `server` once the user says it is theirs. To sign in again, give
+  `CalendarAccount.server` back: the address may lead to another one by now.
+- A time with no event is free only in a month of `CalendarAgenda.knownMonths`, in every account.
+- `Twice` and `TakenBack` are a change to "this one and the following" that was only half made: say which.
 
 ## Sender pictures
 
