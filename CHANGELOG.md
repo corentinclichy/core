@@ -6,7 +6,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ### Fixed
 
-- **A change made as the connection drops waits in the queue** for accounts over IMAP. `apply` and `apply_many` failed with "You're offline."; they now answer `Queued`, and `catch_up` makes it. The same goes for a change Gmail refuses over IMAP because too much was asked at once, which `catch_up` dropped from the queue. For every kind of account, when one failure ends a change to many threads, all of them wait, not only the first. Reported in [desktop#1713](https://github.com/nimbra-mail/desktop/issues/1713).
+- **A change made as the connection drops waits in the queue** for accounts over IMAP. `apply` and `apply_many` failed with "You're offline."; they now answer `Queued`, and `catch_up` makes it. The same goes for a change Gmail refuses over IMAP because too much was asked at once, which `catch_up` dropped from the queue. For every kind of account, when one failure ends a change to many threads, all of them wait, not only the first. Reported in [desktop#1713](https://github.com/nimbra-mail/desktop/issues/1713). Thanks, [corentinclichy](https://github.com/corentinclichy).
 - **Dependencies with known flaws are updated.** On Linux, `zbus` 5.19.2 and `zvariant` 5.15.2: another local program could cut the app off from D-Bus, where the sign-ins are kept, or use up its memory with one message (RUSTSEC-2026-0724, 0740 and 0741). `html2text` 0.17.5 escapes the links it writes in an email's plain text (RUSTSEC-2026-0736).
 
 ## [0.1.146] - 2026-12-31
