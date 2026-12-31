@@ -514,6 +514,20 @@ impl Tokens {
         }
     }
 
+    /// Undoes a sign-in: `refresh` is the one before it. Blocking (keychain).
+    fn go_back_to(&self, refresh: String) -> Result<()> {
+        let _signed_in = signed_in();
+        let mut held = self.held.lock().unwrap();
+        if held.ended {
+            return Ok(());
+        }
+        store_refresh_token(&self.account, &refresh)?;
+        held.refresh = refresh;
+        held.access = None;
+        held.sign_in += 1;
+        Ok(())
+    }
+
     fn signed_out(&self) -> anyhow::Error {
         SignedOut {
             account: self.account.clone(),
@@ -645,11 +659,39 @@ impl SignedIn {
     /// Saves the sign-in. `known` is every account there is: signing in to one of them again
     /// keeps its id. Blocking (keychain).
     pub fn save(self, known: &[Account]) -> Result<(Account, Arc<Tokens>)> {
+        let account = self.account(known)?;
+        let tokens = self.store(&account)?;
+        Ok((account, tokens))
+    }
+
+    /// Saves the sign-in, then the account with `keep`. When that fails the keychain is left as
+    /// it was: with the sign-in there was before, or none. Blocking (keychain).
+    pub fn save_and<T, E: From<anyhow::Error>>(
+        self,
+        known: &[Account],
+        keep: impl FnOnce(&Account) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let account = self.account(known)?;
+        let before = stored_refresh_token(&account.id)?;
+        let tokens = self.store(&account)?;
+        let kept = keep(&account);
+        if kept.is_err() {
+            match before {
+                Some(before) => tokens.go_back_to(before),
+                None => forget(&account.id),
+            }
+            .ok();
+        }
+        kept
+    }
+
+    /// The account signed in to: one of `known`, or a new one.
+    fn account(&self, known: &[Account]) -> Result<Account> {
         let mut account = Account {
             id: String::new(),
             service: self.config.service,
-            email: self.email,
-            identity: self.identity,
+            email: self.email.clone(),
+            identity: self.identity.clone(),
             region: self.region,
             server: None,
         };
@@ -657,18 +699,22 @@ impl SignedIn {
             Some(known) => known.id.clone(),
             None => new_account_id()?,
         };
+        Ok(account)
+    }
+
+    fn store(self, account: &Account) -> Result<Arc<Tokens>> {
         let mut signed_in = signed_in();
         store_refresh_token(&account.id, &self.refresh)?;
         let tokens = signed_in
             .entry(account.id.clone())
-            .or_insert_with(|| Arc::new(Tokens::new(self.config, &account, self.refresh.clone())))
+            .or_insert_with(|| Arc::new(Tokens::new(self.config, account, self.refresh.clone())))
             .clone();
         let mut held = tokens.held.lock().unwrap();
         held.refresh = self.refresh;
         held.sign_in += 1;
         held.take_access(&self.reply);
         drop(held);
-        Ok((account, tokens))
+        Ok(tokens)
     }
 }
 
@@ -1261,6 +1307,38 @@ mod tests {
             Some("new")
         );
         forget("aa05").unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_whose_account_cannot_be_kept_leaves_the_keychain_as_it_was() {
+        crate::testing::keychain_in_memory();
+        let google = || signed_in(Service::Google, "ana@example.com", None);
+        let mut new = String::new();
+        let refused: Result<()> = google().save_and(&[], |account| {
+            new = account.id.clone();
+            assert_eq!(stored_refresh_token(&new)?.as_deref(), Some("new"));
+            bail!("no room left")
+        });
+        assert!(refused.is_err());
+        assert_eq!(stored_refresh_token(&new).unwrap(), None);
+
+        store_refresh_token("aa06", "old").unwrap();
+        let account = account(Service::Google, "aa06");
+        let tokens = Tokens::saved(config(Service::Google), &account).unwrap();
+        let known = [account];
+        let refused: Result<()> = google().save_and(&known, |_| bail!("no room left"));
+        assert!(refused.is_err());
+        assert_eq!(
+            stored_refresh_token("aa06").unwrap().as_deref(),
+            Some("old")
+        );
+        assert_eq!(tokens.held.lock().unwrap().refresh, "old");
+        assert_eq!(tokens.cached(), None);
+
+        let id: Result<String> = google().save_and(&known, |account| Ok(account.id.clone()));
+        assert_eq!(id.unwrap(), "aa06");
+        assert_eq!(tokens.access().unwrap(), "fresh");
+        forget("aa06").unwrap();
     }
 
     #[test]

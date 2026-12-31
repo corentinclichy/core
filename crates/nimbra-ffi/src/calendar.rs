@@ -42,6 +42,12 @@ pub enum CalendarError {
     /// No answer came back: the change may have been made or not, and its guests told. Read
     /// the calendar again before it is asked for once more.
     Unsure,
+    /// Only half of a change to an event "and the following" was made: from that day on it may
+    /// be in the calendar twice, the old and the new.
+    Twice,
+    /// That change was made, then taken back: the calendar is as it was, but the guests were
+    /// written to.
+    TakenBack,
     /// The calendar does not allow it.
     NotAllowed,
     /// The sign-in was given without what this needs: signing in again allows it.
@@ -77,6 +83,10 @@ impl std::fmt::Display for CalendarError {
             CalendarError::Gone => "This event is not in the calendar anymore.",
             CalendarError::Changed => "This event was changed somewhere else meanwhile.",
             CalendarError::Unsure => "No answer came back, so this may have been done or not.",
+            CalendarError::Twice => "This event may be in the calendar twice from that day on.",
+            CalendarError::TakenBack => {
+                "The calendar is as it was, but the guests were written to."
+            }
             CalendarError::NotAllowed => "This calendar does not allow it.",
             CalendarError::SignInAgain => "Sign in to this calendar again to allow this.",
             CalendarError::Unticked => {
@@ -110,6 +120,12 @@ impl From<anyhow::Error> for CalendarError {
                     server: server.clone(),
                 },
                 caldav::SignInRefused::Password => CalendarError::WrongPassword,
+            };
+        }
+        if let Some(half) = error.downcast_ref::<series::HalfDone>() {
+            return match half {
+                series::HalfDone::Both => CalendarError::Twice,
+                series::HalfDone::TakenBack => CalendarError::TakenBack,
             };
         }
         // Before `Offline`, which can be why there was no answer.
@@ -184,6 +200,9 @@ pub struct CalendarAccount {
     pub id: String,
     pub service: CalendarService,
     pub email: String,
+    /// Only CalDAV has one: where its password was given. Signing in again goes there
+    /// (`add_caldav_calendar`), and nowhere the address may lead to by now.
+    pub server: Option<String>,
 }
 
 impl From<&core::Account> for CalendarAccount {
@@ -192,6 +211,7 @@ impl From<&core::Account> for CalendarAccount {
             id: account.id.clone(),
             service: account.service.into(),
             email: account.email.clone(),
+            server: account.server.clone(),
         }
     }
 }
@@ -595,6 +615,9 @@ pub(crate) struct Calendars {
     /// that was removed meanwhile is not kept again.
     keeping: Mutex<()>,
     providers: Mutex<HashMap<String, Arc<dyn core::Provider>>>,
+    /// Counts, by account, the readings started and the changes asked for: a reading that one
+    /// of them overtook is not kept over what came after.
+    turns: Mutex<HashMap<String, u64>>,
     pending: Mutex<HashMap<String, core::Authorization>>,
 }
 
@@ -637,6 +660,18 @@ impl Calendars {
         };
         locked(&self.providers).insert(account.id.clone(), provider.clone());
         Ok(provider)
+    }
+
+    /// What was read of the account until now is out of date.
+    fn next_turn(&self, account_id: &str) -> u64 {
+        let mut turns = locked(&self.turns);
+        let turn = turns.entry(account_id.to_string()).or_default();
+        *turn += 1;
+        *turn
+    }
+
+    fn is_turn(&self, account_id: &str, turn: u64) -> bool {
+        locked(&self.turns).get(account_id) == Some(&turn)
     }
 
     /// The account is signed in to, now or again.
@@ -703,8 +738,8 @@ impl Engine {
             .ok_or_else(|| failed("That sign-in is over. Please start again."))?;
         let signed_in = authorization.finish(&callback_url)?;
         let _keeping = locked(&self.calendars.keeping);
-        let (account, _) = signed_in.save(&self.calendar_book()?.accounts)?;
-        self.calendars.keep(account)
+        let known = self.calendar_book()?.accounts;
+        signed_in.save_and(&known, |account| self.calendars.keep(account.clone()))
     }
 
     /// The user closed the page: the sign-in is over. Memory only.
@@ -782,7 +817,8 @@ impl Engine {
 
     /// Reads an account's calendars at its provider for those months (fourteen at most), and
     /// keeps them. A calendar that could not be read shows what was kept of it
-    /// (`CalendarAgenda::is_whole`). Network.
+    /// (`CalendarAgenda::is_whole`). One that another reading of the account or a change to it
+    /// overtook is not kept: leave it out, and read again. Network.
     pub fn refresh_events(
         &self,
         account_id: String,
@@ -793,6 +829,7 @@ impl Engine {
         let store = self.calendars.store()?;
         let account = self.calendar_book()?.account(&account_id)?.clone();
         let provider = self.calendars.provider(&account)?;
+        let turn = self.calendars.next_turn(&account_id);
         let read = kept::refresh(&store, &account, &*provider, &months);
         let (agenda, trouble) = read.map_err(|error| self.calendar_error(&account_id, error))?;
         if trouble.as_ref().is_some_and(|e| e.is::<mail::SignedOut>()) {
@@ -803,7 +840,9 @@ impl Engine {
         let _keeping = locked(&self.calendars.keeping);
         let book = self.calendar_book()?;
         book.account(&account_id)?;
-        kept::keep(&store, &account_id, &agenda);
+        if self.calendars.is_turn(&account_id, turn) {
+            kept::keep(&store, &account_id, &agenda);
+        }
         Ok(book.agenda(&account_id, &agenda, trouble.is_none()))
     }
 
@@ -892,6 +931,7 @@ impl Engine {
         Ok(times.iter().copied().map(EventTimes::from).collect())
     }
 
+    /// Asks for a change.
     fn at_provider<T>(
         &self,
         account_id: &str,
@@ -899,7 +939,11 @@ impl Engine {
     ) -> Result<T> {
         let account = self.calendar_book()?.account(account_id)?.clone();
         let provider = self.calendars.provider(&account)?;
-        ask(&*provider).map_err(|error| self.calendar_error(account_id, error))
+        // What is read meanwhile may have it or not.
+        self.calendars.next_turn(account_id);
+        let done = ask(&*provider);
+        self.calendars.next_turn(account_id);
+        done.map_err(|error| self.calendar_error(account_id, error))
     }
 
     /// Signed out, the account opens again with its next sign-in.
@@ -986,6 +1030,8 @@ mod tests {
     struct Fake {
         account: String,
         signed_out: bool,
+        /// Run while the events are read, once.
+        meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         answered: Mutex<Vec<(String, Answer, Times)>>,
     }
 
@@ -1061,6 +1107,9 @@ mod tests {
             from: DateTime<Utc>,
             _: DateTime<Utc>,
         ) -> anyhow::Result<Vec<core::Event>> {
+            if let Some(meanwhile) = locked(&self.meanwhile).take() {
+                meanwhile();
+            }
             let at = from + Duration::days(9) + Duration::hours(9);
             Ok(vec![self.event(&core::Draft {
                 key: String::new(),
@@ -1234,6 +1283,40 @@ mod tests {
         assert!(matches!(
             engine.delete_event(event, EventTimes::This),
             Err(CalendarError::Changed)
+        ));
+    }
+
+    #[test]
+    fn a_reading_that_a_change_overtook_is_not_kept() {
+        let engine = engine();
+        let (id, fake) = connect(&engine, Fake::default());
+        let read = || engine.refresh_events(id.clone(), DECEMBER, DECEMBER);
+        let event = read().unwrap().events[0].clone();
+        let is_kept = || !kept_of(&engine, &id).unwrap().events.is_empty();
+        assert!(is_kept());
+        let store = engine.calendars.store().unwrap();
+        kept::remove(&store, &id).unwrap();
+
+        let (there, of) = (Arc::downgrade(&engine), event.clone());
+        *locked(&fake.meanwhile) = Some(Box::new(move || {
+            let engine = there.upgrade().unwrap();
+            engine
+                .answer_event(of, EventAnswer::Yes, EventTimes::This)
+                .unwrap();
+        }));
+        assert_eq!(read().unwrap().events.len(), 1);
+        assert!(!is_kept());
+        read().unwrap();
+        assert!(is_kept());
+    }
+
+    #[test]
+    fn half_a_change_to_a_series_says_which_half() {
+        let said = |half: series::HalfDone| CalendarError::from(anyhow::Error::from(half));
+        assert!(matches!(said(series::HalfDone::Both), CalendarError::Twice));
+        assert!(matches!(
+            said(series::HalfDone::TakenBack),
+            CalendarError::TakenBack
         ));
     }
 
