@@ -672,13 +672,19 @@ impl SignedIn {
     }
 }
 
-/// A sign-in in progress: the browser is at the provider and this waits for it.
-pub struct SignIn {
+/// A sign-in in progress in a browser the app runs itself (iOS: `ASWebAuthenticationSession`),
+/// which hands back the address it was sent to.
+pub struct Authorization {
     config: Config,
-    listeners: Vec<TcpListener>,
     redirect_uri: String,
     verifier: String,
     state: String,
+}
+
+/// A sign-in in progress: the browser is at the provider and this waits for it.
+pub struct SignIn {
+    listeners: Vec<TcpListener>,
+    authorization: Authorization,
 }
 
 /// 127.0.0.1 and, where this computer has it, ::1 on the same port: "localhost" is either,
@@ -752,26 +758,16 @@ impl Visitor {
     }
 }
 
-impl SignIn {
-    /// Starts listening. Returns the page to open in the browser, with `hint` (an address)
-    /// filled in where the provider takes one.
-    pub fn start(config: Config, hint: Option<&str>) -> Result<(Self, String)> {
-        let port = match config.service {
-            Service::Zoho => ZOHO_PORT,
-            _ => 0,
-        };
-        let listeners = listen(port)?;
-        let port = listeners[0].local_addr()?.port();
-        let redirect_uri = match config.service {
-            Service::Google => format!("http://127.0.0.1:{port}"),
-            _ => format!("http://localhost:{port}"),
-        };
+impl Authorization {
+    /// Returns the page to open, with `hint` (an address) filled in where the provider takes
+    /// one. The browser comes back to `redirect_uri`, the app's own address.
+    pub fn start(config: Config, redirect_uri: &str, hint: Option<&str>) -> Result<(Self, String)> {
         let (verifier, state) = (random_token()?, random_token()?);
-        let url = config.page_url(&redirect_uri, &verifier, &state, hint)?;
+        let url = config.page_url(redirect_uri, &verifier, &state, hint)?;
+        let redirect_uri = redirect_uri.to_string();
         Ok((
-            SignIn {
+            Authorization {
                 config,
-                listeners,
                 redirect_uri,
                 verifier,
                 state,
@@ -780,30 +776,12 @@ impl SignIn {
         ))
     }
 
-    /// Waits for the browser to come back, for five minutes or until `cancelled`, and asks
-    /// the provider for the sign-in, which `SignedIn::save` keeps. The page in the browser
-    /// says how it went once that is known. Blocking.
-    pub fn finish(self, cancelled: &dyn Fn() -> bool) -> Result<SignedIn> {
-        let (callback, browser) = self.wait(cancelled)?;
-        let refused = url::Url::parse(&callback)
-            .is_ok_and(|url| url.query_pairs().any(|(key, _)| key == "error"));
-        let signed_in = crate::oauth::code(
-            &self.redirect_uri,
-            &callback,
-            &self.state,
-            self.config.service.name(),
-        )
-        .and_then(|code| self.exchange(&callback, &code));
-        respond_page(
-            &browser,
-            match &signed_in {
-                Ok(_) if cancelled() => Outcome::Cancelled,
-                Ok(_) => Outcome::Connected,
-                Err(_) if refused => Outcome::Cancelled,
-                Err(_) => Outcome::Failed,
-            },
-        );
-        signed_in
+    /// Asks the provider for the sign-in with `callback`, the address the browser came back
+    /// to, which `SignedIn::save` keeps. Blocking (network).
+    pub fn finish(self, callback: &str) -> Result<SignedIn> {
+        let service = self.config.service.name();
+        let code = crate::oauth::code(&self.redirect_uri, callback, &self.state, service)?;
+        self.exchange(callback, &code)
     }
 
     fn exchange(self, callback: &str, code: &str) -> Result<SignedIn> {
@@ -909,6 +887,51 @@ impl SignIn {
         })?;
         Ok((email, identity))
     }
+}
+
+impl SignIn {
+    /// Starts listening. Returns the page to open in the browser, with `hint` (an address)
+    /// filled in where the provider takes one.
+    pub fn start(config: Config, hint: Option<&str>) -> Result<(Self, String)> {
+        let port = match config.service {
+            Service::Zoho => ZOHO_PORT,
+            _ => 0,
+        };
+        let listeners = listen(port)?;
+        let port = listeners[0].local_addr()?.port();
+        let redirect_uri = match config.service {
+            Service::Google => format!("http://127.0.0.1:{port}"),
+            _ => format!("http://localhost:{port}"),
+        };
+        let (authorization, url) = Authorization::start(config, &redirect_uri, hint)?;
+        Ok((
+            SignIn {
+                listeners,
+                authorization,
+            },
+            url,
+        ))
+    }
+
+    /// Waits for the browser to come back, for five minutes or until `cancelled`, and asks
+    /// the provider for the sign-in, which `SignedIn::save` keeps. The page in the browser
+    /// says how it went once that is known. Blocking.
+    pub fn finish(self, cancelled: &dyn Fn() -> bool) -> Result<SignedIn> {
+        let (callback, browser) = self.wait(cancelled)?;
+        let refused = url::Url::parse(&callback)
+            .is_ok_and(|url| url.query_pairs().any(|(key, _)| key == "error"));
+        let signed_in = self.authorization.finish(&callback);
+        respond_page(
+            &browser,
+            match &signed_in {
+                Ok(_) if cancelled() => Outcome::Cancelled,
+                Ok(_) => Outcome::Connected,
+                Err(_) if refused => Outcome::Cancelled,
+                Err(_) => Outcome::Failed,
+            },
+        );
+        signed_in
+    }
 
     /// The address the browser came back to, and the browser, waiting for its page.
     fn wait(&self, cancelled: &dyn Fn() -> bool) -> Result<(String, TcpStream)> {
@@ -952,10 +975,10 @@ impl SignIn {
         let target = line
             .strip_prefix("GET ")
             .and_then(|rest| rest.split_whitespace().next())?;
-        let callback = format!("{}{target}", self.redirect_uri);
+        let callback = format!("{}{target}", self.authorization.redirect_uri);
         let url = url::Url::parse(&callback).ok()?;
         let state = url.query_pairs().find(|(key, _)| key == "state");
-        if url.path() != "/" || state.is_none_or(|(_, state)| state != self.state) {
+        if url.path() != "/" || state.is_none_or(|(_, state)| state != self.authorization.state) {
             respond(stream, "404 Not Found", "Not found.");
             return None;
         }
@@ -998,8 +1021,14 @@ mod tests {
 
     fn started(service: Service) -> SignIn {
         SignIn {
-            config: config(service),
             listeners: listen(0).unwrap(),
+            authorization: authorized(service),
+        }
+    }
+
+    fn authorized(service: Service) -> Authorization {
+        Authorization {
+            config: config(service),
             redirect_uri: "http://localhost:1".into(),
             verifier: "v".repeat(43),
             state: "s1".into(),
@@ -1048,13 +1077,36 @@ mod tests {
                     "expires_in": 3600, "scope": GOOGLE_SCOPES[0]}),
             ))
         });
-        let (signing_in, _) = SignIn::start(config(Service::Google), None).unwrap();
-        let refused = signing_in.exchange("http://127.0.0.1:1/?code=c", "c");
+        let refused = authorized(Service::Google).exchange("http://localhost:1/?code=c", "c");
         assert!(refused.err().unwrap().is::<super::super::Unticked>());
         // Making calendars and seeing when guests are busy are asked for, and can be left out.
         let url = config(Service::Google).page_url("http://localhost:1", "v", "s1", None);
         let asked = param(&url.unwrap(), "scope").unwrap();
         assert_eq!(asked, format!("{all} {}", GOOGLE_MORE_SCOPES.join(" ")));
+    }
+
+    #[test]
+    fn an_app_that_runs_the_browser_gives_its_own_address_and_no_other_is_taken_back() {
+        let redirect = "com.googleusercontent.apps.test:/oauth2redirect";
+        let public = Config::new(Service::Google, "client", None).unwrap();
+        let hint = Some("ana@example.com");
+        let (waiting, page) = Authorization::start(public.clone(), redirect, hint).unwrap();
+        assert_eq!(param(&page, "redirect_uri").unwrap(), redirect);
+        assert_eq!(param(&page, "login_hint").as_deref(), hint);
+        assert_eq!(param(&page, "state").unwrap(), waiting.state);
+        assert!(param(&page, "client_secret").is_none());
+        // Refused before anything is asked of the provider.
+        for back in [
+            format!("{redirect}?code=c&state=another"),
+            format!(
+                "com.evil.app:/oauth2redirect?code=c&state={}",
+                waiting.state
+            ),
+        ] {
+            let (mut waiting, _) = Authorization::start(public.clone(), redirect, None).unwrap();
+            waiting.state = param(&page, "state").unwrap();
+            assert!(waiting.finish(&back).is_err());
+        }
     }
 
     #[test]
@@ -1119,7 +1171,7 @@ mod tests {
         known[1].identity = Some("42".into());
         let callback =
             "http://localhost:1/?code=c&state=s1&accounts-server=https%3A%2F%2Faccounts.zoho.eu";
-        let signed_in = started(Service::Zoho).exchange(callback, "c").unwrap();
+        let signed_in = authorized(Service::Zoho).exchange(callback, "c").unwrap();
         assert_eq!(stored_refresh_token("aa02").unwrap(), None);
         let (signed_in, tokens) = signed_in.save(&known).unwrap();
         assert_eq!(signed_in.id, "aa02");
@@ -1225,7 +1277,7 @@ mod tests {
                     "id_token": format!("x.{claims}.y")}),
             ),
         );
-        let (signed_in, _) = started(Service::Microsoft)
+        let (signed_in, _) = authorized(Service::Microsoft)
             .exchange("http://localhost:1/?code=c&state=s1", "c")
             .unwrap()
             .save(&[])
@@ -1256,7 +1308,7 @@ mod tests {
                 ),
             );
             let refused =
-                started(Service::Microsoft).exchange("http://localhost:1/?code=c&state=s1", "c");
+                authorized(Service::Microsoft).exchange("http://localhost:1/?code=c&state=s1", "c");
             assert!(refused.is_err());
         }
     }

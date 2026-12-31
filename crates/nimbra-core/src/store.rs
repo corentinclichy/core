@@ -724,6 +724,13 @@ impl Store {
         })
     }
 
+    /// A record as `update` would change it: its default with none kept yet, and an error, never
+    /// an empty one, when the disk would not give it. Blocking.
+    pub fn load_or_new<T: DeserializeOwned + Default>(&self, name: &str) -> Result<T> {
+        self.wait_for_writer(name, None);
+        self.read_to_change(name)
+    }
+
     /// Hands a copy of a record to the writer and returns at once. A newer copy handed over
     /// before this one is written replaces it.
     pub fn save_soon<T: Serialize + Send + 'static>(self: &Arc<Self>, name: &str, value: T) {

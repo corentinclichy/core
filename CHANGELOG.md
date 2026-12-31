@@ -4,6 +4,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Added
+
+- **The user's calendars, for the iPhone and Android apps.** `Engine` signs in to a Google, Microsoft or CalDAV calendar apart from the mail, answers what was kept of its events at once (`kept_events`) and reads them again (`refresh_events`), and creates, changes, deletes and answers events, with the times of a repeating one that can be changed. `event_clashes` and `free_times` say what is in the way of a meeting and when else the user is free, and a `CalendarError` says why something could not be done. `EngineConfig` takes a calendar client for Google and Microsoft, both optional: nothing else changes for an app that has no calendar. Thanks, [corentinclichy](https://github.com/corentinclichy).
+
 ## [0.1.145] - 2026-12-30
 
 ### Changed

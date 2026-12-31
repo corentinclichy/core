@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 
 pub use anew::Repeats;
 pub use repeat::Repeat;
-pub use signin::{Account, Config, Service, SignIn, SignedIn, Tokens, ZohoRegion};
+pub use signin::{Account, Authorization, Config, Service, SignIn, SignedIn, Tokens, ZohoRegion};
 
 /// When an event starts or ends: a moment, or a whole day wherever one is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
