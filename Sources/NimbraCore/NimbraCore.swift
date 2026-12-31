@@ -15420,6 +15420,11 @@ public struct TextSpan: Equatable, Hashable {
      * reads them): open those with `Engine::find_linked_message`, never in a browser.
      */
     public var link: String?
+    /**
+     * A `tel:` or `sms:` link instead, as the email wrote it, without `*` or `#`: show the
+     * number and ask before opening it.
+     */
+    public var phone: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -15427,13 +15432,18 @@ public struct TextSpan: Equatable, Hashable {
         /**
          * Already limited to http, https, mailto and links to an email (`parse_message_link`
          * reads them): open those with `Engine::find_linked_message`, never in a browser.
-         */link: String?) {
+         */link: String?, 
+        /**
+         * A `tel:` or `sms:` link instead, as the email wrote it, without `*` or `#`: show the
+         * number and ask before opening it.
+         */phone: String? = nil) {
         self.start = start
         self.end = end
         self.bold = bold
         self.italic = italic
         self.code = code
         self.link = link
+        self.phone = phone
     }
 
     
@@ -15457,7 +15467,8 @@ public struct FfiConverterTypeTextSpan: FfiConverterRustBuffer {
                 bold: FfiConverterBool.read(from: &buf), 
                 italic: FfiConverterBool.read(from: &buf), 
                 code: FfiConverterBool.read(from: &buf), 
-                link: FfiConverterOptionString.read(from: &buf)
+                link: FfiConverterOptionString.read(from: &buf), 
+                phone: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -15468,6 +15479,7 @@ public struct FfiConverterTypeTextSpan: FfiConverterRustBuffer {
         FfiConverterBool.write(value.italic, into: &buf)
         FfiConverterBool.write(value.code, into: &buf)
         FfiConverterOptionString.write(value.link, into: &buf)
+        FfiConverterOptionString.write(value.phone, into: &buf)
     }
 }
 

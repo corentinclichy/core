@@ -4,6 +4,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Added
+
+- **Phone links in mail reach the reader.** `rich::Span` and `TextSpan` have a new field `phone`: the `tel:` or `sms:` link of a piece of text, as the email wrote it. It is apart from `link`, so an app that opens every `link` does nothing new until it reads `phone`, and it is to show the number and ask first. Links with `*` or `#`, plain or encoded, are left out: they can change a phone's settings. **Breaking** for code that builds a `rich::Span` as a struct literal: add `phone: None`. Mail kept before has none until it is read again. Thanks, [corentinclichy](https://github.com/corentinclichy).
+
 ## [0.1.145] - 2026-12-30
 
 ### Changed

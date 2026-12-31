@@ -18664,6 +18664,12 @@ data class TextSpan (
      * reads them): open those with `Engine::find_linked_message`, never in a browser.
      */
     var `link`: kotlin.String?
+    , 
+    /**
+     * A `tel:` or `sms:` link instead, as the email wrote it, without `*` or `#`: show the
+     * number and ask before opening it.
+     */
+    var `phone`: kotlin.String? = null 
     
 ){
     
@@ -18686,6 +18692,7 @@ public object FfiConverterTypeTextSpan: FfiConverterRustBuffer<TextSpan> {
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -18695,7 +18702,8 @@ public object FfiConverterTypeTextSpan: FfiConverterRustBuffer<TextSpan> {
             FfiConverterBoolean.allocationSize(value.`bold`) +
             FfiConverterBoolean.allocationSize(value.`italic`) +
             FfiConverterBoolean.allocationSize(value.`code`) +
-            FfiConverterOptionalString.allocationSize(value.`link`)
+            FfiConverterOptionalString.allocationSize(value.`link`) +
+            FfiConverterOptionalString.allocationSize(value.`phone`)
     )
 
     override fun write(value: TextSpan, buf: ByteBuffer) {
@@ -18705,6 +18713,7 @@ public object FfiConverterTypeTextSpan: FfiConverterRustBuffer<TextSpan> {
             FfiConverterBoolean.write(value.`italic`, buf)
             FfiConverterBoolean.write(value.`code`, buf)
             FfiConverterOptionalString.write(value.`link`, buf)
+            FfiConverterOptionalString.write(value.`phone`, buf)
     }
 }
 

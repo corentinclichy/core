@@ -44,7 +44,8 @@ forward.
 
 In an email's own text, the reader's blocks (`rich`) keep a link to an email, whether it is a
 link in the HTML or written out as text, and only one `links::parse` reads: any other
-`nimbra:` address is dropped, as every scheme but http, https and mailto is.
+`nimbra:` address is dropped, as every scheme but http, https and mailto is. A phone link
+(`tel:`, `sms:`) is kept apart, in `rich::Span::phone`, for the apps that can call.
 
 ## Finding the email
 

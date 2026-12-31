@@ -995,6 +995,7 @@ mod tests {
             italic: false,
             code: false,
             link: Some("https://example.com/482913".into()),
+            phone: None,
         });
         assert_eq!(code("", &linked), None);
         let mut quoted = blocks(&["Your code is 482913"]);

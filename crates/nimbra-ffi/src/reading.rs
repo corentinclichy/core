@@ -86,6 +86,7 @@ fn block(block: &TextBlock) -> rich::Block {
                 italic: span.italic,
                 code: span.code,
                 link: span.link.clone(),
+                phone: span.phone.clone(),
             })
             .collect(),
     }
@@ -129,6 +130,7 @@ mod tests {
             italic: false,
             code: false,
             link: Some("https://x.example".into()),
+            phone: None,
         }];
         assert_eq!(offer(&odd), None);
     }

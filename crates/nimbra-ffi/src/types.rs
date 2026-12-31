@@ -649,6 +649,10 @@ pub struct TextSpan {
     /// Already limited to http, https, mailto and links to an email (`parse_message_link`
     /// reads them): open those with `Engine::find_linked_message`, never in a browser.
     pub link: Option<String>,
+    /// A `tel:` or `sms:` link instead, as the email wrote it, without `*` or `#`: show the
+    /// number and ask before opening it.
+    #[uniffi(default = None)]
+    pub phone: Option<String>,
 }
 
 /// A message's body as native blocks (the reader view), quoted history marked by depth.
@@ -1870,6 +1874,7 @@ impl From<&rich::Block> for TextBlock {
                     italic: span.italic,
                     code: span.code,
                     link: span.link.clone(),
+                    phone: span.phone.clone(),
                 })
                 .collect(),
         }
