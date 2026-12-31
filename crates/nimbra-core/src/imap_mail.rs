@@ -12162,10 +12162,9 @@ fn again(error: &anyhow::Error) -> anyhow::Error {
             account: account.clone(),
         }
         .into()
-    } else if error.is::<Offline>() || error.chain().any(|c| c.is::<Offline>()) {
+    } else if crate::mail::marked::<Offline>(error) {
         anyhow!("{error:#}").context(Offline)
-    } else if error.is::<crate::mail::Busy>() || error.chain().any(|c| c.is::<crate::mail::Busy>())
-    {
+    } else if crate::mail::marked::<crate::mail::Busy>(error) {
         anyhow!("{error:#}").context(crate::mail::Busy)
     } else {
         anyhow!("{error:#}").context(RateLimited)

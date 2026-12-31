@@ -557,12 +557,20 @@ impl std::fmt::Display for AllMailHidden {
 
 impl std::error::Error for AllMailHidden {}
 
+/// Whether `error` is marked `M` (`Offline`, `RateLimited`, `Busy`), wherever the mark is:
+/// the error itself, what caused it, or said of another error (`context`), which only
+/// anyhow's own `is` finds.
+pub fn marked<M>(error: &anyhow::Error) -> bool
+where
+    M: std::error::Error + Send + Sync + 'static,
+{
+    error.is::<M>() || error.chain().any(|cause| cause.is::<M>())
+}
+
 /// Not made, and worth making again later by itself: the server could not be reached
 /// (`Offline`), said to slow down (`RateLimited`) or had no room for the request (`Busy`).
 pub fn retry_later(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|c| c.is::<Offline>() || c.is::<RateLimited>() || c.is::<Busy>())
+    marked::<Offline>(error) || marked::<RateLimited>(error) || marked::<Busy>(error)
 }
 
 /// One failure, given to each thread of a batch it ended (`Provider::change_many`): the
@@ -581,9 +589,9 @@ impl Errors {
     pub(crate) fn new(error: anyhow::Error) -> Self {
         Self {
             message: format!("{error:#}"),
-            offline: error.chain().any(|c| c.is::<Offline>()),
-            limited: error.chain().any(|c| c.is::<RateLimited>()),
-            busy: error.chain().any(|c| c.is::<Busy>()),
+            offline: marked::<Offline>(&error),
+            limited: marked::<RateLimited>(&error),
+            busy: marked::<Busy>(&error),
             first: Some(error),
         }
     }
@@ -4261,6 +4269,57 @@ mod references_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `mark` as the error itself, below a context, and as the context of another error.
+    fn each_way<M>(mark: fn() -> M) -> [anyhow::Error; 3]
+    where
+        M: std::error::Error + Send + Sync + 'static,
+    {
+        [
+            anyhow::Error::new(mark()),
+            anyhow::Error::new(mark()).context("changing the thread"),
+            anyhow::anyhow!("connection reset")
+                .context(mark())
+                .context("changing the thread"),
+        ]
+    }
+
+    #[test]
+    fn what_is_worth_trying_later_is_told_wherever_the_mark_is() {
+        let all = [
+            each_way(|| Offline),
+            each_way(|| RateLimited),
+            each_way(|| Busy),
+        ];
+        for error in all.iter().flatten() {
+            assert!(retry_later(error), "{error:?}");
+        }
+        let refused = anyhow::anyhow!("NO").context("changing the thread");
+        assert!(!retry_later(&refused));
+        assert!(!retry_later(&refused.context(MayHaveArrived)));
+    }
+
+    #[test]
+    fn every_thread_of_a_batch_keeps_the_mark_of_what_ended_it() {
+        fn all_marked<M>(mark: fn() -> M)
+        where
+            M: std::error::Error + Send + Sync + 'static,
+        {
+            for error in each_way(mark) {
+                let mut errors = Errors::new(error);
+                for thread in 0..3 {
+                    let error = errors.next();
+                    assert!(error.is::<M>(), "thread {thread}: {error:?}");
+                    assert!(retry_later(&error), "thread {thread}: {error:?}");
+                }
+            }
+        }
+        all_marked(|| Offline);
+        all_marked(|| RateLimited);
+        all_marked(|| Busy);
+        let mut refused = Errors::new(anyhow::anyhow!("NO"));
+        assert!((0..3).all(|_| !retry_later(&refused.next())));
+    }
 
     #[test]
     fn a_draft_s_text_is_split_at_zoho_s_attribution() {

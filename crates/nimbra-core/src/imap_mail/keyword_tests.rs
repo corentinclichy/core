@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use super::dove::{Dove, Setup};
+use super::dove::{Does, Dove, Setup};
 use super::exchange_tests::Mail;
 use super::*;
 
@@ -718,6 +718,25 @@ fn a_keyword_set_elsewhere_comes_with_changedsince() {
             .iter()
             .any(|c| c == "UID FETCH 1:* (UID FLAGS)")
     );
+}
+
+/// A connection that drops on a change to many threads: each is worth making again later
+/// (it is queued), and then goes through on a new connection.
+#[test]
+fn a_change_the_connection_drops_on_can_be_made_later_for_every_thread() {
+    let dove = Dove::start(Setup::default(), mailbox());
+    let client = dove.client();
+    let ids: Vec<String> = inbox(&client).into_values().map(|row| row.id).collect();
+    assert!(ids.len() > 1);
+    dove.rule("STORE", 1, Does::DropBefore);
+    let results = client.change_many(&ids, Change::Star);
+    assert_eq!(results.len(), ids.len());
+    for result in results {
+        let error = result.unwrap_err();
+        assert!(crate::mail::retry_later(&error), "{error:?}");
+    }
+    let results = client.change_many(&ids, Change::Star);
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
 }
 
 /// A server that keeps no more keywords in a folder (Dovecot's maildir: 26) refuses the

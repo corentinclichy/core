@@ -961,7 +961,8 @@ impl Provider for Fake {
             return Err(Busy.into());
         }
         if locked(&self.unreachable_threads).iter().any(|t| t == id) {
-            return Err(anyhow!(Offline).context("the server closed the connection"));
+            // Marked as an IMAP connection that drops is (`imap_mail`).
+            return Err(anyhow!("the server closed the connection").context(Offline));
         }
         if locked(&self.refused_threads).iter().any(|t| t == id) {
             return Err(anyhow!("the server refused the change"));

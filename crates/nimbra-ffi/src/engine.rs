@@ -3537,6 +3537,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_change_the_connection_drops_on_is_queued() {
+        use nimbra_core::testing::Fake;
+        let engine = engine();
+        let (id, fake) = fake_account(&engine, "drops@example.com");
+        for thread in ["a", "b", "c"] {
+            fake.add(Fake::thread(thread, &["INBOX"], 1));
+        }
+        *fake.unreachable_threads.lock().unwrap() = vec!["a".into(), "b".into(), "c".into()];
+        assert_eq!(
+            engine
+                .apply(id.clone(), "a".into(), ThreadAction::Done)
+                .unwrap(),
+            ActionOutcome::Queued
+        );
+        let outcomes = engine
+            .apply_many(id.clone(), vec!["b".into(), "c".into()], ThreadAction::Done)
+            .unwrap();
+        assert_eq!(outcomes, [ThreadOutcome::Queued, ThreadOutcome::Queued]);
+        assert_eq!(engine.pending_work(id.clone()).unwrap().queued_changes, 3);
+        fake.unreachable_threads.lock().unwrap().clear();
+        assert_eq!(engine.catch_up(id.clone()).unwrap().changes, 3);
+        for thread in ["a", "b", "c"] {
+            assert!(!fake.labels_of(thread).contains(&"INBOX".to_string()));
+        }
+        engine.remove_account(id).unwrap();
+    }
+
+    #[test]
     fn a_change_the_server_is_too_busy_for_is_queued_like_one_made_offline() {
         use nimbra_core::testing::Fake;
         use std::sync::atomic::Ordering;
