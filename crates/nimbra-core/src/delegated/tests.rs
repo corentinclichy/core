@@ -316,3 +316,53 @@ fn a_shared_mailbox_no_longer_read_leaves_its_store_and_its_threads_go() {
     assert!(rows.len() == 1 && rows[0].is_none());
     assert!(delegated.history("1").unwrap().threads.is_empty());
 }
+
+/// The fill's threads (`Provider::threads`) go to each mailbox together, and come back in
+/// the order asked for, up to where one stopped.
+#[test]
+fn the_fills_threads_are_each_mailboxs_own_in_order() {
+    let (own, _team, delegated) = account();
+    own.fill_threads.store(7, Ordering::SeqCst);
+    assert_eq!(delegated.fill_threads(), 7, "as the account's own client");
+    let shared = format!("{TEAM};T1");
+    let ask = |ids: &[&str]| {
+        let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        delegated.threads(&ids)
+    };
+    let key = |thread: &Result<Vec<Message>>| thread.as_ref().unwrap()[0].key.clone();
+    let all = ask(&["T2", &shared, "d4e5f6;T1", "T1"]);
+    assert_eq!(all.len(), 4);
+    assert_eq!(key(&all[0]), "T2-1");
+    assert_eq!(key(&all[1]), format!("{TEAM};T1-1"));
+    assert!(all[2].as_ref().is_err_and(crate::mail::is_gone));
+    assert_eq!(key(&all[3]), "T1-1");
+    // The account's own stops at a thread that fails: the rest are for the next step.
+    own.fail_thread("T2", crate::testing::Failure::Offline, 1);
+    let cut = ask(&["T1", "T2", &shared, "T1"]);
+    assert_eq!(cut.len(), 3);
+    assert!(cut[0].is_ok() && cut[1].is_err() && cut[2].is_ok());
+}
+
+/// A message from another account goes into the account's own folders only: a shared
+/// mailbox's folder is refused, and neither mailbox gets it.
+#[test]
+fn a_message_from_another_account_is_refused_for_a_shared_mailboxs_folder() {
+    let (own, team, delegated) = account();
+    let raw = b"Message-ID: <moved@example.org>\r\n\r\nText\r\n";
+    let state = crate::mail::Carried::default();
+    let theirs = format!("{TEAM};{FOLDER}");
+    let error = delegated
+        .import_message(raw, &theirs, &state)
+        .expect_err("refused");
+    assert!(error.is::<OtherMailbox>(), "{error:#}");
+    assert!(
+        delegated
+            .import_message(raw, &format!("nobody;{FOLDER}"), &state)
+            .is_err()
+    );
+    assert!(own.imported.lock().unwrap().is_empty());
+    assert!(team.imported.lock().unwrap().is_empty());
+    delegated.import_message(raw, FOLDER, &state).unwrap();
+    assert_eq!(own.imported.lock().unwrap().len(), 1);
+    assert!(team.imported.lock().unwrap().is_empty());
+}

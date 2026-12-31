@@ -581,6 +581,17 @@ fn search_words_are_jmap_conditions() {
     };
     assert_eq!(filter("from:ana"), Some(json!({ "from": "ana" })));
     assert_eq!(
+        filter("larger:1K smaller:2K"),
+        Some(
+            json!({ "operator": "AND", "conditions": [{ "minSize": 1025 }, { "maxSize": 2048 }] })
+        )
+    );
+    assert_eq!(
+        filter("list:n@x.test"),
+        Some(json!({ "operator": "OR", "conditions": [
+            { "header": ["List-Id", "n@x.test"] }, { "header": ["List-Id", "n.x.test"] }] }))
+    );
+    assert_eq!(
         filter("with:ana@x.test"),
         Some(json!({ "operator": "OR", "conditions": [
             { "from": "ana@x.test" }, { "to": "ana@x.test" }, { "cc": "ana@x.test" }] }))

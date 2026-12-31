@@ -832,7 +832,7 @@ pub(crate) fn row(
         }
     });
     // The sender's authenticity, from the provider's own results (`mail::provider_results`).
-    let (brand_domain, authenticity) = latest
+    let (brand_domain, authenticity, proof) = latest
         .filter(|_| !recipient)
         .map(|m| {
             let address = first_from(m).address;
@@ -840,6 +840,7 @@ pub(crate) fn row(
             (
                 crate::mail::dmarc_domain(&results, &address, receiver),
                 crate::mail::authenticity(&results, &address, receiver),
+                crate::mail::proof(&results, &address, receiver),
             )
         })
         .unwrap_or_default();
@@ -861,6 +862,7 @@ pub(crate) fn row(
         sender_address,
         brand_domain,
         authenticity,
+        proof,
         subject: messages
             .first()
             .map(|m| m.subject.clone())

@@ -2,8 +2,8 @@
 //! groups them (`nimbra_core::settings::Space`). A Space is a scope, not a split of the
 //! mail: every account keeps its own store, connection and sync, and the Space shown
 //! decides which accounts the app lists (All inboxes and the other every-account
-//! mailboxes, the From menu, the accounts in Mailboxes). With fewer than two Spaces there
-//! are none, and nothing is scoped.
+//! mailboxes, the From menu, the accounts in Mailboxes). With no Spaces, nothing is
+//! scoped.
 
 use nimbra_core::settings::{self, Settings};
 
@@ -17,11 +17,8 @@ pub fn space_name_chars() -> u32 {
     settings::SPACE_NAME_CHARS as u32
 }
 
-/// The Spaces as the app shows them, in order; none with fewer than two.
+/// The Spaces as the app shows them, in order.
 pub(crate) fn spaces_of(settings: &Settings) -> Vec<Space> {
-    if !settings.spaces_on() {
-        return Vec::new();
-    }
     settings
         .spaces
         .iter()
@@ -43,11 +40,10 @@ pub(crate) fn listed_ids(settings: &Settings) -> Vec<String> {
 }
 
 /// How many Spaces a backup file brings, as the Mac counts them: its distinct Spaces up to
-/// the most it reads, and 0 with fewer than two (it leaves the device's alone then).
+/// the most it reads (with none, it leaves the device's alone).
 pub(crate) fn spaces_in(spaces: &[nimbra_core::backup::SpaceBackup]) -> u32 {
     let ids: std::collections::HashSet<&str> = spaces.iter().map(|s| s.id.as_str()).collect();
-    let n = ids.len().min(50);
-    if n >= 2 { n as u32 } else { 0 }
+    ids.len().min(50) as u32
 }
 
 fn no_such_space() -> NimbraError {
@@ -60,8 +56,8 @@ fn has_space(settings: &Settings, id: &str) -> bool {
 
 #[uniffi::export]
 impl Engine {
-    /// The Spaces, in the order the switcher shows them; empty while there are fewer than
-    /// two (every account is then in the one implicit Space). Memory only.
+    /// The Spaces, in the order the switcher shows them; empty while there are none (every
+    /// account is then in the one implicit Space). One alone holds every account. Memory only.
     pub fn spaces(&self) -> Vec<Space> {
         spaces_of(&locked(&self.settings))
     }
@@ -88,7 +84,7 @@ impl Engine {
 
     /// Makes a Space at the end and returns its id. With no Spaces yet, a first one named
     /// `first_name` ("Personal", in the app's language) is made before it, holding every
-    /// account, so there are two. The name is kept as one line of at most
+    /// account, so there are two (`make_space` places accounts too). The name is kept as one line of at most
     /// `space_name_chars()`, trimmed; an empty one is refused (`invalid`). `icon` is the
     /// app's name for it (`None`: the name's first letter); a `color` that is not one of
     /// `color_palette()`'s is taken as `None`. It is not shown: `switch_space` to it. Disk.
@@ -105,6 +101,34 @@ impl Engine {
         let mut id = String::new();
         self.change_settings(|settings| {
             id = settings.add_space(&first_name, &name, icon, color);
+            Ok(())
+        })?;
+        Ok(id)
+    }
+
+    /// New Space: makes one at the end with these accounts in it, and returns its id. With no
+    /// Spaces yet, the accounts left out go in a first one named `first_name` ("Personal", in
+    /// the app's language), with the icon "house"; when none is left out, the new Space
+    /// stands alone. The name, icon and colour are kept as `add_space` keeps them; an empty
+    /// name or an unknown account is refused (`invalid`) and nothing is made. It is not
+    /// shown: `switch_space` to it. Disk.
+    pub fn make_space(
+        &self,
+        first_name: String,
+        name: String,
+        icon: Option<String>,
+        color: Option<String>,
+        account_ids: Vec<String>,
+    ) -> Result<String> {
+        if name.trim().is_empty() {
+            return Err(NimbraError::invalid("A Space needs a name."));
+        }
+        let mut id = String::new();
+        self.change_settings(|settings| {
+            if !(account_ids.iter()).all(|id| settings.accounts.iter().any(|a| &a.id == id)) {
+                return Err(NimbraError::invalid("There is no such account."));
+            }
+            id = settings.make_space(&first_name, &name, icon, color, &account_ids);
             Ok(())
         })?;
         Ok(id)
@@ -129,8 +153,8 @@ impl Engine {
     }
 
     /// Deletes a Space (no mail is touched): its accounts go to the first Space left, which
-    /// is shown if it was. Down to one, there are no Spaces any more and every account is
-    /// listed again. Disk.
+    /// is shown if it was. With the last one, there are no Spaces any more and every account
+    /// is listed again. Disk.
     pub fn remove_space(&self, space_id: String) -> Result<()> {
         self.change_settings(|settings| {
             if !settings.remove_space(&space_id) {
@@ -287,14 +311,14 @@ mod tests {
     }
 
     #[test]
-    fn a_backup_brings_spaces_only_from_two() {
+    fn a_backup_brings_its_distinct_spaces() {
         let space = |id: &str| nimbra_core::backup::SpaceBackup {
             id: id.into(),
             ..Default::default()
         };
         assert_eq!(spaces_in(&[]), 0);
-        assert_eq!(spaces_in(&[space("a")]), 0);
-        assert_eq!(spaces_in(&[space("a"), space("a")]), 0);
+        assert_eq!(spaces_in(&[space("a")]), 1);
+        assert_eq!(spaces_in(&[space("a"), space("a")]), 1);
         assert_eq!(spaces_in(&[space("a"), space("b")]), 2);
     }
 }

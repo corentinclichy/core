@@ -4,13 +4,14 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 
 use crate::mail::{
     Busy, Change, Changes, Draft, DraftGone, HistoryExpired, Label, Message, Offline, Outgoing,
-    Person, Provider, RateLimited, SavedDraft, SearchCount, Summary, View,
+    Person, Provider, RateLimited, SavedDraft, SearchCount, SignedOut, Summary, View,
 };
 use crate::store::Store;
 
@@ -25,6 +26,94 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The change feed point that is too old (`HistoryExpired`).
 pub const EXPIRED: &str = "expired";
+
+/// Holds what comes to it (a request of a fake server's) until the test opens it: the test
+/// then knows where the work is, without waiting for a time.
+#[derive(Default)]
+pub struct Gate {
+    /// How many came, and whether it is open.
+    state: Mutex<(usize, bool)>,
+    moved: Condvar,
+}
+
+impl Gate {
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    /// Comes to the gate, and goes on once it is open (or after a minute, so a test that
+    /// failed leaves nothing waiting for good).
+    pub fn pass(&self) {
+        let mut state = locked(&self.state);
+        state.0 += 1;
+        self.moved.notify_all();
+        let _open = self
+            .moved
+            .wait_timeout_while(state, Duration::from_secs(60), |(_, open)| !*open)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    /// Waits until `count` came. Panics when they do not within half a minute.
+    #[track_caller]
+    pub fn wait_for(&self, count: usize) {
+        let state = locked(&self.state);
+        let (state, _) = self
+            .moved
+            .wait_timeout_while(state, Duration::from_secs(30), |(came, _)| *came < count)
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(state.0 >= count, "only {} of {count} came", state.0);
+    }
+
+    pub fn open(&self) {
+        locked(&self.state).1 = true;
+        self.moved.notify_all();
+    }
+}
+
+/// Why reading one thread fails (`Fake::fail_thread`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Offline,
+    RateLimited,
+    Busy,
+    SignedOut,
+    /// The server has no such thread any more.
+    Gone,
+    /// The thread's folder was numbered anew meanwhile.
+    Renumbered,
+    /// It is more than the engine reads (`mail::TooLarge`).
+    TooLarge,
+}
+
+impl Failure {
+    fn error(self) -> anyhow::Error {
+        match self {
+            Failure::Offline => Offline.into(),
+            Failure::RateLimited => RateLimited.into(),
+            Failure::Busy => Busy.into(),
+            Failure::SignedOut => SignedOut {
+                account: String::new(),
+            }
+            .into(),
+            Failure::Gone => crate::mail::Answered::gone("no such thread").into(),
+            Failure::Renumbered => crate::mail::Renumbered::gone("no such thread"),
+            Failure::TooLarge => crate::mail::TooLarge.into(),
+        }
+    }
+}
+
+/// A message put into a `Fake` from elsewhere (`Provider::import_message`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Imported {
+    /// Its row id here, as `import_message` answered.
+    pub row: String,
+    /// The label it was put under.
+    pub label: String,
+    /// The whole message.
+    pub raw: Vec<u8>,
+    /// What it kept of where it was.
+    pub state: crate::mail::Carried,
+}
 
 /// A provider in memory.
 pub struct Fake {
@@ -42,6 +131,14 @@ pub struct Fake {
     pub labels: Mutex<Vec<Label>>,
     /// Every change asked for, in order.
     pub asked: Mutex<Vec<(String, String)>>,
+    /// What `download` gives for a message's key; `b"file"` for the others.
+    pub originals: Mutex<HashMap<String, Vec<u8>>>,
+    /// Every message put here from elsewhere (`import_message`), in order.
+    pub imported: Mutex<Vec<Imported>>,
+    /// What `carried` says of a message, by its key; nothing for the others.
+    pub carried: Mutex<HashMap<String, crate::mail::Carried>>,
+    /// `import_message` fails as the server refusing it.
+    pub refuses_import: AtomicBool,
     /// Messages sent.
     pub sent: Mutex<Vec<Outgoing>>,
     /// Drafts by id.
@@ -55,8 +152,18 @@ pub struct Fake {
     pub requests: AtomicU64,
     /// Searches fail (`Busy`) while the rest is answered.
     pub searches_fail: AtomicBool,
+    /// When the change feed was read, each time, whether or not it was answered.
+    pub feed_read: Mutex<Vec<Instant>>,
+    /// Reading the change feed fails so while the rest is answered.
+    pub feed_fails: Mutex<Option<Failure>>,
+    /// What the change feed says from a point, once, in place of `changes`.
+    pub changes_since: Mutex<HashMap<String, Changes>>,
     /// Reading a thread's row fails (`Busy`) while the rest is answered.
     pub summaries_fail: AtomicBool,
+    /// Reading a thread's row fails (`Busy`) once this many more were read.
+    pub summaries_left: AtomicUsize,
+    /// Every thread whose row was read, in order.
+    pub summaries_read: Mutex<Vec<String>>,
     /// Everything fails as the server saying to slow down (`RateLimited`).
     pub rate_limited: AtomicBool,
     /// Bytes "downloaded" (`Provider::downloaded`): a thousand for each thread read.
@@ -66,6 +173,8 @@ pub struct Fake {
     pub unreachable_threads: Mutex<Vec<String>>,
     /// Changes to these threads are refused (the server says no) while it answers the rest.
     pub refused_threads: Mutex<Vec<String>>,
+    /// These labels were deleted: listing one is refused, as Gmail does (400).
+    pub gone_labels: Mutex<Vec<String>>,
     /// These threads come with no messages, as an IMAP server answers a thread it no
     /// longer has.
     pub empty_threads: Mutex<Vec<String>>,
@@ -82,8 +191,11 @@ pub struct Fake {
     /// server answers the rest.
     pub busy: AtomicBool,
     /// Done is the Archive folder alone, as on an IMAP server that keeps mail in folders
-    /// (`Provider::done_is_archive`).
+    /// (`Provider::done_label`).
     pub done_is_archive: AtomicBool,
+    /// Done is this label alone, as on Gmail with one chosen for Archive
+    /// (`Provider::done_label`).
+    pub done_label: Mutex<Option<String>>,
     /// The server refuses every message sent (`550`) while it answers the rest.
     pub refuses_sending: AtomicBool,
     /// The server refuses every save of a draft while it answers the rest.
@@ -92,6 +204,8 @@ pub struct Fake {
     pub new_draft_each_save: AtomicBool,
     /// Runs as a draft is saved, before the server has it.
     pub on_save: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Called as a message is imported: what happens elsewhere meanwhile.
+    pub on_import: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Messages that moved to another folder, as on IMAP: their id (`add_message`) and the
     /// key each has now. Their row ids stay.
     pub moved_keys: Mutex<HashMap<String, String>>,
@@ -117,6 +231,19 @@ pub struct Fake {
     pub sorts: AtomicBool,
     /// The senders put in a category, in order (`Provider::choose_category`).
     pub chosen: Mutex<Vec<(String, Option<crate::sorting::Category>)>>,
+    /// The files of each thread's message, by thread id (none unless a test adds them).
+    pub files: Mutex<HashMap<String, Vec<crate::mail::Attachment>>>,
+    /// How many threads a step of the background fill reads (`Provider::fill_threads`).
+    pub fill_threads: AtomicUsize,
+    /// `Provider::threads` answers for every thread asked for, as IMAP and JMAP do, rather
+    /// than stop at the first that fails, as Gmail's API does.
+    pub answers_every_thread: AtomicBool,
+    /// Threads whose reading fails, and how many times more (`fail_thread`).
+    failing: Mutex<HashMap<String, (Failure, usize)>>,
+    /// Threads whose reading waits at a gate (`gate_thread`).
+    gates: Mutex<HashMap<String, Arc<Gate>>>,
+    /// Every thread read, or tried, and when, in order (`threads_read`).
+    read: Mutex<Vec<(String, Instant)>>,
     clock: crate::listing::CountClock,
     serial: AtomicU64,
 }
@@ -140,22 +267,33 @@ impl Fake {
             latest: Mutex::new("1".into()),
             labels: Mutex::new(Vec::new()),
             asked: Mutex::new(Vec::new()),
+            originals: Mutex::new(HashMap::new()),
+            imported: Mutex::new(Vec::new()),
+            carried: Mutex::new(HashMap::new()),
+            refuses_import: AtomicBool::new(false),
             sent: Mutex::new(Vec::new()),
             drafts: Mutex::new(HashMap::new()),
             draft_threads: Mutex::new(HashMap::new()),
             offline: AtomicBool::new(false),
             requests: AtomicU64::new(0),
             searches_fail: AtomicBool::new(false),
+            feed_read: Mutex::new(Vec::new()),
+            feed_fails: Mutex::new(None),
+            changes_since: Mutex::new(HashMap::new()),
             summaries_fail: AtomicBool::new(false),
+            summaries_left: AtomicUsize::new(usize::MAX),
+            summaries_read: Mutex::new(Vec::new()),
             rate_limited: AtomicBool::new(false),
             downloaded: AtomicU64::new(0),
             refuses_sending: AtomicBool::new(false),
             refuses_saving: AtomicBool::new(false),
             new_draft_each_save: AtomicBool::new(false),
             on_save: Mutex::new(None),
+            on_import: Mutex::new(None),
             moved_keys: Mutex::new(HashMap::new()),
             unreachable_threads: Mutex::new(Vec::new()),
             refused_threads: Mutex::new(Vec::new()),
+            gone_labels: Mutex::new(Vec::new()),
             empty_threads: Mutex::new(Vec::new()),
             sending_unreachable: AtomicBool::new(false),
             sent_copy_missing: AtomicBool::new(false),
@@ -163,6 +301,7 @@ impl Fake {
             send_answer_lost: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             done_is_archive: AtomicBool::new(false),
+            done_label: Mutex::new(None),
             changed: AtomicBool::new(false),
             counts_asked: AtomicU64::new(0),
             keeps_tags: AtomicBool::new(false),
@@ -173,6 +312,12 @@ impl Fake {
             fill_page: AtomicUsize::new(50),
             sorts: AtomicBool::new(false),
             chosen: Mutex::new(Vec::new()),
+            files: Mutex::new(HashMap::new()),
+            fill_threads: AtomicUsize::new(10),
+            answers_every_thread: AtomicBool::new(false),
+            failing: Mutex::new(HashMap::new()),
+            gates: Mutex::new(HashMap::new()),
+            read: Mutex::new(Vec::new()),
             clock: crate::listing::CountClock::default(),
             serial: AtomicU64::new(0),
         })
@@ -186,6 +331,7 @@ impl Fake {
             sender_address: format!("{id}@example.com"),
             brand_domain: None,
             authenticity: Default::default(),
+            proof: Default::default(),
             subject: format!("Subject {id}"),
             snippet: format!("Snippet {id}"),
             timestamp_ms: at,
@@ -273,6 +419,40 @@ impl Fake {
         let mut threads = locked(&self.threads);
         threads.retain(|t| t.id != summary.id);
         threads.push(summary);
+    }
+
+    /// The next `times` this thread's messages are read, it fails so; the others are read.
+    pub fn fail_thread(&self, id: &str, failure: Failure, times: usize) {
+        locked(&self.failing).insert(id.to_string(), (failure, times));
+    }
+
+    /// Reading this thread's messages waits at the gate given, before it is answered.
+    pub fn gate_thread(&self, id: &str) -> Arc<Gate> {
+        let gate = Gate::new();
+        locked(&self.gates).insert(id.to_string(), gate.clone());
+        gate
+    }
+
+    /// Every thread whose messages were asked for, and when, in order: those that failed
+    /// or wait at a gate too.
+    pub fn threads_read(&self) -> Vec<(String, Instant)> {
+        locked(&self.read).clone()
+    }
+
+    /// What `gate_thread` and `fail_thread` do to a thread being read.
+    fn reading(&self, id: &str) -> Result<()> {
+        locked(&self.read).push((id.to_string(), Instant::now()));
+        let gate = locked(&self.gates).get(id).cloned();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+        match locked(&self.failing).get_mut(id) {
+            Some((failure, times)) if *times > 0 => {
+                *times -= 1;
+                Err(failure.error())
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn labels_of(&self, id: &str) -> Vec<String> {
@@ -411,7 +591,7 @@ impl Fake {
             .filter(|t| match view {
                 View::Search => label_id.is_some_and(|q| self.finds(t, q)),
                 View::Snoozed | View::Reminders | View::Scheduled | View::Screener => false,
-                view => view.takes_on(t, label_id, self.done_is_archive()),
+                view => view.takes_on(t, label_id, self.done_label().as_deref()),
             })
             .cloned()
             .collect();
@@ -443,7 +623,7 @@ impl Fake {
             cc: Vec::new(),
             bcc: Vec::new(),
             reply_to: None,
-            attachments: Vec::new(),
+            attachments: locked(&self.files).get(id).cloned().unwrap_or_default(),
             unsubscribe: None,
             one_click: false,
             address: from.address.clone(),
@@ -456,6 +636,12 @@ impl Fake {
             blocks: crate::rich::from_text(vec![format!("Body of {id}")]),
             html: None,
             authenticity: Default::default(),
+            signers: Vec::new(),
+            enforced: false,
+            proof: crate::mail::Proof::Unread,
+            on_list: false,
+            list: None,
+            size: None,
             own_copy: summary.labels.iter().any(|l| l == "SENT" || l == "DRAFT"),
             draft: crate::mail::is_unsent(&summary.labels),
             unread: false,
@@ -481,8 +667,11 @@ fn relabelled(row: &mut Summary, add: &[&str], remove: &[&str]) {
 }
 
 impl Provider for Fake {
-    fn done_is_archive(&self) -> bool {
-        self.done_is_archive.load(Ordering::SeqCst)
+    fn done_label(&self) -> Option<String> {
+        let archive = self.done_is_archive.load(Ordering::SeqCst);
+        locked(&self.done_label)
+            .clone()
+            .or_else(|| archive.then(|| "ARCHIVE".to_string()))
     }
     fn profile(&self) -> Result<(String, String)> {
         self.online()?;
@@ -510,11 +699,16 @@ impl Provider for Fake {
     }
     fn keep_rows_in(&self, _: &Arc<Store>) {}
     fn history(&self, start: &str) -> Result<Changes> {
+        locked(&self.feed_read).push(Instant::now());
         self.online()?;
+        if let Some(failure) = *locked(&self.feed_fails) {
+            return Err(failure.error());
+        }
         if start == EXPIRED {
             return Err(HistoryExpired.into());
         }
-        let changes = std::mem::take(&mut *locked(&self.changes));
+        let since = locked(&self.changes_since).remove(start);
+        let changes = since.unwrap_or_else(|| std::mem::take(&mut *locked(&self.changes)));
         let latest = if changes.latest.is_empty() {
             locked(&self.latest).clone()
         } else {
@@ -523,7 +717,7 @@ impl Provider for Fake {
         *locked(&self.latest) = latest.clone();
         Ok(Changes { latest, ..changes })
     }
-    fn wait_for_change(&self, _: std::time::Duration) -> bool {
+    fn wait_for_change(&self, _: Duration) -> bool {
         self.changed.swap(false, Ordering::SeqCst)
     }
     /// What each thread's row says of its files, as Gmail's own list would answer.
@@ -573,6 +767,14 @@ impl Provider for Fake {
         self.online()?;
         if view == View::Search && self.searches_fail.load(Ordering::SeqCst) {
             return Err(Busy.into());
+        }
+        if label_id.is_some_and(|id| locked(&self.gone_labels).iter().any(|gone| gone == id)) {
+            return Err(crate::mail::Answered {
+                code: 400,
+                text: "Invalid label".into(),
+                from: Some("Gmail"),
+            }
+            .into());
         }
         let threads = locked(&self.threads).clone();
         Ok(self.listed(&threads, view, label_id, limit, page))
@@ -648,6 +850,12 @@ impl Provider for Fake {
         if self.summaries_fail.load(Ordering::SeqCst) {
             return Err(Busy.into());
         }
+        let left = self.summaries_left.load(Ordering::SeqCst);
+        if left == 0 {
+            return Err(Busy.into());
+        }
+        self.summaries_left.store(left - 1, Ordering::SeqCst);
+        locked(&self.summaries_read).push(id.to_string());
         locked(&self.threads)
             .iter()
             .find(|t| t.id == id)
@@ -675,7 +883,26 @@ impl Provider for Fake {
             .find(|thread| thread.message_ids.contains(&id))
             .map(|thread| thread.id.clone()))
     }
+    fn fill_threads(&self) -> usize {
+        self.fill_threads.load(Ordering::SeqCst)
+    }
+    fn threads(&self, ids: &[String]) -> Vec<Result<Vec<Message>>> {
+        let every = self.answers_every_thread.load(Ordering::SeqCst);
+        let mut all = Vec::new();
+        for id in ids {
+            let thread = crate::quota::go_on()
+                .map_err(anyhow::Error::from)
+                .and_then(|()| self.thread(id));
+            let failed = thread.is_err();
+            all.push(thread);
+            if failed && !every {
+                break;
+            }
+        }
+        all
+    }
     fn thread(&self, id: &str) -> Result<Vec<Message>> {
+        self.reading(id)?;
         let summary = self.summary(id, false)?;
         self.downloaded.fetch_add(1_000, Ordering::SeqCst);
         if locked(&self.empty_threads).iter().any(|t| t == id) {
@@ -687,9 +914,46 @@ impl Provider for Fake {
         }
         Ok(messages.iter().map(|m| self.message_of(&m.id, m)).collect())
     }
-    fn download(&self, _: &str, _: &str) -> Result<Vec<u8>> {
+    fn download(&self, key: &str, _: &str) -> Result<Vec<u8>> {
         self.online()?;
-        Ok(b"file".to_vec())
+        let kept = locked(&self.originals).get(key).cloned();
+        Ok(kept.unwrap_or_else(|| b"file".to_vec()))
+    }
+    fn carried(&self, key: &str) -> Option<crate::mail::Carried> {
+        locked(&self.carried).get(key).cloned()
+    }
+    /// As a server does: the same message already under the label is named again, not kept
+    /// twice.
+    fn import_message(
+        &self,
+        raw: &[u8],
+        label: &str,
+        state: &crate::mail::Carried,
+    ) -> Result<String> {
+        self.online()?;
+        if self.refuses_import.load(Ordering::SeqCst) {
+            return Err(anyhow!("the server refused the message"));
+        }
+        crate::mime::headers(raw)
+            .and_then(|head| crate::mail::normal_message_id(&head.message_id))
+            .ok_or(crate::mail::NoMessageId)?;
+        if let Some(on_import) = locked(&self.on_import).as_ref() {
+            on_import();
+        }
+        let mut imported = locked(&self.imported);
+        let same = |kept: &&Imported| kept.label == label && kept.raw == raw;
+        if let Some(kept) = imported.iter().find(same) {
+            return Ok(kept.row.clone());
+        }
+        let name = format!("imported{}", imported.len() + 1);
+        let row = crate::mail::message_row_id(&name, &name);
+        imported.push(Imported {
+            row: row.clone(),
+            label: label.to_string(),
+            raw: raw.to_vec(),
+            state: state.clone(),
+        });
+        Ok(row)
     }
     fn change(&self, id: &str, change: Change) -> Result<()> {
         self.online()?;
@@ -985,5 +1249,43 @@ impl Provider for Fake {
             .filter(|t| !t.labels.iter().any(|l| away.contains(&l.as_str())))
             .count();
         Ok(count as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mail::{Carried, Provider};
+
+    const RAW: &[u8] = b"Message-ID: <one@example.com>\r\nSubject: Hello\r\n\r\nText\r\n";
+
+    /// Asked again (an answer was lost), the same message is not kept twice in a folder;
+    /// another folder takes its own.
+    #[test]
+    fn a_message_imported_twice_is_there_once() {
+        let fake = Fake::new("me@example.com");
+        let state = Carried {
+            unread: true,
+            ..Carried::default()
+        };
+        let first = fake.import_message(RAW, "L1", &state).unwrap();
+        let again = fake.import_message(RAW, "L1", &state).unwrap();
+        assert_eq!(first, again);
+        assert!(crate::mail::is_message_row(&first));
+        let other = fake.import_message(RAW, "L2", &state).unwrap();
+        assert_ne!(first, other);
+        let kept = fake.imported.lock().unwrap();
+        assert_eq!(kept.len(), 2);
+        assert_eq!((kept[0].label.as_str(), &kept[0].state), ("L1", &state));
+    }
+
+    /// A message that could not be found again is not taken, and nothing is kept.
+    #[test]
+    fn a_message_without_a_message_id_is_not_imported() {
+        let fake = Fake::new("me@example.com");
+        let refused =
+            fake.import_message(b"Subject: Hello\r\n\r\nText\r\n", "L1", &Carried::default());
+        assert!(refused.is_err());
+        assert!(fake.imported.lock().unwrap().is_empty());
     }
 }

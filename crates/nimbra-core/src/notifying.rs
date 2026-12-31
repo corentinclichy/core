@@ -2,7 +2,7 @@
 //! (blocked senders' never do: it is put away first), how much of it is named, the badge's
 //! number, and when an opened thread counts as read. The apps show the notifications.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, SystemTime};
 
 use crate::mail::{self, EmailKey, Summary};
@@ -207,16 +207,17 @@ impl Deduplicator {
 }
 
 /// `new_mail` for an account that notifies only for important mail
-/// (`Settings::notifies_only`): only the threads `important` lets through are named and
-/// counted. `fresh` keeps them all (lists still show the rest). Rows that cannot be read
-/// notify, as with `new_mail`.
+/// (`Settings::notifies_only`) or has muted labels (`Settings::muted_labels_of`): only the
+/// threads `told` lets through are named and counted. `fresh` keeps them all (lists still
+/// show the rest). Rows that cannot be read notify, as with `new_mail`.
 pub fn new_important_mail(
     client: &mail::Client,
     store: Option<&Store>,
     fresh: Vec<String>,
     style: CategoryStyle,
+    muted: &BTreeSet<String>,
 ) -> NewMail {
-    if style == CategoryStyle::Off {
+    if style == CategoryStyle::Off && muted.is_empty() {
         return new_mail(client, store, fresh);
     }
     let fresh = match store {
@@ -229,10 +230,16 @@ pub fn new_important_mail(
     let mut told = rows
         .into_iter()
         .flatten()
-        .filter(|row| important(style, &row.labels));
+        .filter(|row| self::told(style, muted, &row.labels));
     let named: Vec<Summary> = told.by_ref().take(NAMED).collect();
     let more = told.count();
     NewMail { fresh, named, more }
+}
+
+/// Whether a thread with these labels notifies: not when one of them is muted
+/// (`Settings::muted_labels`), wherever else it is, and otherwise as `important` says.
+pub fn told(style: CategoryStyle, muted: &BTreeSet<String>, labels: &[String]) -> bool {
+    !labels.iter().any(|label| muted.contains(label)) && important(style, labels)
 }
 
 /// Whether a thread with these labels is worth a notification under `style`: People and
@@ -342,7 +349,7 @@ mod tests {
                 .to_vec()
         };
         let told = |style| {
-            let news = new_important_mail(&*client, None, all(), style);
+            let news = new_important_mail(&*client, None, all(), style, &BTreeSet::new());
             assert_eq!(news.fresh, all(), "lists still get every arrival");
             (
                 news.named.into_iter().map(|row| row.id).collect::<Vec<_>>(),
@@ -362,6 +369,40 @@ mod tests {
             told(CategoryStyle::Off),
             (vec!["people".into(), "notice".into(), "list".into()], 2)
         );
+    }
+
+    #[test]
+    fn mail_with_a_muted_label_never_notifies_even_in_the_inbox() {
+        let fake = crate::testing::Fake::new("me@example.com");
+        fake.add(crate::testing::Fake::thread(
+            "kept",
+            &["INBOX", "UNREAD", "Label_news"],
+            1,
+        ));
+        fake.add(crate::testing::Fake::thread(
+            "filed",
+            &["Label_news", "UNREAD"],
+            1,
+        ));
+        fake.add(crate::testing::Fake::thread(
+            "other",
+            &["INBOX", "UNREAD", "Label_2"],
+            1,
+        ));
+        let client: Arc<mail::Client> = fake.clone();
+        let all = || -> Vec<String> { ["kept", "filed", "other"].map(String::from).to_vec() };
+        let muted: BTreeSet<String> = ["Label_news".to_string()].into();
+        let news = new_important_mail(&*client, None, all(), CategoryStyle::Off, &muted);
+        assert_eq!(news.fresh, all(), "lists still get every arrival");
+        let named: Vec<String> = news.named.into_iter().map(|row| row.id).collect();
+        assert_eq!((named, news.more), (vec!["other".to_string()], 0));
+        // Muted labels and categories both apply.
+        assert!(!told(
+            CategoryStyle::Categories,
+            &muted,
+            &["INBOX".into(), "Label_news".into()]
+        ));
+        assert!(told(CategoryStyle::Categories, &muted, &["INBOX".into()]));
     }
 
     use super::*;

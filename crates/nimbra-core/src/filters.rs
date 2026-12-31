@@ -458,6 +458,10 @@ struct Probe {
     whole: bool,
     attached: Option<bool>,
     files: Option<Vec<String>>,
+    /// Its List-Id (empty without one), the addresses it was delivered to, its size.
+    list: Option<String>,
+    delivered_to: Option<Vec<String>>,
+    size: Option<u64>,
     labels: Vec<String>,
     unread: bool,
     starred: bool,
@@ -486,6 +490,9 @@ impl Probe {
             attached: (thread.has_attachments == Some(false) && thread.has_invite != Some(true))
                 .then_some(false),
             files: None,
+            list: None,
+            delivered_to: None,
+            size: None,
             labels: thread.labels.clone(),
             unread: thread.unread,
             starred: thread.starred,
@@ -551,6 +558,9 @@ impl Probe {
             // An invitation is a file too, as the search finds it.
             attached: Some(!message.attachments.is_empty()),
             files: Some(message.attachments.iter().map(|a| a.name.clone()).collect()),
+            list: Some(message.list.clone().unwrap_or_default()),
+            delivered_to: Some(message.delivered_to.clone()),
+            size: message.size,
             labels: thread.labels.clone(),
             unread: thread.unread,
             starred: thread.starred,
@@ -575,14 +585,25 @@ impl Probe {
         let has_label = |id: &str| self.labels.iter().any(|l| l == id);
         let one = |what: &What| -> Option<bool> {
             match what {
-                What::Text(word) => {
-                    let found = query::starts_a_word(&self.text, &word.to_lowercase());
+                What::Text(word) | What::Word(word) => {
+                    let word = word.to_lowercase();
+                    let found = match what {
+                        What::Word(_) => query::has_word(&self.text, &word),
+                        _ => query::starts_a_word(&self.text, &word),
+                    };
                     if found || self.whole {
                         Some(found)
                     } else {
                         None
                     }
                 }
+                What::List(asked) => self.list.as_deref().map(|l| query::on_list(l, asked)),
+                What::DeliveredTo(who) => self.delivered_to.as_ref().map(|all| {
+                    let who = who.to_lowercase();
+                    all.iter().any(|a| a.to_lowercase().contains(&who))
+                }),
+                What::Larger(n) => self.size.map(|size| size > *n),
+                What::Smaller(n) => self.size.map(|size| size < *n),
                 What::From(who) => Some(has(who, from)),
                 What::To(who) => known(&self.to, who),
                 What::Cc(who) => known(&self.cc, who),
@@ -1439,6 +1460,43 @@ mod tests {
     }
 
     #[test]
+    fn a_message_settles_list_delivery_size_and_brackets() {
+        let row = Fake::thread("a", &["INBOX"], 5);
+        let (fake, client, _) = account();
+        fake.add(row.clone());
+        let mut message = client.thread("a").unwrap().remove(0);
+        message.list = Some("News <news.example.com>".into());
+        message.delivered_to = vec!["me+shop@x.test".into()];
+        message.size = Some(2 << 20);
+        let none = |_: &str| None;
+        let matches = |m: &Message, typed: &str| {
+            Probe::message(m, &row).matches(&Query::parse(typed).unwrap(), &none)
+        };
+        assert_eq!(matches(&message, "list:news@example.com"), Some(true));
+        assert_eq!(matches(&message, "list:other.example.com"), Some(false));
+        assert_eq!(matches(&message, "deliveredto:me+shop@x.test"), Some(true));
+        assert_eq!(matches(&message, "larger:1M smaller:3M"), Some(true));
+        assert_eq!(matches(&message, "larger:2M"), Some(false));
+        assert_eq!(
+            matches(&message, "{larger:5M list:news.example.com}"),
+            Some(true)
+        );
+        message.list = None;
+        assert_eq!(matches(&message, "list:news.example.com"), Some(false));
+        // A row alone never says.
+        let query = Query::parse("list:news.example.com").unwrap();
+        assert_eq!(Probe::row(&row).matches(&query, &none), None);
+        assert!(
+            Filter {
+                query: "larger:10M".into(),
+                ..Filter::default()
+            }
+            .search()
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn text_cut_short_does_not_say_a_word_is_missing() {
         let row = Fake::thread("a", &["INBOX"], 5);
         let (fake, client, _) = account();
@@ -1629,7 +1687,7 @@ mod tests {
         ] {
             assert!(refused(query, true), "{query}");
         }
-        assert!(refused("from:a larger:5M", true));
+        assert!(refused("from:a category:primary", true));
         let within = Filter {
             query: "from:a in:inbox".into(),
             ..Filter::default()

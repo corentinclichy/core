@@ -510,6 +510,10 @@ pub struct ThreadRow {
     /// `Engine::copy_to_answer`.
     #[uniffi(default = [])]
     pub copies: Vec<crate::copies::RowCopy>,
+    /// The address of everyone any of its messages was written to (To and Cc), at most 10,
+    /// for `Engine::sender_groups`. Empty for a row kept before it was.
+    #[uniffi(default = [])]
+    pub written_to: Vec<String>,
 }
 
 /// What `attachment_facts` found of one row: files other than an invitation
@@ -1260,6 +1264,10 @@ pub struct Preferences {
     /// sender both providers vouch for (`Authenticity::Pass`). Off unless turned on.
     #[uniffi(default = false)]
     pub deduplicate_mail: bool,
+    /// Conversations with one person or service share a row (`Engine::sender_groups`). Off
+    /// unless turned on.
+    #[uniffi(default = false)]
+    pub group_by_sender: bool,
     /// The notes' colour, as one of `color_palette()` (`#rrggbb`); `None` for
     /// `note_default_color()`. Another colour is taken as `None`.
     #[uniffi(default = None)]
@@ -1587,12 +1595,13 @@ impl Mailbox {
             mail::View::AllMail => Mailbox::AllMail,
             mail::View::Spam => Mailbox::Spam,
             mail::View::Trash => Mailbox::Trash,
-            // Sent later from the Mac only: the mobile apps have no Scheduled.
+            // Sent later from the Mac only: the mobile apps have no Scheduled (nor Files).
             mail::View::Every(_)
             | mail::View::Search
             | mail::View::Label(_)
             | mail::View::Scheduled
-            | mail::View::Screener => return None,
+            | mail::View::Screener
+            | mail::View::Files => return None,
         })
     }
 
@@ -1671,6 +1680,7 @@ impl From<&listing::Row> for ThreadRow {
                 .or(row.message_id())
                 .map(String::from),
             copies: Vec::new(),
+            written_to: row.cast.written_to.clone(),
         }
     }
 }
@@ -2140,6 +2150,7 @@ impl From<&settings::Settings> for Preferences {
             conversations: settings.conversations,
             attachments_above: settings.attachments_above,
             deduplicate_mail: settings.deduplicate_mail,
+            group_by_sender: settings.group_by_sender,
             note_color: settings.note_color.map(crate::notes::hex),
             hide_row_notes: settings.hide_row_notes,
         }
@@ -2180,6 +2191,7 @@ impl Preferences {
         settings.conversations = self.conversations;
         settings.attachments_above = self.attachments_above;
         settings.deduplicate_mail = self.deduplicate_mail;
+        settings.group_by_sender = self.group_by_sender;
         settings.note_color = self
             .note_color
             .as_deref()

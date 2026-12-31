@@ -1,6 +1,6 @@
 [package]
 name = "nimbra-core"
-version = "0.1.131"
+version = "0.1.145"
 edition = "2024"
 description = "Nimbra's mail engine, without any UI: providers (Gmail, Microsoft, IMAP and SMTP), MIME, discovery, the encrypted store, sending, contacts, signatures and preferences."
 license = "GPL-3.0-or-later"
@@ -24,6 +24,8 @@ getrandom = "0.4"
 # it already.
 iana-time-zone = "0.1"
 html2text = "0.17.4"
+# This computer's addresses on its network, for a phone to reach it (`phone_setup`).
+if-addrs = "0.16"
 # Accents taken off for matching names (`contacts::fold`). Both are built already, for `url`.
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 icu_properties = "2.4"

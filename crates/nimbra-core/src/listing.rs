@@ -170,6 +170,21 @@ pub struct Header {
     /// kept before it was read.
     #[serde(default)]
     pub authenticity: mail::Authenticity,
+    /// The domains whose DKIM signatures passed (`mail::Message::signers`). Empty for a
+    /// message kept before they were read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signers: Vec<String>,
+    /// DMARC failed under an enforced policy (`mail::Message::enforced`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforced: bool,
+    /// How far its sender is proven (`mail::Message::proof`). `Unread` for a message kept
+    /// before it was read.
+    #[serde(default, skip_serializing_if = "mail::Proof::is_unread")]
+    pub proof: mail::Proof,
+    /// Sent through a mailing list (`mail::Message::on_list`). False for a message kept
+    /// before it was read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_list: bool,
     /// The account's own copy (`mail::Message::own_copy`). False for a message kept before
     /// it was read, until its thread is read again.
     #[serde(default)]
@@ -212,6 +227,10 @@ impl Header {
             message_id: message.message_id.clone(),
             references: message.references.clone(),
             authenticity: message.authenticity,
+            signers: message.signers.clone(),
+            enforced: message.enforced,
+            proof: message.proof,
+            on_list: message.on_list,
             own_copy: message.own_copy,
             draft: message.draft,
             delivered_to: message.delivered_to.clone(),
@@ -301,6 +320,9 @@ pub struct Row {
     pub brand_domain: Option<String>,
     /// Whether the sender is vouched for (`Summary::authenticity`), for their picture.
     pub authenticity: mail::Authenticity,
+    /// How far the sender is proven (`Summary::proof`), for the history of senders.
+    #[serde(skip_serializing_if = "mail::Proof::is_unread")]
+    pub proof: mail::Proof,
     /// Whether any of its messages has files attached (`Summary::has_attachments`).
     pub has_attachments: Option<bool>,
     /// Whether any of its messages carries an invitation (`Summary::has_invite`).
@@ -414,6 +436,7 @@ impl Row {
             sender_address: summary.sender_address,
             brand_domain: summary.brand_domain,
             authenticity: summary.authenticity,
+            proof: summary.proof,
             has_attachments: summary.has_attachments,
             has_invite: summary.has_invite,
             subject: summary.subject,
@@ -1120,9 +1143,10 @@ pub struct Meta {
 
 /// The rows' format: 1 added `Row::brand_domain`, 2 previews without the characters that
 /// take no room (`mail::one_line`), 3 Gmail's times as Gmail shows them (`mail::shown_time`), 4 previews
-/// without padding words of joiners alone, 5 `Row::authenticity`. Rows kept in an older one only
+/// without padding words of joiners alone, 5 `Row::authenticity`, 6 `Cast::written_to` and Gmail's
+/// recipients at addresses that are not ASCII. Rows kept in an older one only
 /// gain what is new when their thread changes, so `Meta::current` lists each mailbox afresh once.
-pub const ROWS: u32 = 5;
+pub const ROWS: u32 = 6;
 
 impl Meta {
     /// As the current rows' format wants it: kept in an older one, without its sync points,
@@ -1278,7 +1302,7 @@ pub struct Synced {
     /// The next sync point.
     pub latest: String,
     /// Each changed thread with its row now; `None` when it is gone, or, in a Done that is
-    /// the Archive folder alone (`Provider::done_is_archive`), when it is not in it.
+    /// one label alone (`Provider::done_label`), when it is not in it.
     pub updates: Vec<(String, Option<Summary>)>,
     /// The sidebar counts, when asked for and something changed or they were due
     /// (`counts_due`).
@@ -1310,15 +1334,19 @@ pub fn sync(
     let recipient = matches!(view, View::Sent | View::Drafts);
     // Every changed thread's row in one go (Gmail: one batch request); `None` when gone.
     let rows = client.summaries(&changes.threads, recipient)?;
-    // `apply_updates` takes Done as Gmail's: one outside the Archive folder leaves it.
-    let archive_done = view.base() == View::Done && client.done_is_archive();
+    // `apply_updates` takes Done as Gmail's: one outside Done's own label leaves it.
+    let done_label = (view.base() == View::Done)
+        .then(|| client.done_label())
+        .flatten();
     let updates: Vec<(String, Option<Summary>)> = changes
         .threads
         .iter()
         .cloned()
         .zip(rows)
         .map(|(id, row)| {
-            let row = row.filter(|row| !archive_done || View::Done.takes_on(row, None, true));
+            let row = row.filter(|row| {
+                done_label.is_none() || View::Done.takes_on(row, None, done_label.as_deref())
+            });
             (id, row)
         })
         .collect();
@@ -1519,6 +1547,54 @@ pub fn refresh(
         next_page: page.next_page,
         relisted: true,
     })
+}
+
+/// Conversations the kept inbox lists left out are to be in them again (let in, or the
+/// Screener turned off): `rows` are put in the lists they belong to, those kept already, and
+/// every inbox is listed afresh next time, as the change feed says nothing of them.
+/// Blocking (disk).
+pub fn show_again(store: &crate::store::Store, rows: &[Row]) -> Result<()> {
+    const INBOXES: [View; 7] = [
+        View::Inbox,
+        View::Primary,
+        View::Updates,
+        View::Promotions,
+        View::Social,
+        View::Priority,
+        View::Other,
+    ];
+    for view in INBOXES {
+        let name = record(view, None);
+        let mut theirs: Vec<Row> = rows
+            .iter()
+            .filter(|row| view.holds(&row.labels, None) == Some(true))
+            .cloned()
+            .collect();
+        if theirs.is_empty() || store.load::<Vec<Row>>(&name).is_none() {
+            continue;
+        }
+        for row in &mut theirs {
+            row.place(view);
+        }
+        store.update(&name, |list: &mut Vec<Row>| {
+            let fresh = theirs.iter().filter(|row| row.id.is_some());
+            let fresh: Vec<Row> = fresh
+                .filter(|row| !list.iter().any(|kept| kept.id == row.id))
+                .cloned()
+                .collect();
+            list.extend(fresh);
+            sort_newest_first(list);
+            *list = kept(&*list);
+        })?;
+    }
+    if store.load::<Meta>(META).is_some() {
+        store.update(META, |meta: &mut Meta| {
+            for view in INBOXES {
+                meta.synced_to.remove(&record(view, None));
+            }
+        })?;
+    }
+    Ok(())
 }
 
 /// What the change feed brings into an inbox, told to the account's Screener before the list
@@ -2373,6 +2449,12 @@ mod tests {
             blocks: Vec::new(),
             html: html.map(str::to_string),
             authenticity: Default::default(),
+            signers: Vec::new(),
+            enforced: false,
+            proof: mail::Proof::Unread,
+            on_list: false,
+            list: None,
+            size: None,
             own_copy: false,
             draft: false,
             unread: sender == "Ben",
@@ -2425,6 +2507,12 @@ mod tests {
             blocks: Vec::new(),
             html: None,
             authenticity: Default::default(),
+            signers: Vec::new(),
+            enforced: false,
+            proof: mail::Proof::Unread,
+            on_list: false,
+            list: None,
+            size: None,
             own_copy: false,
             draft: false,
             unread: false,
@@ -2583,6 +2671,7 @@ mod tests {
             sender_address: String::new(),
             brand_domain: None,
             authenticity: Default::default(),
+            proof: Default::default(),
             subject: "s".into(),
             snippet: "s".into(),
             timestamp_ms: at,
@@ -3045,6 +3134,47 @@ mod tests {
             again.rows[0].loaded,
             "the downloaded thread stays downloaded"
         );
+    }
+
+    #[test]
+    fn rows_kept_before_they_knew_everyone_written_to_are_listed_afresh_once() {
+        let person = |address: &str| mail::Person {
+            address: address.into(),
+            ..Default::default()
+        };
+        let message = mail::Met {
+            from: person("ana@example.com"),
+            to: vec![person("me@example.com")],
+            ..Default::default()
+        };
+        let fake = Fake::new("me@example.com");
+        fake.add(Summary {
+            sender_address: "ana@example.com".into(),
+            message_count: 2,
+            people: vec![message.clone(), message],
+            ..Fake::thread("a", &["INBOX"], 1)
+        });
+        let client: Arc<mail::Client> = fake.clone();
+        let store = Store::temp();
+        // As format 5 kept it.
+        let mut rows = refresh(&*client, &store, View::Inbox, None).unwrap().rows;
+        rows[0].cast.written_to.clear();
+        store.save("view-0", &rows).unwrap();
+        let mut meta: Meta = store.load(META).unwrap();
+        meta.rows = 5;
+        store.save(META, &meta).unwrap();
+        let own = ["me@example.com".to_string()];
+        assert_eq!(crate::grouping::entry_of(&rows[0], &own), None);
+
+        let again = refresh(&*client, &store, View::Inbox, None).unwrap();
+        assert!(again.relisted, "listed afresh");
+        assert_eq!(
+            crate::grouping::entry_of(&again.rows[0], &own).as_deref(),
+            Some("ana@example.com")
+        );
+        // Then followed again as before.
+        let followed = refresh(&*client, &store, View::Inbox, None).unwrap();
+        assert!(!followed.relisted);
     }
 
     #[test]

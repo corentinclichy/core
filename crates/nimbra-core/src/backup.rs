@@ -383,6 +383,10 @@ pub struct AccountBackup {
     /// when on: a phone, which has no such setting, never turns it off on a Mac.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub important_only: Option<bool>,
+    /// Its labels and folders whose new mail never notifies (`Settings::muted_labels`), by
+    /// id. Written only when some are: an older backup, or a phone's, leaves them alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muted_labels: Option<Vec<String>>,
     /// Its signatures, shared ones too. Their ids hold only within the file.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub signatures: Vec<SignatureBackup>,
@@ -722,6 +726,53 @@ impl FilterPlan {
     }
 }
 
+/// `settings` with only the accounts of these ids, to export for another device that is to
+/// have no other (`phone_setup`): nothing set up for the ones left out stays, their shared
+/// signatures and the Spaces only they were in included, nor whose pictures are shown, which
+/// may be their correspondents. Templates are no account's and all stay. The app's own part of
+/// the file (`export_with`'s `app`) is the caller's to make from what this gives.
+pub fn only_accounts(settings: &Settings, ids: &[&str]) -> Settings {
+    let mut only = settings.clone();
+    let left_out: Vec<&str> = settings
+        .accounts
+        .iter()
+        .map(|a| a.id.as_str())
+        .filter(|id| !ids.contains(id))
+        .collect();
+    only.accounts.retain(|a| ids.contains(&a.id.as_str()));
+    only.signatures
+        .retain(|s| !left_out.contains(&s.account.as_str()));
+    // Nor which of their signatures an account that stays used.
+    // Empty is a choice of none.
+    let stays = |id: &str| id.is_empty() || only.signatures.iter().any(|s| s.id == id);
+    only.default_signature.retain(|_, id| stays(id));
+    for chosen in only.alias_signature.values_mut() {
+        chosen.retain(|_, id| stays(id));
+    }
+    let used: Vec<String> = only
+        .accounts
+        .iter()
+        .map(|a| settings.space_of(&a.id).to_string())
+        .collect();
+    only.spaces.retain(|space| used.contains(&space.id));
+    if !left_out.is_empty() {
+        only.images_from.clear();
+        // The names of labels folded or put in order in the sidebar: All inboxes keeps every
+        // account's by name alone, so which are whose is not known.
+        // Any other key with something after a colon may be about an account left out.
+        only.collapsed.retain(|key| {
+            !key.contains(':')
+                || key == "inbox:labels:every"
+                || ids.iter().any(|id| {
+                    *key == format!("inbox:labels:{id}")
+                        || key.starts_with(&format!("fold:labels:{id}:"))
+                })
+        });
+        only.sidebar_order.remove("labels:every");
+    }
+    only
+}
+
 /// `export_with` for an app without filters.
 pub fn export(settings: &Settings, app: BTreeMap<String, serde_json::Value>) -> Result<Vec<u8>> {
     export_with(settings, app, |_| Vec::new())
@@ -783,6 +834,10 @@ pub fn export_with(
                 mailboxes: account.mailboxes.clone(),
                 inbox_categories: settings.inbox_categories.get(id).copied(),
                 important_only: settings.important_only.contains(id).then_some(true),
+                muted_labels: settings
+                    .muted_labels
+                    .get(id)
+                    .map(|labels| labels.iter().cloned().collect()),
                 signatures: settings
                     .signatures
                     .iter()
@@ -946,6 +1001,7 @@ impl Backup {
                 None => FilterPlan {
                     email: email.to_string(),
                     failed: true,
+                    skipped: account.filters.len(),
                     ..FilterPlan::default()
                 },
             };
@@ -1080,6 +1136,12 @@ impl Backup {
             if let Some(style) = account.inbox_categories {
                 settings.inbox_categories.insert(id.clone(), style);
             }
+            if let Some(labels) = &account.muted_labels {
+                settings.muted_labels.remove(id);
+                for label in names(labels, MAX_LABELS) {
+                    settings.mute_label(id, &label, true);
+                }
+            }
             if let Some(only) = account.important_only {
                 if only {
                     settings.important_only.insert(id.clone());
@@ -1193,7 +1255,7 @@ impl Backup {
         plan
     }
 
-    /// Replaces this device's Spaces with the file's, when it has two or more: their names,
+    /// Replaces this device's Spaces with the file's, when it has some: their names,
     /// icons, colours, order, mutes and which are off the badge. The Space shown stays when it is still one. Returns
     /// the file's Space ids turned into this device's, or None when the file has no Spaces
     /// (this device's are left as they are).
@@ -1241,7 +1303,7 @@ impl Backup {
             });
             ids.insert(space.id.clone(), id);
         }
-        if spaces.len() < 2 {
+        if spaces.is_empty() {
             return None;
         }
         settings.spaces = spaces;
@@ -1324,6 +1386,63 @@ mod tests {
     }
 
     #[test]
+    fn an_account_left_out_leaves_nothing_in_the_file() {
+        let mut from = set_up();
+        from.signatures.last_mut().unwrap().html = "<p>Shared by Ana</p>".into();
+        for (id, name) in [("s1", "Family"), ("s2", "Office"), ("s3", "Empty")] {
+            from.spaces.push(Space {
+                id: id.into(),
+                name: name.into(),
+                icon: None,
+                color: None,
+            });
+        }
+        from.accounts[0].space = Some("s2".into());
+        from.accounts[1].space = Some("s1".into());
+        from.collapsed = ["mailbox", "fold:labels::Ana1", "fold:labels:every:Ana2"]
+            .map(str::to_string)
+            .to_vec();
+        for key in ["fold:labels:b1:Work", "inbox:labels:b1", "inbox:labels:"] {
+            from.collapsed.push(key.into());
+        }
+        from.set_alias_signature("b1", "bo@work.example", Some(None));
+        let anas = from.default_signature["b1"].clone();
+        from.sidebar_order
+            .insert("labels:every".into(), vec!["Ana3".into()]);
+        from.images_from = vec!["friend.of.ana@example.net".into()];
+        let only = only_accounts(&from, &["b1"]);
+        assert!(only.images_from.is_empty());
+        assert_eq!(
+            only.collapsed,
+            ["mailbox", "fold:labels:b1:Work", "inbox:labels:b1"]
+        );
+        assert!(only.alias_signature["b1"].contains_key("bo@work.example"));
+        let text = String::from_utf8(export(&only, BTreeMap::new()).unwrap()).unwrap();
+        for gone in ["ana@", "Ana", "Office", "Empty", &anas] {
+            assert!(!text.contains(gone), "{gone} in {text}");
+        }
+        assert!(text.contains("bo@example.com"));
+
+        let mut into = Settings::default();
+        let plan = Backup::read(text.as_bytes()).unwrap().apply(&mut into);
+        assert_eq!(plan.added, ["bo@example.com"]);
+        assert_eq!(into.accounts.len(), 1);
+        assert_eq!(into.default_account(), Some(into.accounts[0].id.as_str()));
+
+        // No account at all: the preferences alone.
+        let none = export(&only_accounts(&from, &[]), BTreeMap::new()).unwrap();
+        let backup = Backup::read(&none).unwrap();
+        assert!(backup.accounts.is_empty() && backup.spaces.is_empty());
+        assert_eq!(backup.preferences.check_every, Some(300));
+        // Every account: nothing is lost.
+        let all = only_accounts(&from, &["", "b1"]);
+        assert_eq!(all.signatures.len(), 2);
+        assert_eq!(all.images_from, from.images_from);
+        assert_eq!(all.collapsed, from.collapsed);
+        assert_eq!(all.sidebar_order, from.sidebar_order);
+    }
+
+    #[test]
     fn an_accounts_nickname_and_colour_come_back() {
         let mut from = set_up();
         from.accounts[0].set_nickname("Work");
@@ -1385,6 +1504,7 @@ mod tests {
     fn mutes_follow_matched_accounts_across_devices() {
         let mut from = set_up();
         from.muted_accounts.insert(String::new());
+        from.mute_label("", "Label_news", true);
         let mut into = Settings {
             accounts: vec![
                 account("changed", "ana@example.com"),
@@ -1394,7 +1514,11 @@ mod tests {
             muted_accounts: ["other".into(), "extra".into()].into(),
             ..Settings::default()
         };
+        into.mute_label("other", "Label_kept", true);
         round_trip(&from, &mut into);
+        assert!(into.is_label_muted("changed", "Label_news"));
+        // An account with none muted in the file keeps its own.
+        assert!(into.is_label_muted("other", "Label_kept"));
         assert_eq!(
             into.muted_accounts,
             ["changed".into(), "extra".into()].into()
@@ -1596,11 +1720,13 @@ mod tests {
         assert_eq!(into.space_of(""), first.id);
         assert_eq!(into.accounts[1].space, None);
 
-        // One Space alone is none.
+        // One Space alone comes back, and goes in the next backup.
         backup.spaces.truncate(1);
         let mut into = set_up();
         backup.apply(&mut into);
-        assert!(into.spaces.is_empty());
+        assert_eq!(into.spaces.len(), 1);
+        let again = Backup::read(&export(&into, BTreeMap::new()).unwrap()).unwrap();
+        assert_eq!(again.spaces.len(), 1);
     }
 
     #[test]

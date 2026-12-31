@@ -501,7 +501,8 @@ impl Mailboxes {
             | View::Snoozed
             | View::Reminders
             | View::Scheduled
-            | View::Screener => None,
+            | View::Screener
+            | View::Files => None,
         })
     }
 }
@@ -534,12 +535,21 @@ impl Mailboxes {
         };
         let one = |what: &What| -> Option<Value> {
             Some(match what {
-                What::Text(text) => json!({ "text": text }),
+                What::Text(text) | What::Word(text) => json!({ "text": text }),
                 What::From(v) => json!({ "from": v }),
                 What::To(v) => json!({ "to": v }),
                 What::Cc(v) => json!({ "cc": v }),
                 What::Bcc(v) => json!({ "bcc": v }),
                 What::Subject(v) => json!({ "subject": v }),
+                What::List(v) => json!({ "operator": "OR", "conditions": [
+                    { "header": ["List-Id", v] }, { "header": ["List-Id", v.replace('@', ".")] },
+                ]}),
+                What::DeliveredTo(v) => json!({ "operator": "OR", "conditions": [
+                    { "header": ["Delivered-To", v] }, { "header": ["X-Original-To", v] },
+                ]}),
+                // minSize is at least, LARGER more than.
+                What::Larger(n) => json!({ "minSize": n.saturating_add(1) }),
+                What::Smaller(n) => json!({ "maxSize": n }),
                 What::With(a) => json!({ "operator": "OR", "conditions": [
                     { "from": a }, { "to": a }, { "cc": a },
                 ]}),

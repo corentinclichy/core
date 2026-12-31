@@ -46,11 +46,14 @@
 //! - `links`: links to an email by its Message-ID (`nimbra://message/…`, as Apple Mail's
 //!   `message://`), found again through the store's index and each provider
 //!   (`docs/links.md`).
+//! - `grouping`: which conversations share a row where mail is grouped by sender.
 //! - `system_contacts`: Apple Contacts as the app hands them over, for suggestions, people
 //!   search and sender pictures.
 //! - `push` (iOS only): new mail pushed the moment it arrives, through Nimbra's push server
 //!   (a Gmail watch, a Microsoft Graph subscription), and what a push is about, read for the
 //!   notification without the store.
+//! - `backup`, `phone_setup`: the settings as a file, and handed to a phone over the local
+//!   network after it scans a code.
 //! - `paths`: where the files go, for a front end other than the Mac app.
 //! - `testing` (with `test-support`): a mail server and a keychain in memory, for tests.
 
@@ -72,6 +75,7 @@ pub mod filters;
 pub mod gmail;
 mod gmail_batch;
 pub mod graph;
+pub mod grouping;
 mod http;
 mod imap_compress;
 pub mod imap_mail;
@@ -91,6 +95,7 @@ pub mod oauth;
 pub mod openpgp;
 pub mod outbox;
 pub mod paths;
+pub mod phone_setup;
 pub mod private_net;
 pub mod protection;
 pub mod push;
@@ -99,6 +104,7 @@ pub mod quota;
 pub mod quoted;
 pub mod remote_images;
 pub mod rich;
+pub mod scam;
 pub mod scheduled;
 mod scoping;
 pub mod screener;

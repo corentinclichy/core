@@ -1,9 +1,12 @@
 //! Search words as Gmail has them, read once for every kind of account: `from:`, `to:`,
 //! `cc:`, `bcc:`, `with:`, `subject:`, `in:` (or `label:`), `is:read`, `is:unread`,
 //! `is:starred` (or `is:pinned`), `has:attachment`, `filename:`, `before:`, `after:` (or
-//! `since:`), `older_than:`, `newer_than:`, plain words and "exact phrases", `-` before
-//! any of them to leave it out, and `OR` between two to find either. Everything else
-//! next to each other must all match.
+//! `since:`), `older_than:`, `newer_than:`, `list:`, `deliveredto:`, `larger:` (or
+//! `size:`) and `smaller:` (`10M`, `500K`), plain words, `+word` (that word whole) and
+//! "exact phrases", `-` before any of them to leave it out, and `OR` between two to find
+//! either. Everything else next to each other must all match. `( )` keeps words together
+//! and `{ }` finds any of them, a key before either going to each word in it
+//! (`subject:(a b)`, `-{a b}`).
 //!
 //! A `Query` is what was typed, read: each provider asks its server in its own words
 //! (`gmail` here, `imap_mail`, `jmap`), the kept mail is searched with its index
@@ -11,7 +14,7 @@
 //! typed search written the one way every reader takes, dates as `2026-03-15` (`DateWords`
 //! reads them in the app's language too).
 //!
-//! What only Gmail can answer (`label:` aside, `category:`, `larger:`, `is:important`...)
+//! What only Gmail can answer (`label:` aside, `category:`, `is:important`...)
 //! is kept as typed for Gmail and left out elsewhere: a search there finds more, never less.
 
 use anyhow::{Result, anyhow, bail};
@@ -59,6 +62,17 @@ pub enum What {
     Before(When),
     /// On that day or after.
     Since(When),
+    /// That word whole (`+word`), not one it starts.
+    Word(String),
+    /// Mail from a mailing list, by its List-Id (`list:news@example.com` finds
+    /// `news.example.com` too).
+    List(String),
+    /// Delivered to an address, as its Delivered-To (or X-Original-To) header says.
+    DeliveredTo(String),
+    /// Larger than this many bytes.
+    Larger(u64),
+    /// Smaller than this many bytes.
+    Smaller(u64),
     /// A word only Gmail answers, as typed.
     Gmail(String),
 }
@@ -264,21 +278,16 @@ fn is_key(key: &str) -> bool {
             | "newer_than"
             | "older"
             | "newer"
+            | "list"
+            | "deliveredto"
+            | "larger"
+            | "smaller"
+            | "size"
     ) || gmail_key(key)
 }
 
 fn gmail_key(key: &str) -> bool {
-    matches!(
-        key,
-        "category"
-            | "larger"
-            | "smaller"
-            | "size"
-            | "deliveredto"
-            | "list"
-            | "rfc822msgid"
-            | "around"
-    )
+    matches!(key, "category" | "rfc822msgid" | "around")
 }
 
 /// One piece of what was typed.
@@ -295,12 +304,22 @@ enum Token {
         /// As typed (without a leading `-`).
         raw: String,
     },
+    /// `(` (all of what is in it) or `{` (`any`: one of them), with a `-` or a key before
+    /// it: `subject:(a b)` is `subject:a subject:b`.
+    Open {
+        not: bool,
+        key: Option<String>,
+        any: bool,
+    },
+    Close,
 }
 
 fn tokens(text: &str) -> Vec<Token> {
     let chars: Vec<char> = text.chars().collect();
     let mut tokens = Vec::new();
     let mut i = 0;
+    // Brackets open: only then does `)` or `}` end a word ("f(x)" is a word).
+    let mut depth = 0_usize;
     let quoted_from = |start: usize| -> (String, usize) {
         let end = chars[start..]
             .iter()
@@ -311,8 +330,15 @@ fn tokens(text: &str) -> Vec<Token> {
             (end + 1).min(chars.len()),
         )
     };
+    let closes = |c: char, depth: usize| depth > 0 && matches!(c, ')' | '}');
     while i < chars.len() {
         if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if closes(chars[i], depth) {
+            tokens.push(Token::Close);
+            depth -= 1;
             i += 1;
             continue;
         }
@@ -321,6 +347,16 @@ fn tokens(text: &str) -> Vec<Token> {
             i += 1;
         }
         let start = i;
+        if matches!(chars[i], '(' | '{') {
+            tokens.push(Token::Open {
+                not,
+                key: None,
+                any: chars[i] == '{',
+            });
+            depth += 1;
+            i += 1;
+            continue;
+        }
         if chars[i] == '"' {
             let (value, next) = quoted_from(i + 1);
             let raw = chars[start..next].iter().collect();
@@ -336,23 +372,50 @@ fn tokens(text: &str) -> Vec<Token> {
         }
         let mut j = i;
         let mut word = None;
-        while j < chars.len() && !chars[j].is_whitespace() {
+        // `key:(` or `key:{`: whether it is the brace.
+        let mut bracket = None;
+        // The word's own brackets, closed in it: "(a f(x))" has the word "f(x)".
+        let mut own = 0_usize;
+        while j < chars.len() && !chars[j].is_whitespace() && (own > 0 || !closes(chars[j], depth))
+        {
+            match chars[j] {
+                '(' | '{' => own += 1,
+                ')' | '}' => own = own.saturating_sub(1),
+                _ => {}
+            }
             if chars[j] == ':' && word.is_none() {
                 let key: String = chars[i..j].iter().collect::<String>().to_lowercase();
                 if is_key(&key) {
-                    if chars.get(j + 1) == Some(&'"') {
-                        let (value, next) = quoted_from(j + 2);
-                        word = Some((key, value, true));
-                        j = next;
-                        break;
+                    match chars.get(j + 1) {
+                        Some('"') => {
+                            let (value, next) = quoted_from(j + 2);
+                            word = Some((key, value, true));
+                            j = next;
+                            break;
+                        }
+                        Some(c @ ('(' | '{')) => {
+                            bracket = Some(*c == '{');
+                            word = Some((key, String::new(), false));
+                            j += 2;
+                            break;
+                        }
+                        _ => word = Some((key, String::new(), false)),
                     }
-                    word = Some((key, String::new(), false));
                 }
             }
             j += 1;
         }
         let raw: String = chars[start..j].iter().collect();
         i = j;
+        if let (Some((key, ..)), Some(any)) = (&word, bracket) {
+            tokens.push(Token::Open {
+                not,
+                key: Some(key.clone()),
+                any,
+            });
+            depth += 1;
+            continue;
+        }
         match word {
             Some((key, value, true)) => tokens.push(Token::Word {
                 not,
@@ -386,6 +449,167 @@ fn tokens(text: &str) -> Vec<Token> {
     tokens
 }
 
+/// What was typed, as it nests: brackets inside brackets.
+enum Node {
+    Term(Term),
+    All(Vec<Node>),
+    Any(Vec<Node>),
+    Not(Box<Node>),
+}
+
+/// The most groups, and terms in one, brackets may come to once multiplied out
+/// (`Query::groups`): `(a b) OR (c d) OR ...` grows fast.
+const MOST_GROUPS: usize = 64;
+
+/// Reads tokens from `at` up to the `Close` of an open bracket (or the end): the words
+/// side by side, each of them perhaps either of several (`OR`). A word without a key of
+/// its own takes `key`, the one before the bracket.
+fn nodes(
+    tokens: &[Token],
+    at: &mut usize,
+    key: Option<&str>,
+    words: &DateWords,
+) -> Result<Vec<Node>> {
+    let mut all: Vec<Node> = Vec::new();
+    let mut or = false;
+    while let Some(token) = tokens.get(*at) {
+        *at += 1;
+        let node = match token {
+            Token::Close => break,
+            Token::Or => {
+                or = !all.is_empty();
+                continue;
+            }
+            Token::Open { not, key: own, any } => {
+                let inner = nodes(tokens, at, own.as_deref().or(key), words)?;
+                if inner.is_empty() {
+                    continue;
+                }
+                let node = if *any {
+                    // In braces each one is enough; an `OR` among them says the same.
+                    Node::Any(
+                        inner
+                            .into_iter()
+                            .flat_map(|n| match n {
+                                Node::Any(each) => each,
+                                n => vec![n],
+                            })
+                            .collect(),
+                    )
+                } else {
+                    Node::All(inner)
+                };
+                if *not {
+                    Node::Not(Box::new(node))
+                } else {
+                    node
+                }
+            }
+            Token::Word {
+                not,
+                key: own,
+                value,
+                quoted,
+                raw,
+            } => {
+                let (key, raw) = match (own, key) {
+                    (None, Some(key)) => (Some(key), format!("{key}:{raw}")),
+                    _ => (own.as_deref(), raw.clone()),
+                };
+                let mut value = value.clone();
+                // A date of several words not in quotes: "since:15 March 2026".
+                if let Some("before" | "after" | "since") = key
+                    && !quoted
+                    && words.date(&value).is_none()
+                {
+                    let mut joined = value.clone();
+                    for (k, next) in tokens[*at..].iter().take(2).enumerate() {
+                        let Token::Word {
+                            not: false,
+                            key: None,
+                            quoted: false,
+                            value: next,
+                            ..
+                        } = next
+                        else {
+                            break;
+                        };
+                        joined = format!("{joined} {next}");
+                        if words.date(&joined).is_some() {
+                            value = joined;
+                            *at += k + 1;
+                            break;
+                        }
+                    }
+                }
+                let Some(what) = what(key, &value, *quoted, &raw, words)? else {
+                    continue;
+                };
+                Node::Term(Term { not: *not, what })
+            }
+        };
+        match all.last_mut() {
+            Some(Node::Any(either)) if or => either.push(node),
+            Some(last) if or => {
+                let first = std::mem::replace(last, Node::All(Vec::new()));
+                *last = Node::Any(vec![first, node]);
+            }
+            _ => all.push(node),
+        }
+        or = false;
+    }
+    // An `OR` chain was read into `Any`: a lone bracket's own `Any` stays as it is.
+    Ok(all)
+}
+
+/// A node as groups that must all match, each by one of its terms (`not`: the node left
+/// out, its terms turned round). Errors past `MOST_GROUPS`.
+fn groups(node: &Node, not: bool) -> Result<Vec<Vec<Term>>> {
+    let too_many = || anyhow!("This search has too many brackets and ORs to combine.");
+    Ok(match node {
+        Node::Term(term) => vec![vec![Term {
+            not: term.not != not,
+            what: term.what.clone(),
+        }]],
+        Node::Not(node) => groups(node, !not)?,
+        Node::All(nodes) | Node::Any(nodes) => {
+            if matches!(node, Node::All(_)) != not {
+                let mut all = Vec::new();
+                for node in nodes {
+                    all.extend(groups(node, not)?);
+                }
+                all
+            } else {
+                // Any of them: each of their groups with each of the others'.
+                let mut all = vec![Vec::new()];
+                for node in nodes {
+                    let each = groups(node, not)?;
+                    let mut next = Vec::new();
+                    for group in &all {
+                        for more in &each {
+                            let mut joined: Vec<Term> = group.clone();
+                            for term in more {
+                                if !joined.contains(term) {
+                                    joined.push(term.clone());
+                                }
+                            }
+                            if joined.len() > MOST_GROUPS {
+                                return Err(too_many());
+                            }
+                            next.push(joined);
+                        }
+                    }
+                    if next.len() > MOST_GROUPS {
+                        return Err(too_many());
+                    }
+                    all = next;
+                }
+                all
+            }
+        }
+    })
+}
+
 impl Query {
     /// What was typed, read with English dates (and the form `Display` writes).
     pub fn parse(text: &str) -> Result<Query> {
@@ -393,7 +617,8 @@ impl Query {
     }
 
     /// What was typed, with dates read as `words` has them. Empty, or longer than
-    /// `MAX_LEN`, is an error, as is `with:` and what is not one address.
+    /// `MAX_LEN`, is an error, as is `with:` and what is not one address. Brackets are
+    /// multiplied out into groups (`(a b) OR c` is `a OR c` and `b OR c`).
     pub fn parse_with(text: &str, words: &DateWords) -> Result<Query> {
         // Each run of spaces or line breaks is one space: none reaches a server's command.
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -401,61 +626,20 @@ impl Query {
             bail!("Type something to search for.");
         }
         let tokens = tokens(&text);
-        let mut query = Query::default();
-        let mut or = false;
         let mut at = 0;
-        while let Some(token) = tokens.get(at) {
-            at += 1;
-            let Token::Word {
-                not,
-                key,
-                value,
-                quoted,
-                raw,
-            } = token
-            else {
-                or = !query.groups.is_empty();
-                continue;
-            };
-            let mut value = value.clone();
-            // A date of several words not in quotes: "since:15 March 2026".
-            if let Some("before" | "after" | "since") = key.as_deref()
-                && !quoted
-                && words.date(&value).is_none()
-            {
-                let mut joined = value.clone();
-                for (k, next) in tokens[at..].iter().take(2).enumerate() {
-                    let Token::Word {
-                        not: false,
-                        key: None,
-                        quoted: false,
-                        value: next,
-                        ..
-                    } = next
-                    else {
-                        break;
-                    };
-                    joined = format!("{joined} {next}");
-                    if words.date(&joined).is_some() {
-                        value = joined;
-                        at += k + 1;
-                        break;
-                    }
-                }
+        let mut query = Query::default();
+        // A `)` too many ends only what came before it: the rest is read on.
+        while at < tokens.len() {
+            let nodes = nodes(&tokens, &mut at, None, words)?;
+            query
+                .groups
+                .extend(groups(&Node::All(nodes), false)?.into_iter().map(Group));
+            if query.groups.len() > MOST_GROUPS {
+                bail!("This search has too many brackets and ORs to combine.");
             }
-            let Some(what) = what(key.as_deref(), &value, *quoted, raw, words)? else {
-                continue;
-            };
-            let term = Term { not: *not, what };
-            match query.groups.last_mut() {
-                Some(group) if or => group.0.push(term),
-                _ => query.groups.push(Group(vec![term])),
-            }
-            or = false;
         }
         Ok(query)
     }
-
     /// Nothing to search for (only `from:` with nothing after it, say).
     pub fn is_empty(&self) -> bool {
         self.groups.is_empty()
@@ -550,6 +734,9 @@ impl Query {
                     format!("label:{}", name.replace([' ', '/'], "-").replace('"', ""))
                 }
                 What::Is(Flag::Starred) => "is:starred".to_string(),
+                // Bytes: what Gmail's K and M are needn't be ours.
+                What::Larger(n) => format!("larger:{n}"),
+                What::Smaller(n) => format!("smaller:{n}"),
                 // A day Gmail would read in its own time zone, or not at all (0d).
                 What::Since(when) => match when.day(today) {
                     Some(day) => format!("after:{}", midnight(day)),
@@ -597,6 +784,7 @@ impl Query {
             let known = |yes: bool| if row.loaded { Some(yes) } else { found(yes) };
             match what {
                 What::Text(word) => found(starts_a_word(text, &word.to_lowercase())),
+                What::Word(word) => found(has_word(text, &word.to_lowercase())),
                 What::From(who) => known(people(row, Field::From, who)),
                 What::To(who) => known(people(row, Field::To, who)),
                 What::Cc(who) => known(people(row, Field::Cc, who)),
@@ -637,7 +825,12 @@ impl Query {
                 },
                 What::Since(when) => Some(day? >= when.day(today)?),
                 What::Before(when) => Some(day? < when.day(today)?),
-                What::Gmail(_) => None,
+                // Not on a row: its headers and size are the message's.
+                What::List(_)
+                | What::DeliveredTo(_)
+                | What::Larger(_)
+                | What::Smaller(_)
+                | What::Gmail(_) => None,
             }
         };
         let mut all = Some(true);
@@ -762,7 +955,10 @@ fn what(
 ) -> Result<Option<What>> {
     let text = |value: &str| (!value.is_empty()).then(|| What::Text(value.to_string()));
     let Some(key) = key else {
-        return Ok(text(value));
+        return Ok(match value.strip_prefix('+') {
+            Some(word) if !quoted && !word.is_empty() => Some(What::Word(word.to_string())),
+            _ => text(value),
+        });
     };
     if value.trim().is_empty() {
         // Typed so far: the key and nothing after it.
@@ -781,6 +977,13 @@ fn what(
             What::With(address.to_string())
         }
         "subject" => What::Subject(value),
+        "list" => What::List(value),
+        "deliveredto" => What::DeliveredTo(value),
+        "larger" | "size" | "smaller" => match (key, bytes(&lower)) {
+            ("smaller", Some(n)) => What::Smaller(n),
+            (_, Some(n)) => What::Larger(n),
+            (_, None) => return Ok(text(raw)),
+        },
         "filename" => What::Filename(value),
         "in" | "label" => match lower.as_str() {
             "inbox" => What::In(Place::Inbox),
@@ -823,12 +1026,52 @@ fn what(
     }))
 }
 
+/// A size as Gmail writes it: bytes, or with K, M or G (1024 each) after, a B too.
+fn bytes(value: &str) -> Option<u64> {
+    let value = value.strip_suffix('b').unwrap_or(value);
+    let (number, unit) = match value.find(|c: char| !c.is_ascii_digit()) {
+        Some(at) => value.split_at(at),
+        None => (value, ""),
+    };
+    let unit: u64 = match unit {
+        "" => 1,
+        "k" => 1 << 10,
+        "m" => 1 << 20,
+        "g" => 1 << 30,
+        _ => return None,
+    };
+    number.parse::<u64>().ok()?.checked_mul(unit)
+}
+
+/// A size in bytes written in the largest unit it is whole in (`10M`).
+fn size(n: u64) -> String {
+    [(1 << 30, "G"), (1 << 20, "M"), (1 << 10, "K")]
+        .into_iter()
+        .find(|(unit, _)| n > 0 && n.is_multiple_of(*unit))
+        .map_or(n.to_string(), |(unit, name)| format!("{}{name}", n / unit))
+}
+
+/// Whether `word` is a whole word of `text` (both lowercase), as `+word` asks.
+pub fn has_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        let alone = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+        alone(text[..at].chars().next_back()) && alone(text[at + word.len()..].chars().next())
+    })
+}
+
+/// Whether a List-Id header (`list`) is the one `list:` asks for: as typed, or with its
+/// `@` as the `.` List-Id has (`news@example.com` is `news.example.com`).
+pub fn on_list(list: &str, asked: &str) -> bool {
+    let (list, asked) = (list.to_lowercase(), asked.to_lowercase());
+    list.contains(&asked) || list.contains(&asked.replace('@', "."))
+}
+
 /// A value as written: bare when it can be, in quotes when it has spaces or would read as
 /// something else (its own quotes are dropped: nothing searches for them).
 fn value(value: &str) -> String {
     let bare = !value.is_empty()
         && !value.contains(|c: char| c.is_whitespace() || c == '"')
-        && !value.starts_with('-')
+        && !value.starts_with(['-', '+', '(', '{'])
         && value != "OR"
         && value != "AND"
         && value
@@ -868,6 +1111,12 @@ fn written(what: &What) -> String {
         What::Is(Flag::Starred) => "is:starred".to_string(),
         What::Attachment => "has:attachment".to_string(),
         What::Filename(v) => format!("filename:{}", value(v)),
+        // As typed: quotes after the + would be part of the word.
+        What::Word(v) => format!("+{v}"),
+        What::List(v) => format!("list:{}", value(v)),
+        What::DeliveredTo(v) => format!("deliveredto:{}", value(v)),
+        What::Larger(n) => format!("larger:{}", size(*n)),
+        What::Smaller(n) => format!("smaller:{}", size(*n)),
         What::Before(when) => day("before", when),
         What::Since(when) => day("after", when),
         What::Gmail(raw) => raw.clone(),
@@ -1209,5 +1458,93 @@ mod tests {
         assert_eq!(matches(&row, "from:bob OR budget"), None);
         // Bcc is never all known.
         assert_eq!(matches(&row, "-bcc:bob"), None);
+    }
+
+    #[test]
+    fn brackets_group_words_and_braces_find_any_of_them() {
+        let read = |typed: &str| Query::parse(typed).unwrap().to_string();
+        assert_eq!(
+            read("subject:(invoice receipt)"),
+            "subject:invoice subject:receipt"
+        );
+        assert_eq!(
+            read("from:amazon (refund OR return)"),
+            "from:amazon refund OR return"
+        );
+        assert_eq!(read("{from:amy from:david}"), "from:amy OR from:david");
+        assert_eq!(read("subject:{a b}"), "subject:a OR subject:b");
+        assert_eq!(read("-{a b}"), "-a -b");
+        assert_eq!(read("-(a b)"), "-a OR -b");
+        assert_eq!(
+            read("-subject:(a \"b c\")"),
+            "-subject:a OR -subject:\"b c\""
+        );
+        // Either of two pairs: each of one with each of the other.
+        assert_eq!(read("(a b) OR (c d)"), "a OR c a OR d b OR c b OR d");
+        assert_eq!(read("from:(a OR b) c"), "from:a OR from:b c");
+        assert_eq!(read("{a b} OR c"), "a OR b OR c");
+        // Brackets with nothing in them, or left open, or a word's own: as typed.
+        assert_eq!(read("() a"), "a");
+        assert_eq!(read("(a b"), "a b");
+        assert_eq!(read("f(x) a)"), "f(x) a)");
+        // A word's own brackets, inside others.
+        assert_eq!(read("subject:(f(x) y)"), "subject:f(x) subject:y");
+        // In quotes they are text, and stay in quotes to be read so again.
+        for typed in ["\"(a\"", "subject:\"{a\"", "\"+cat\""] {
+            assert_eq!(read(typed), typed);
+        }
+        // Gmail's own words keep their key.
+        assert_eq!(read("category:(promotions)"), "category:promotions");
+        // What it writes reads the same again.
+        for typed in ["subject:(a b) OR c", "{x y} -(z w)", "list:(a OR b)"] {
+            let once = Query::parse(typed).unwrap();
+            assert_eq!(Query::parse(&once.to_string()).unwrap(), once, "{typed}");
+        }
+        let many = "(a b c d e f) OR (g h i j k l) OR (m n o p q r)";
+        assert!(Query::parse(many).is_err());
+    }
+
+    #[test]
+    fn list_size_delivered_and_whole_words_are_read() {
+        let one = |typed: &str| Query::parse(typed).unwrap().groups[0].0[0].what.clone();
+        assert_eq!(
+            one("list:news@example.com"),
+            What::List("news@example.com".into())
+        );
+        assert_eq!(
+            one("deliveredto:me@x.test"),
+            What::DeliveredTo("me@x.test".into())
+        );
+        assert_eq!(one("larger:10M"), What::Larger(10 << 20));
+        assert_eq!(one("size:500k"), What::Larger(500 << 10));
+        assert_eq!(one("smaller:1000"), What::Smaller(1000));
+        assert_eq!(one("smaller:2MB"), What::Smaller(2 << 20));
+        assert_eq!(one("larger:big"), What::Text("larger:big".into()));
+        assert_eq!(one("+cat"), What::Word("cat".into()));
+        assert_eq!(one("\"+cat\""), What::Text("+cat".into()));
+        assert_eq!(one("+"), What::Text("+".into()));
+        let read = |typed: &str| Query::parse(typed).unwrap().to_string();
+        assert_eq!(
+            read("larger:10485760 smaller:1500 +cat"),
+            "larger:10M smaller:1500 +cat"
+        );
+        let gmail = Query::parse("larger:10M list:a@b.c +cat")
+            .unwrap()
+            .gmail(today(), midnight);
+        assert_eq!(gmail, "larger:10485760 list:a@b.c +cat");
+        assert!(has_word("a cat sat", "cat") && !has_word("category", "cat"));
+        assert!(on_list("News <news.example.com>", "news@example.com"));
+        assert!(!on_list("<other.example.com>", "news@example.com"));
+        // A whole word on a row: found, or not known.
+        let row = row();
+        let text = haystack(&row);
+        let matches = |typed: &str| {
+            Query::parse(typed)
+                .unwrap()
+                .matches(&row, &text, today(), |_| None)
+        };
+        assert_eq!(matches("+invoice"), Some(true));
+        assert_eq!(matches("+invo"), None);
+        assert_eq!(matches("larger:1"), None);
     }
 }

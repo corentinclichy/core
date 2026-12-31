@@ -429,14 +429,15 @@ pub fn clear_kept_mail(store: &Arc<store::Store>, client: &mail::Client) {
     client.forget_rows();
 }
 
-/// Takes an account out of the settings: its entry, its signatures, its label colours, its
-/// own "Keep mail on this Mac for", its S/MIME and OpenPGP defaults and chosen standard,
+/// Takes an account out of the settings: its entry, its signatures, its label colours and muted
+/// labels, its own "Keep mail on this Mac for", its S/MIME and OpenPGP defaults and chosen standard,
 /// its Always Bcc, and its place as the default account. The last account on going, the first one turned off comes on.
 pub fn remove(settings: &mut Settings, id: &str) {
     settings.accounts.retain(|a| a.id != id);
     settings.off_accounts.remove(id);
     settings.keep_one_on();
     settings.muted_accounts.remove(id);
+    settings.muted_labels.remove(id);
     settings.inbox_categories.remove(id);
     settings.important_only.remove(id);
     settings.sort_on_gmail.remove(id);
